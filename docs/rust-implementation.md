@@ -1,0 +1,210 @@
+# Rust implementation plan and integration gates
+
+Language status: **Rust accepted by the owner; M1a implemented** (selected
+toolchain and crates are recorded in ADR 0003).
+Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
+the v2 plan, and the explicit Rust selection. This document turns that assessment
+into implementation tasks; it is not a new source-code audit or a resolved build.
+See [sources](sources.md) for the assessment's primary-source register.
+
+## Contents
+
+1. Decisions versus candidates
+2. Dependency and toolchain gate
+3. WebDAV integration gates
+4. Metadata and recovery
+5. Format and erasure coding
+6. Runtime and resource discipline
+7. Authentication and shared namespace
+8. Commands after code exists
+9. Evidence and milestone mapping
+
+## 1. Decisions versus candidates
+
+The language, one daemon, one initial Cargo package, shared services, SQLite,
+and provider-independent M1-M7 sequence are fixed by the current plan. The exact
+crate versions/features and detailed file format are not selected by this ZIP.
+Do not reopen the language comparison as the next task.
+
+| Boundary | Planned direction / candidate | Required decision or evidence |
+|---|---|---|
+| Runtime and HTTP | Tokio + Axum/Tower | Resolve compatible versions; bound tasks and blocking work |
+| Mount protocol | dav-server behind a narrow adapter | All DAV gates below; audited release/patch if needed |
+| SQLite | Prefer SQLx SQLite | Short transactions, consistent snapshots, actual linked SQLite version |
+| SQLite alternative | rusqlite behind a bounded database worker | Use instead if driver/backup evaluation warrants; do not casually mix both |
+| Human passwords | RustCrypto argon2 with Argon2id | Parameters, salts, verification budget, reset/revocation tests |
+| Browser sessions | tower-sessions with persistent store | Canonical authorization/revocation in transactional metadata |
+| TLS | rustls | Crypto-provider choice, native requirements, target/certificate tests |
+| Framed AEAD | Retained AES-GCM direction; assessment also considers RustCrypto chacha20poly1305 | Explicit algorithm/nonce/key/format decision; no silent cipher replacement |
+| Erasure coding | Compare reed-solomon-erasure and reed-solomon-simd | 3+2 / 1+2 correctness, maintenance, stable bytes, measured workloads |
+| Future provider HTTP | reqwest; possibly OpenDAL inside selected adapters | M8 only; preserve provider-specific capabilities and outcomes |
+
+These are candidates/directions, not an installed or proven-compatible dependency
+set. Keep libraries behind the module boundaries in [architecture](architecture.md).
+Add only the dependencies needed by the current slice; no provider SDKs in M1-M7.
+
+## 2. Dependency and toolchain gate
+
+In M1a select an exact supported Rust toolchain from its official release
+information, commit `rust-toolchain.toml`, create one actual Cargo package, and
+generate/commit `Cargo.lock`. Record the supported edition and compiler baseline.
+Do not invent a lockfile or pin a version solely from this research document.
+
+Build on the chosen Linux and Windows targets. Record native toolchain/library
+requirements, selected features, licenses, advisory status, and the actual SQLite
+version. Check the resolved release source rather than assume `latest` docs or
+an unreleased main branch describe the selected crate. Audit native and unsafe
+dependencies even when application code forbids unsafe. A single executable is
+not a guarantee that every target needs no native libraries/build tools.
+
+The assessment reports version-specific DAV and SQLite advisory findings. Treat
+them as dated evidence: verify current fixes when resolving dependencies, and
+record the decision. Passing compilation does not complete mount, security, or
+storage acceptance. See source groups R3-R5 in [sources](sources.md).
+
+## 3. WebDAV integration gates
+
+The assessment inspected dav-server v0.12.0 and compared relevant development
+code. The findings below are source observations from that assessment, not tests
+run by this revision and not assumptions about all later releases. Map the exact
+selected release and make these regression tests before claiming M3 completion.
+
+| ID | Assessment finding | CloudPool integration requirement |
+|---|---|---|
+| DAV-1 | v0.12.0 PUT flushes before final received-length comparisons | Validate complete body/framing before publishing. Failed, interrupted, mismatched-length, or failed-finalization uploads preserve the old version and cannot return early success. |
+| DAV-2 | Its GET path can zero-fill an empty read while advertised bytes remain | Pin immutable versions; reject unexpected EOF/corruption/unavailability. Terminate an already-started response on error, never fabricate zero bytes. |
+| DAV-3 | Overwrite MOVE can delete destination before source rename; development rename_replace is not proof of released support | Use a shared atomic namespace replacement. Test failure between steps. Keep the prior destination if replacement fails. |
+| DAV-4 | The example uses FakeLs rather than enforcing locks | Implement and test promised locks, ETags, conditionals, and restart semantics; admin writes honor the same locks. |
+| DAV-5 | Filesystem error mapping has no direct temporary-unavailability outcome; generic failure becomes 500 | Map domain unavailability to the intended 503/retry behavior before headers where possible. Do not blanket-convert every internal error to 503. |
+| DAV-6 | The assessment reports advisory GHSA-jj29-x8v4-w733 affecting 0.3.0-0.11.0, fixed in 0.12.0 | Recheck advisories and select a patched release; login is not a substitute for parsing/resource limits. |
+
+Require an explicit asynchronous finalization/commit boundary. A generic flush,
+Drop implementation, or request cancellation is not a durable commit/rollback.
+Use a reviewed release, narrowly scoped patch, or adapter/handler change if the
+library cannot express the contract. Record and test any carried patch. Do not
+weaken last-copy, upload, lock, or error semantics to fit the library.
+
+These are library integration gates within the Rust implementation, not a
+provisional language-selection trial. Authentication is established in M2 before
+mount endpoints in M3. All tests use local simulated storage and loopback TLS.
+
+## 4. Metadata and recovery
+
+Use a controlled write path, small read concurrency, and short SQL transactions.
+Persist intent before external effects, verify results, then commit state. No
+network transfer or slow coding operation runs inside a transaction. SQLx's async
+interface uses worker threads for blocking SQLite; do not infer unlimited write
+concurrency from an async method. SQLite WAL still has one writer at a time.
+
+Keep the live metadata database outside the filesystem that depends on it. Use
+an actual consistent snapshot mechanism, not a casual copy of the active main
+database file. Recover namespace, empty directories, versions, mirror exclusions,
+tombstones, and the separate key bootstrap. Restore invalidates old credentials.
+
+The assessment notes SQLite's WAL-reset fixes in 3.51.3 and selected backports.
+Verify that the actual linked build includes the fix when choosing dependencies;
+a wrapper version alone is not proof. Test synchronization and restart semantics
+rather than silently reducing durability for throughput. See R4 in [sources](sources.md).
+
+## 5. Format and erasure coding
+
+Resolve framing and algorithm details before declaring the format stable.
+Encrypt bounded authenticated frames, then encode once and mirror identical
+ciphertext shards. The language decision does not change the default 3+2 / 1+2
+proposal, frame ordering, or distinct-account requirement. Hosts remain independent.
+
+Compare both codec candidates with 3+2 and 1+2, short last stripes, small files,
+degraded reads, concurrent memory budgets, and supported CPU targets. Large-layout
+library benchmarks are not this application's performance. Review maintenance
+status and corruption-detection requirements, not only speed claims.
+
+Reject corrupt, duplicate-index, wrong-version, and wrong-identity input. Persist
+codec/format identity, decoder-relevant parameters, ordering, padding, and true
+lengths. Pin byte-exact fixtures for future upgrades; two Reed-Solomon libraries
+are not assumed to produce interchangeable parity. Verify authentication before
+exposing plaintext, including partial reads. A primitive audit does not audit
+our encryption/encoding composition. See R5 in [sources](sources.md).
+
+M1b tests include all ten three-of-five decode subsets for 3+2, all three one-of-
+three cases for 1+2, empty files, exact ranges, unknown limits, and full object
+overhead. A plaintext-only experiment is not the encrypted storage acceptance gate.
+
+## 6. Runtime and resource discipline
+
+Use typed IDs and explicit operation states. Keep auth, reachability, quota,
+lifecycle, and copy integrity separate. Include unknown upload outcome in the
+backend contract: lost replies do not establish success or failure.
+
+Track spawned tasks and use cooperative cancellation, deadlines, durable job
+state, and a shutdown sequence. The assessment notes that dropping a JoinHandle
+detaches work and started spawn_blocking work cannot simply be aborted. Work in
+bounded coding batches and never infer rollback from a cancelled request.
+
+Budget active buffers, decoder workspace, queued bodies, outputs, caches, password
+hashing, open files, transfers, and staging together. Separate CPU/blocking work
+from the async network loop. Do not solve ownership errors using whole-file clones,
+a detached task per operation, or blanket Arc<Mutex<_>> state. Avoid I/O while
+holding a mutex or SQL transaction. Review any unavoidable lock boundary explicitly.
+
+Default to `#![forbid(unsafe_code)]` in application crates once created. This does
+not audit dependencies or prove storage invariants. Test generation fences,
+source pins, ambiguous outcomes, retries, revocation races, concurrent removal,
+and process termination at state boundaries. See R1/R2 in [sources](sources.md).
+
+## 7. Authentication and shared namespace
+
+Implement the existing [access specification](access-and-mounting.md), not a new
+authentication model. Keep device read-only/read-write credentials separate from
+owner browser sessions. Enforce every DAV method, both MOVE/COPY paths, CSRF,
+TLS, and final-commit revocation. No mount credential administers hosts or policy.
+
+Do not put authoritative revocation/permissions in mutable session flags. The
+assessment highlights concurrent session-update behavior; keep canonical state
+in transactional metadata and test concurrent requests. Bound password-hash work.
+
+Admin and DAV use the same persistent directories, immutable version reads,
+atomic replacements, lock checks, inherited policies, and safe source-preserving
+moves. Show actual placements and directory aggregates separately from desired
+targets and readable/complete status. A Rust WebDAV crate does not itself certify
+Linux/Windows client compatibility or client-cache durability.
+
+## 8. Commands after code exists
+
+**These commands run against the M1a package** (release build not yet part of CI):
+
+```bash
+cargo fmt --all -- --check
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --release
+```
+
+Run focused tests first, then the full applicable suite. Add target/feature-matrix
+checks deliberately rather than enabling mutually incompatible features blindly.
+Install/pin auxiliary advisory and license tooling before invoking it; record
+actual results, network requirements, and unresolved advisories. Do not claim
+those tools are bundled here. Add property tests, format/path fuzzing, and small
+concurrency model tests where useful, not as a proof of the whole filesystem.
+
+`--locked` prevents changing dependency resolution; it is not a network sandbox.
+Use `--offline` only after required dependencies are cached. Restrict runtime test
+networking separately: loopback for HTTP/TLS/mount tests, no provider endpoints.
+A test skipped for lack of Windows/FUSE/WinFsp is not
+a passing mount test. See R1/R6 in [sources](sources.md).
+
+## 9. Evidence and milestone mapping
+
+| Phase | Rust-specific acceptance evidence |
+|---|---|
+| M1a | Package/toolchain/lockfile, namespace constraints, migration/restart/snapshot smoke tests |
+| M1b | Exact-byte format fixtures, complete decode sets, real local data plane, bounded resources, crash/restore |
+| M2 | Owner/session/device enforcement, revocation fences, bounded password work |
+| M3 | All DAV gates, real locks, protocol/error mapping, actual Linux/Windows mounts |
+| M4-M6 | Shared browser/mount services, unequal hosts, policy/failure races, safe cleanup |
+| M7 | Integrated offline acceptance, release-mode measurements, target builds, dependency/security review |
+| M8-M9 | Approved real provider implementation/probes and repeat acceptance with synthetic data |
+
+No Rust compile, integration test, mount, benchmark, dependency audit, or cloud
+experiment is claimed by this document. The [verification record](verification.md)
+separates checks actually run for this documentation revision from future gates.

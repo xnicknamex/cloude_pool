@@ -1,0 +1,31 @@
+# cargo-deny policy (advisories, licenses, duplicate crates, sources).
+# Run: cargo deny --locked check
+# The license allowlist is the minimal set the current dependency graph needs;
+# widening it is an owner decision.
+
+[graph]
+all-features = false
+
+[advisories]
+# Vulnerabilities always fail. Also fail on unmaintained, unsound, or yanked crates.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.93
+
+[licenses.private]
+# This unpublished package has no license selected yet.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

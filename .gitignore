@@ -1,0 +1,31 @@
+# Runtime state and secrets (keep these outside the checkout when possible)
+.env
+.env.*
+!.env.example
+config.local.toml
+credentials*.json
+probe.local.json
+*.key
+*.keyfile
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+var/
+probe/results/
+artifacts/probe/
+
+# Personal Claude overrides; keep shared rules/skills under version control
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Rust build outputs (keep Cargo.lock and rust-toolchain.toml tracked)
+/target/
+*.profraw
+*.profdata
+/fuzz/target/
+/fuzz/artifacts/
+
+# Local integration state
+/.local-state/
+/.local-certs/

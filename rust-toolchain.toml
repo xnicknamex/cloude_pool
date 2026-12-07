@@ -1,0 +1,6 @@
+[toolchain]
+# Exact stable release selected for M1a (rustc 1.100.1, 2026-11-25).
+# sqlx 0.9.1 requires rustc >= 1.94.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

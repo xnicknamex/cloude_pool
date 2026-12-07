@@ -1,0 +1,23 @@
+[package]
+name = "cloude_pool"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Single-owner pooled cloud filesystem daemon (M1a: persistent namespace only)"
+publish = false
+
+[dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
