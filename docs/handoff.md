@@ -80,7 +80,8 @@ push, no deletion of remote data, synthetic data and temporary folders only.
   recommendation if the explanation shows it was overstated (this happened
   with lock persistence in M3).
 - **Commit only when the owner asks.** Work accumulates uncommitted
-  between requests. Never push; the repository has no remote.
+  between requests. Push only when the owner asks; `origin` is a private
+  GitHub repository, created at the owner's request on 2026-12-08.
 - Report at the end of a slice: what now exists, owner decisions applied,
   any correction to something said earlier (say it plainly, as with ring vs
   aws-lc-rs in M2-2), check results with numbers, mutation results, what was
@@ -137,10 +138,12 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   bundled SQLite and for aws-lc-sys (TLS). CMake is not needed on Linux.
 - The development machine was Linux x86_64 under WSL2, with `/dev/fuse` and
   fusermount3 present (needed for rclone mounts) and rclone not installed.
-- `.github/workflows/rust.yml` targets Linux and Windows but has never run.
-- Git history: `59e19a6` (M1a) on `main`, then one commit on branch
-  `m1b-to-m3-1` with everything through M3-1. Merge with
-  `git merge --ff-only m1b-to-m3-1` if `main` should carry it.
+- `.github/workflows/rust.yml` targets Linux and Windows and runs on every
+  push and pull request. Its first run was triggered by the first push to
+  GitHub (2026-12-08); check its result in the repository's Actions tab
+  before relying on it. Until a run has passed, Windows remains untested.
+- Git: `main` holds everything (`59e19a6` M1a, then M1b through M3-1). The
+  remote `origin` is a private GitHub repository; clone it to continue.
 
 ## 6. Next step: M3-2
 

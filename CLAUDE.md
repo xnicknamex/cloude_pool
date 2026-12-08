@@ -45,8 +45,9 @@ cargo audit                    # optional second RustSec check
 Tools: cargo-deny 0.22.3 and cargo-audit 0.23.0 (`cargo install --locked`).
 The first build needs network access for crates and a C compiler for the
 bundled SQLite and aws-lc-sys (TLS). Tests use temporary local folders only. CI
-(`.github/workflows/rust.yml`) targets Linux and Windows but has not run: the
-repository has no remote. All verification so far is Linux only; Windows is
+(`.github/workflows/rust.yml`) targets Linux and Windows; it first ran when the
+repository was pushed to its private GitHub remote (2026-12-08). Check the
+Actions results before relying on them. All verification so far is Linux only; Windows is
 deferred by owner decision and remains an open M1a gate item.
 
 ## Requirements and implementation order
