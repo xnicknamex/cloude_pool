@@ -66,7 +66,7 @@ async fn app_with(limits: LoginLimits) -> App {
         .await
         .unwrap();
     let limiter = LoginLimiter::new(limits, Arc::clone(&clock) as Arc<dyn Clock>);
-    let router = router(auth.clone(), wall, limiter);
+    let router = router(auth.clone(), wall, limiter, None);
     App {
         _t: t,
         clock,

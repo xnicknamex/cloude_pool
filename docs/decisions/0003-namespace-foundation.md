@@ -88,7 +88,8 @@ stored names, tightening them would not. Known limitations:
   retained; there is no GC yet.
 - `move_node` keeps the node ID. Cycles are rejected inside the write
   transaction. `MoveMode::ReplaceFile` atomically tombstones an existing
-  destination file (file onto file only).
+  destination file (file onto file only). M3-2 added `MoveMode::Replace`,
+  which replaces any destination kind atomically (ADR 0011 section 2).
 - SQLite triggers back up the service invariants: parent is a live directory,
   root is immutable, no hard deletes, no tombstoning a directory that has
   children, kind is immutable, the current version is committed for its node,

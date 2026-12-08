@@ -214,7 +214,7 @@ pub(crate) async fn owner(State(state): State<AppState>, request: Request, next:
     next.run(request).await
 }
 
-fn challenge(message: &'static str) -> Response {
+pub(crate) fn challenge(message: &'static str) -> Response {
     let mut response = plain(StatusCode::UNAUTHORIZED, message);
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,

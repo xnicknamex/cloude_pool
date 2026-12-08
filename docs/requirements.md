@@ -66,10 +66,16 @@ library, with revocation checked at the final commit (ADR 0009). M2-2
 serves HTTPS only (owner PEM or generated self-signed certificate) with
 default-deny routing, owner-session/CSRF/Origin checks, device Basic
 authentication and read-only enforcement on `/dav`, and a minimal
-device/session page; WebDAV answers 501 until M3. M2-3 adds login rate
+device/session page. M2-3 adds login rate
 limits per source and globally and the secret-free log check, which completes
 the M2 gate (ADR 0010). U4's authentication boundary therefore exists, but
-nothing behind it serves files or pool data yet. U2, U5, U7, and U8 are not
+nothing behind it serves files or pool data yet. M3-2 adds, as a library,
+persistent locks shared by every write path, revocation checked at every
+namespace change, atomic directory replacement, server-side copy, and ETags
+(ADR 0011 section 2). M3-3 puts the WebDAV handler on them (ADR 0011
+section 3): U4's mount path now serves files over `/dav`, tested through the
+application and loopback TLS but with no real mount client yet (M3-4). U2,
+U5, U7, and U8 are not
 implemented, and
 U3/U9 behavior beyond that is not either. See
 [verification](verification.md) for checks actually executed.

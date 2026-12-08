@@ -1,6 +1,6 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-08, after M3-1. This is for an agent (Claude Code or a
+Updated 2026-12-08, after M3-3. This is for an agent (Claude Code or a
 person) who starts on another machine with only this repository. Read it
 after `CLAUDE.md`. Everything here is either recorded elsewhere in the
 repository (with a pointer) or was agreed with the owner in conversation and
@@ -21,20 +21,26 @@ is written down here for the first time.
 | M2-2 HTTPS service | Implemented | ADR 0010 | same |
 | M2-3 rate limits, log check, M2 gate | Implemented; M2 gate passed on Linux | ADR 0010 sections 8-9 | same |
 | M3-1 row-granular streaming reads | Implemented | ADR 0011 section 1 | same |
-| M3-2 to M3-4 | Not started | ADR 0011 | - |
+| M3-2 namespace operations, persistent locks | Implemented | ADR 0011 section 2 | same |
+| M3-3 WebDAV handler | Implemented; no real client run yet | ADR 0011 section 3 | same |
+| M3-4 rclone mounts, M3 gate | Not started | ADR 0011 | - |
 | M4-M8 | Not started | - | `docs/roadmap.md` |
 
-State at this commit: `cargo test --locked --all-targets` gives 252 passed,
-0 failed, 4 ignored. fmt, clippy, `cargo deny`, and `cargo audit` are clean.
-Everything was verified on Linux x86_64 (WSL2) only. Windows, aarch64, real
-browsers, rclone, and real providers have never been run; each milestone's
+State after M3-3: `cargo test --locked --all-targets` gives 313 passed,
+0 failed, 4 ignored; fmt and clippy are clean; `cargo deny --locked check`
+and `cargo audit` pass (installed on the Arch Linux machine for M3-3).
+Everything was verified on Linux x86_64 only (WSL2 through M3-1, Arch
+Linux for M3-2 and M3-3). Windows, aarch64, real browsers, real WebDAV
+clients, rclone, and real providers have never been run; each milestone's
 "Not run" list in `docs/verification.md` is authoritative.
 
 What exists for a user: the `cloude_pool` binary with `init-owner`,
 `reset-password`, `init-keys`, `restore`, and `serve`. The latter serves
-HTTPS with login, a device/session page, and `/dav`, which authenticates and
-then answers 501. There is no WebDAV, no admin directory UI, no mirroring,
-and no scheduled backup yet. `CLAUDE.md` lists what must not be reported as
+HTTPS with login, a device/session page, and WebDAV on `/dav` (501 until
+`init-keys` has run). No command or page adds accounts yet, so a fresh
+state directory has no hosts to store content on; tests add local accounts
+through the library. There are no mounts tested, no admin directory UI, no
+mirroring, and no scheduled backup yet. `CLAUDE.md` lists what must not be reported as
 working.
 
 ## 2. Owner decisions
@@ -56,6 +62,15 @@ Recorded in the ADRs (each ADR's status block lists them):
   (`docs/verification.md`, M1a).
 - WebDAV: an own handler on axum, not dav-server; locks persistent in SQLite
   and shared with browser/admin writes (ADR 0011).
+- Overwrite onto directories: a MOVE or COPY with `Overwrite: T` replaces
+  any destination kind atomically (ADR 0011, M3-2).
+- Locks: bound to the creating device or session; revocation releases them;
+  the owner's browser session can break any lock; timeouts at most 1 hour
+  (ADR 0011, M3-2).
+- WebDAV handler (M3-3): XML with quick-xml; PUT and COPY write to every
+  host until mirror policy (M5); a PUT without `Content-Length` or
+  `X-Expected-Entity-Length` gets 411; cargo-deny and cargo-audit installed
+  (ADR 0011).
 - rclone for the M3 mount tests may be downloaded from the official release
   (rclone.org or its GitHub releases) into a user-local folder, after
   verifying the published SHA-256, and used only against loopback with local
@@ -136,66 +151,90 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   0.22.3 and cargo-audit 0.23.0, installed with `cargo install --locked`.
 - The first build needs network access for crates and a C compiler, for the
   bundled SQLite and for aws-lc-sys (TLS). CMake is not needed on Linux.
-- The development machine was Linux x86_64 under WSL2, with `/dev/fuse` and
+- M3-2 and M3-3 were built on Arch Linux x86_64 (system rustc 1.100.1,
+  matching the pin), with `/dev/fuse` and fusermount3 present. cargo-deny
+  and cargo-audit were installed there for M3-3; rclone is not installed.
+- The development machine through M3-1 was Linux x86_64 under WSL2, with `/dev/fuse` and
   fusermount3 present (needed for rclone mounts) and rclone not installed.
 - `.github/workflows/rust.yml` targets Linux and Windows and runs on every
   push and pull request. Its first run was triggered by the first push to
   GitHub (2026-12-08); check its result in the repository's Actions tab
   before relying on it. Until a run has passed, Windows remains untested.
-- Git: `main` holds everything (`59e19a6` M1a, then M1b through M3-1). The
-  remote `origin` is a private GitHub repository; clone it to continue.
+- Git: `main` holds everything (`59e19a6` M1a, `e178679` M1b through M3-1,
+  then one commit for M3-2 and M3-3). The remote `origin` is a private
+  GitHub repository; clone it to continue. `gh` is not installed on the
+  Arch Linux machine, so CI results of the M3-2/M3-3 push were not checked
+  there.
 
-## 6. Next step: M3-2
+### Continuing on another machine
 
-Scope from ADR 0011: the namespace operations WebDAV needs, and persistent
-locks. What already exists and what does not:
+Everything the work needs is in the repository. Nothing machine-local is
+required: no secrets, no state directory (tests use temporary folders), no
+data. What a new machine needs:
 
-- **Exists:**
-  - `Namespace::move_node` with `MoveMode::ReplaceFile`, an atomic
-    overwrite-move of a file (the replaced node is tombstoned and its
-    versions kept);
-  - `CommitPrecondition::{Any, MustNotExist, CurrentVersion}` on commits;
-  - `Pool::commit_fenced`, which re-checks the device or session grant
-    inside the commit transaction;
-  - recursive delete.
-- **Missing, and needing design (owner questions where marked):**
-  - **COPY.**
-    - Shard headers include the version id, so a copy cannot reuse
-      objects under a new version.
-    - The options are to share the immutable version between two file
-      nodes (reference counting, and retention rules that must then count
-      both) or to re-encode through the pool (full transfer, new salt).
-    - Likely an owner question, since it trades storage against complexity.
-  - **MOVE/COPY onto an existing directory** (WebDAV `Overwrite: T`):
-    `move_node` never replaces directories. WebDAV allows deleting the
-    destination collection first. Decide whether to support that, and how
-    to keep it atomic.
-  - **ETags:** derive from the committed version id. Add `If-Match` /
-    `If-None-Match` mapping onto `CommitPrecondition`.
-  - **Locks:**
-    - a migration with a lock table holding the token, root path, depth,
-      owner text, timeout, and creator (device or session);
-    - lock checks inside the same transactions as namespace and commit
-      changes;
-    - expiry, and behavior on restart (persistent, per the owner);
-    - admin and browser writes must honor them.
-  - **Fencing namespace mutations:** mkdir, move, and delete do not yet
-    re-check the credential the way commits do (`docs/verification.md`,
-    M2-1, "Not run"). Add a fenced variant.
-  - **No metadata-only commits for clients:** `Namespace::commit_version`
-    can commit versions without content. Only pool writes may be reachable
-    from WebDAV (ADR 0007 section 5).
+1. **Access to the private repository**, for example
+   `git clone https://github.com/xnicknamex/cloude_pool.git` with a GitHub
+   login or token that can read it (and push, for commits the owner asks
+   for).
+2. **Rust 1.100.1** with rustfmt and clippy. With rustup, the pin in
+   `rust-toolchain.toml` installs them on the first `cargo` call. A system
+   Rust works only if it is exactly 1.100.1.
+3. **A C compiler** (gcc or clang) and the usual build tools, for the
+   bundled SQLite and aws-lc-sys (TLS); for example `build-essential` on
+   Debian/Ubuntu, `base-devel` on Arch. CMake is not needed on Linux.
+   Windows builds have never been run (ADR 0010 notes aws-lc-sys there).
+4. **Network access** for the first build (crates.io) and for `cargo audit`
+   (it fetches the RustSec database).
+5. **The audit tools:**
+   `cargo install --locked cargo-deny@0.22.3 cargo-audit@0.23.0`.
+6. **For M3-4 (rclone mounts):** FUSE (`/dev/fuse` and `fusermount3`, the
+   `fuse3` package), and rclone, downloaded only as authorized in section 2
+   (official release, SHA-256 checked, user-local folder, loopback only).
+   rclone has not been downloaded on any machine yet.
+7. **Check the machine** with the full gate from section 4. Expected at
+   M3-3: fmt and clippy clean, 313 passed, 0 failed, 4 ignored; deny and
+   audit pass. A different count means something differs; find out what
+   before building on it.
+8. **Claude Code:** start it in the repository root. `CLAUDE.md`, this
+   handoff, `.claude/rules/`, and the `/pool-change` skill are in the
+   repository. The agent's memory under `~/.claude` is per machine and is
+   not needed: what it held is written here. The mutation scripts were
+   throwaway files outside the repository; rebuild them as section 4
+   describes.
+9. **Record the new machine** (OS, architecture, rustc) in the next
+   verification section, as was done when moving from WSL2 to Arch Linux.
 
-**After M3-2:**
-- **M3-3, the WebDAV handler.**
-  - It needs an XML crate; quick-xml is the likely choice. That is a new
-    dependency: review its license and advisories and record it in
-    `docs/rust-implementation.md`.
-  - Bound concurrent GETs, so total read memory stays bounded (ADR 0011
-    section 1, open points).
-  - Stream PUT through `Pool::write` and then `commit_fenced`.
-  - Map errors per `docs/access-and-mounting.md` section 5.
-  - Pass DAV-1 to DAV-5 as regression tests.
-- **M3-4:** download rclone as authorized and run Linux mounts over
-  loopback TLS against the M3 gate in `docs/roadmap.md`. Windows waits for
-  the owner.
+## 6. Next step: M3-4, rclone mounts and the M3 gate
+
+M3-3 left the WebDAV handler (ADR 0011 section 3) tested through the router
+and over loopback TLS with a hyper client (`tests/dav.rs`). No real WebDAV
+client has talked to it. M3-4 is the first one:
+- **Get rclone** as authorized (section 2): the official release, SHA-256
+  checked, into a user-local folder, used only against loopback with local
+  test accounts.
+- **Harness.** A test (or script) that sets up local accounts through the
+  library (no CLI adds accounts yet), runs `serve` or the router behind
+  `http::server::serve` on loopback TLS with the generated certificate, and
+  creates a device credential. Then `rclone mount` with `--vfs-cache-mode`
+  as chosen, pointing at `https://127.0.0.1:<port>/dav/` and trusting the
+  generated certificate (`--ca-cert`).
+- **The M3 gate** in `docs/roadmap.md`: nested and empty directories,
+  edit/save via temporary file and rename, concurrent clients, Unicode and
+  name rules, large files, cancellation and reconnect, credential
+  revocation, read-only access; restart lock semantics; the difference
+  between rclone's cache acceptance and a server commit.
+- **Watch for what clients do that the tests did not:** no `Depth` header
+  on PROPFIND (we answer 403), PROPPATCH of file times (we answer 403 per
+  property), LOCK before PUT, `Overwrite` defaults, chunked PUTs (411), and
+  hrefs with unusual encodings.
+- **Decide with the owner:** whether to add an account command before M4
+  (setting up accounts by library call is enough for tests), rclone's VFS
+  cache mode for the documented setup, and whether Windows mounts stay
+  deferred.
+
+Open points from M3-3 that M3-4 may surface (ADR 0011 section 3):
+- no body or idle timeout on `/dav`;
+- `If-Match` on DELETE/MOVE/COPY is checked just before the operation, not
+  inside its transaction;
+- staged uploads are reconciled only at the next start when a handler
+  future is dropped rather than seeing a body error.

@@ -63,14 +63,14 @@ cloude_pool/
     state.rs                     # EXISTS: exclusive state-directory lock
     domain.rs                    # FUTURE: shared typed IDs/outcomes once needed
     metadata.rs                  # EXISTS: SQLite pools, migrations, snapshots
-    namespace/                   # EXISTS: nodes, directories, paths, file versions
+    namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor
     backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore
     auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
     hosts/                       # EXISTS (M1b-2): registry, backend trait, localdisk, faults; providers M8
     storage/
       format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
-      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); repair M6
+      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); repair M6
     mirrors/                     # inheritance, desired targets, safe retirement
     jobs/                        # persistent intent, leases, bounded workers
     health/                      # separate account conditions and retry decisions
@@ -82,10 +82,10 @@ cloude_pool/
       tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
       admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
       html.rs                    # EXISTS: escaping, page shell
-      dav/                       # M3-3: own WebDAV handler (ADR 0011), locks, error mapping
+      dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
     probe/                       # FUTURE M8: owned, bounded runs on backend trait
   web/                           # FUTURE: embedded templates/static assets
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql
   tests/                         # EXISTS: namespace/version/persistence/format tests
     fixtures/                    # EXISTS: format-v1 shard objects; scenario fixtures FUTURE
   benches/                       # FUTURE: measured workloads, not correctness gates
@@ -171,7 +171,7 @@ Recommended entities, not final SQL DDL:
 | shard_copies, upload_attempts | Overlapping physical copies and ambiguous outcomes |
 | operations, jobs | Preview/confirmation identity, idempotency, leases, retry and progress |
 | tombstones | Namespace deletion and retirement intent surviving outages/restarts |
-| dav_locks, dav_properties | Durable lock/property behavior where promised |
+| dav_locks, dav_properties | Durable lock behavior (`dav_locks`, M3-2); dead properties are not stored (M3-3, PROPPATCH refuses) |
 | backup_catalog, audit_events | Recovery checkpoints and sanitized admin/security changes |
 
 A single `(shard,host)` row cannot track overlapping source/replacement copies.

@@ -23,6 +23,7 @@ use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
     in_transaction,
 };
+use crate::namespace::{Actor, LockHolder, LockToken};
 
 pub use password::{M_COST_KIB, P_COST, T_COST};
 pub use secrets::{AppPassword, MAX_PASSWORD_CHARS, MIN_PASSWORD_CHARS, Password, SessionToken};
@@ -202,6 +203,21 @@ impl Grant {
 
     pub fn can_write(&self) -> bool {
         self.capability == Capability::ReadWrite
+    }
+
+    /// The credential that holds the locks this grant creates.
+    pub fn lock_holder(&self) -> LockHolder {
+        match self.principal {
+            Principal::Owner(id) => LockHolder::Session(id.get()),
+            Principal::Device(id) => LockHolder::Device(id.get()),
+        }
+    }
+
+    /// The actor for a namespace change by this grant, submitting `tokens`:
+    /// the grant is re-checked as a fence, and it satisfies only the locks
+    /// its own credential holds.
+    pub fn actor(&self, tokens: Vec<LockToken>) -> Actor<'_> {
+        Actor::holding(self, self.lock_holder(), tokens)
     }
 
     /// Only owner sessions administer hosts, accounts, policies, devices,

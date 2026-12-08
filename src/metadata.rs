@@ -323,7 +323,7 @@ mod tests {
             parts.as_slice() >= [3, 51, 3].as_slice(),
             "linked SQLite {version} predates 3.51.3"
         );
-        assert_eq!(store.schema_version().await.unwrap(), 6);
+        assert_eq!(store.schema_version().await.unwrap(), 7);
         store.close().await;
     }
 }

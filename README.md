@@ -38,16 +38,26 @@ only): owner login with Argon2id, browser sessions, revocable per-device mount
 credentials, and a check that a revoked credential cannot commit a write
 ([ADR 0009](docs/decisions/0009-owner-auth-and-devices.md)), and an HTTPS
 server (`serve`) with default-deny routing, session/CSRF/Origin checks,
-device Basic authentication on `/dav` (which answers 501 until WebDAV
-exists), a minimal page to create and revoke device credentials and end
+device Basic authentication on `/dav`, a minimal page to create and revoke device credentials and end
 sessions, and the owner's PEM certificate or a generated self-signed one
 ([ADR 0010](docs/decisions/0010-https-service.md)). The binary has `serve`,
 `init-keys`, `restore`, `init-owner`, and `reset-password` commands; backups
 are configured and started through the library API until the admin UI
 exists. Logins are rate-limited per client address and overall, without
 permanent lockout. M3 has begun: file reads now fetch only the rows a
-range needs, with bounded read-ahead ([ADR 0011](docs/decisions/0011-webdav-and-mounts.md)). Scheduled backups, WebDAV, the full admin UI,
-mirroring, and cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
+range needs, with bounded read-ahead, and the namespace has the operations
+WebDAV needs (persistent locks bound to the creating credential and shared
+with every write path, atomic replacement of directories, server-side copy,
+ETags and preconditions). `serve` now answers WebDAV on `/dav` with its
+own handler: listing, reading with ranges, uploading (committed only after
+the whole body arrived), folders, copy, move, delete, and persistent locks
+([ADR 0011](docs/decisions/0011-webdav-and-mounts.md)). It has been tested
+through the application and over loopback TLS, not yet with rclone or any
+other real client; until `init-keys` has run, `/dav` answers 501. Mounts,
+scheduled backups, the full admin UI, mirroring, and cloud adapters are not
+implemented. There is no command or page to add accounts yet (only the
+library API), so a `serve` on a fresh state directory has no hosts to store
+file content on. Planned filenames and API routes are not existing code. See
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 

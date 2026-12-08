@@ -20,15 +20,24 @@ local dir and/or accounts, retention, restore; `init-keys`/`restore` CLI;
 ADR 0008). M2-1 exists: `src/auth/` (owner Argon2id login, sessions, device
 credentials, commit fence; `init-owner`/`reset-password` CLI; ADR 0009). M2-2
 exists: `src/http/` (HTTPS-only `serve`, default-deny routing, session/CSRF/
-Origin and device Basic guards, `/dav` answering 501, minimal device/session
+Origin and device Basic guards, the `/dav` boundary, minimal device/session
 page, PEM or generated self-signed certificate; ADR 0010). M2-3 exists:
 `src/http/limit.rs` (login rate limits per source and global) and the log
 checks (`tests/log_sites.rs`, binary log test); the M2 gate passed on Linux.
 M3 is in progress (ADR 0011; owner chose an own WebDAV handler, not
 dav-server, and persistent locks): M3-1 exists, reads fetch only the needed
 rows with ranged gets and bounded read-ahead (`src/storage/pool/read.rs`).
-The Python prototype has been removed. WebDAV, the full admin UI,
-scheduled backups, mirrors, and providers do not exist. Do not report them as working.
+M3-2 exists: persistent WebDAV locks bound to the creating credential
+(`src/namespace/locks.rs`, migration 0007), the `Actor` every namespace change
+is checked against (fence plus lock tokens), atomic replacement of
+directories (`MoveMode::Replace`), server-side copy by re-encoding
+(`src/storage/pool/copy.rs`), and ETags with `If-Match` preconditions.
+M3-3 exists: the own WebDAV handler `src/http/dav/` (all methods, `If`
+header, quick-xml, streamed GET bounded to 16 at once, PUT committed only
+after the whole body; 501 without a data key; ADR 0011 section 3), tested
+through the router and loopback TLS (`tests/dav.rs`), not yet with any real
+client. The Python prototype has been removed. Mounts (rclone, M3-4), the
+full admin UI, scheduled backups, mirrors, and providers do not exist. Do not report them as working.
 
 ## Checks
 
@@ -70,7 +79,7 @@ or co-locate different indexes to conceal insufficient accounts.
 
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
-questions), the verification practice, and the next step (M3-2).
+questions), the verification practice, and the next step (M3-4).
 
 ## Read on demand
 

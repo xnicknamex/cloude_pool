@@ -1,6 +1,6 @@
 # Rust implementation plan and integration gates
 
-Language status: **Rust accepted by the owner; M1a, M1b, M2-1, and M2-2 implemented**
+Language status: **Rust accepted by the owner; M1a, M1b, M2, and M3-1 to M3-3 implemented**
 (selected toolchain and crates are recorded in ADR 0003 and ADR 0004).
 Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
 the v2 plan, and the explicit Rust selection. This document turns that assessment
@@ -30,6 +30,7 @@ Do not reopen the language comparison as the next task.
 |---|---|---|
 | Runtime and HTTP | **Selected (M2-2, ADR 0010):** Tokio 1.54.1 (+`net`, `signal`), axum 0.8.9 (`http1`, `tokio`, `form`), hyper 1.13.1 and hyper-util 0.1.21, HTTP/1.1 only | Connections, handshakes, header waits, form bodies, and request time bounded; tracked connection tasks and drain |
 | Mount protocol | **Owner decision (2026-12-08, ADR 0011):** own WebDAV handler on axum, not dav-server; locks persistent in SQLite | DAV-1 to DAV-5 below as behavior gates for our handler; DAV-6 (a dav-server advisory) no longer applies |
+| WebDAV XML and headers | **Selected (M3-3, ADR 0011 section 3; owner chose quick-xml):** quick-xml 0.42.0 (MIT, default features off; new in the lock, with memchr already present); percent-encoding 2.3.2 and httpdate 1.0.3 as direct dependencies (both already in the lock through hyper/url) | DOCTYPE refused, depth/element/body bounds, re-serialized lock owners; cargo deny/audit clean at M3-3 |
 | SQLite | Prefer SQLx SQLite | Short transactions, consistent snapshots, actual linked SQLite version |
 | SQLite alternative | rusqlite behind a bounded database worker | Use instead if driver/backup evaluation warrants; do not casually mix both |
 | Human passwords | **Selected (M2-1, ADR 0009):** argon2 0.6.0, Argon2id m=19 MiB t=2 p=1, at most 2 concurrent, refused beyond; rpassword 7.5.5 for no-echo prompts | rpassword's unsafe termios/console FFI reviewed; Windows prompt untested |
@@ -71,6 +72,9 @@ run by this revision and not assumptions about all later releases. The owner
 then chose an own WebDAV handler instead (ADR 0011, 2026-12-08): DAV-1 to
 DAV-5 remain behavior gates our handler must pass as regression tests before
 M3 completes, and DAV-6 concerns only dav-server and no longer applies.
+M3-3 added the regression tests (`tests/dav.rs`, ADR 0011 section 3); they
+run against the handler through the router with local accounts, not against
+real WebDAV clients.
 
 | ID | Assessment finding | CloudPool integration requirement |
 |---|---|---|

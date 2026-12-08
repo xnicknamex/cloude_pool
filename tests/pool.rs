@@ -16,11 +16,13 @@ use cloude_pool::hosts::{
     AccountId, Backend, Condition, Faults, FaultyBackend, Host, HostId, LocalDiskConfig,
     ObjectName, Registry,
 };
-use cloude_pool::namespace::{CommitPrecondition, FileVersionId, NamespaceError, VersionState};
+use cloude_pool::namespace::{
+    Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, VersionState,
+};
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{
-    BackendSet, CleanupReport, Pool, PoolError, PoolKeys, PoolOptions, ShardState,
+    BackendSet, CleanupReport, CopyDepth, Pool, PoolError, PoolKeys, PoolOptions, ShardState,
 };
 use common::{TestPool, data, p, raw_pool};
 
@@ -1287,4 +1289,226 @@ async fn database_backstops_guard_content_and_acknowledgement() {
             .await,
         Err(PoolError::NoCompleteHost { .. })
     ));
+}
+
+// ---------------------------------------------------------------- server-side copy (M3-2)
+
+impl World {
+    async fn copy(
+        &self,
+        from: &str,
+        to: &str,
+        mode: MoveMode,
+        depth: CopyDepth,
+        hosts: &[HostId],
+    ) -> Result<cloude_pool::storage::pool::CopyOutcome, PoolError> {
+        self.pool()
+            .copy(&p(from), &p(to), mode, depth, hosts, &Actor::system())
+            .await
+    }
+
+    /// Versions by state: (staged, committed, abandoned).
+    async fn version_states(&self) -> (i64, i64, i64) {
+        let pool = raw_pool(&self.metadata_path()).await;
+        let counts = sqlx::query_as(
+            "SELECT COALESCE(SUM(state = 'staged'), 0), COALESCE(SUM(state = 'committed'), 0), \
+             COALESCE(SUM(state = 'abandoned'), 0) FROM file_versions",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        counts
+    }
+
+    async fn names(&self, path: &str) -> Vec<String> {
+        common::names(&self.pool.ns, path).await
+    }
+}
+
+#[tokio::test]
+async fn a_copied_file_is_a_new_version_with_its_own_objects() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    let b = w.host("b", 5).await;
+    w.open_small().await;
+    let bytes = data(300 * KIB + 7, 41);
+    let source = w.put_file("/src.bin", &[a], &bytes).await;
+
+    let outcome = w
+        .copy(
+            "/src.bin",
+            "/dst.bin",
+            MoveMode::NoReplace,
+            CopyDepth::Infinity,
+            &[a, b],
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.replaced);
+    assert_eq!((outcome.directories, outcome.files), (0, 1));
+    assert_eq!(outcome.bytes, bytes.len() as u64);
+    let copy = outcome.node.current_version.unwrap();
+    assert_ne!(copy, source);
+    assert_ne!(
+        outcome.node.etag,
+        w.pool.ns.stat(&p("/src.bin")).await.unwrap().etag
+    );
+    assert_eq!(w.read_path("/dst.bin").await, bytes);
+    assert_eq!(w.read_path("/src.bin").await, bytes);
+
+    // New objects on the hosts the copy asked for; nothing shared.
+    let source_names: std::collections::HashSet<_> = w
+        .shard_rows(source)
+        .await
+        .into_iter()
+        .map(|r| r.4)
+        .collect();
+    let copy_rows = w.shard_rows(copy).await;
+    assert!(copy_rows.iter().all(|r| !source_names.contains(&r.4)));
+    let copies = w.pool().host_copies(copy).await.unwrap();
+    assert_eq!(copies.len(), 2);
+    assert!(copies.iter().all(|c| c.is_complete()));
+    assert_eq!(w.version_states().await, (0, 2, 0));
+}
+
+#[tokio::test]
+async fn a_directory_copy_appears_complete_with_empty_members() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    w.open_small().await;
+    let ns = &w.pool.ns;
+    ns.create_dir(&p("/t")).await.unwrap();
+    ns.create_dir(&p("/t/sub")).await.unwrap();
+    ns.create_dir(&p("/t/empty")).await.unwrap();
+    let one = data(100 * KIB, 1);
+    let three = data(70 * KIB, 3);
+    w.put_file("/t/one", &[a], &one).await;
+    w.put_file("/t/sub/zero", &[a], &[]).await;
+    w.put_file("/t/sub/Three", &[a], &three).await;
+
+    let outcome = w
+        .copy("/t", "/u", MoveMode::NoReplace, CopyDepth::Infinity, &[a])
+        .await
+        .unwrap();
+    assert_eq!((outcome.directories, outcome.files), (3, 3));
+    assert_eq!(outcome.bytes, (100 + 70) * KIB);
+    assert_eq!(w.names("/u").await, ["empty", "one", "sub"]);
+    assert_eq!(w.names("/u/sub").await, ["Three", "zero"]);
+    assert!(w.names("/u/empty").await.is_empty());
+    assert_eq!(w.read_path("/u/one").await, one);
+    assert_eq!(w.read_path("/u/sub/Three").await, three);
+    assert_eq!(
+        w.pool.ns.stat(&p("/u/sub/zero")).await.unwrap().size_bytes,
+        Some(0)
+    );
+    assert_eq!(w.names("/t/sub").await, ["Three", "zero"]);
+
+    // Depth 0 copies the directory without its members.
+    let shallow = w
+        .copy("/t", "/z", MoveMode::NoReplace, CopyDepth::Zero, &[a])
+        .await
+        .unwrap();
+    assert_eq!((shallow.directories, shallow.files), (1, 0));
+    assert!(w.names("/z").await.is_empty());
+}
+
+#[tokio::test]
+async fn copy_replaces_only_when_allowed_and_never_into_itself() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    w.open_small().await;
+    let ns = &w.pool.ns;
+    ns.create_dir(&p("/t")).await.unwrap();
+    ns.create_dir(&p("/t/sub")).await.unwrap();
+    let new = data(10 * KIB, 5);
+    w.put_file("/t/f", &[a], &new).await;
+    ns.create_dir(&p("/u")).await.unwrap();
+    w.put_file("/u/old", &[a], &data(5 * KIB, 6)).await;
+    let before = w.version_states().await;
+
+    // Refused before any transfer: no version is even staged.
+    for (from, to, mode, expected) in [
+        ("/t", "/u", MoveMode::NoReplace, "exists"),
+        ("/t", "/U", MoveMode::NoReplace, "exists"),
+        ("/t/f", "/u", MoveMode::ReplaceFile, "exists"),
+        ("/t", "/t", MoveMode::NoReplace, "exists"),
+        ("/t", "/t", MoveMode::Replace, "contains"),
+        ("/t/sub", "/t", MoveMode::Replace, "contains"),
+        ("/t", "/t/sub/t", MoveMode::NoReplace, "self"),
+        ("/t", "/missing/t", MoveMode::NoReplace, "missing"),
+        ("/missing", "/x", MoveMode::NoReplace, "missing"),
+    ] {
+        let result = w.copy(from, to, mode, CopyDepth::Infinity, &[a]).await;
+        let ok = matches!(
+            (&result, expected),
+            (
+                Err(PoolError::Namespace(NamespaceError::AlreadyExists(_))),
+                "exists"
+            ) | (
+                Err(PoolError::Namespace(
+                    NamespaceError::DestinationContainsSource { .. }
+                )),
+                "contains",
+            ) | (
+                Err(PoolError::Namespace(NamespaceError::MoveIntoSelf { .. })),
+                "self"
+            ) | (
+                Err(PoolError::Namespace(NamespaceError::NotFound(_))),
+                "missing"
+            )
+        );
+        assert!(ok, "{from} -> {to} {mode:?}: {result:?}");
+    }
+    assert_eq!(w.version_states().await, before);
+
+    let outcome = w
+        .copy("/t", "/u", MoveMode::Replace, CopyDepth::Infinity, &[a])
+        .await
+        .unwrap();
+    assert!(outcome.replaced);
+    assert_eq!(w.names("/u").await, ["f", "sub"]);
+    assert_eq!(w.read_path("/u/f").await, new);
+    // A file replaces a directory too.
+    w.copy("/t/f", "/u", MoveMode::Replace, CopyDepth::Infinity, &[a])
+        .await
+        .unwrap();
+    assert_eq!(w.read_path("/u").await, new);
+}
+
+#[tokio::test]
+async fn a_failed_copy_publishes_nothing_and_abandons_what_it_staged() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    let b = w.host("b", 5).await;
+    w.open_small().await;
+    let ns = &w.pool.ns;
+    ns.create_dir(&p("/t")).await.unwrap();
+    w.put_file("/t/a-first", &[a], &data(50 * KIB, 7)).await;
+    let broken = w.put_file("/t/b-second", &[a], &data(50 * KIB, 8)).await;
+    // Three of five indexes of the second file are lost: it cannot be read.
+    for (_, index, _, account, name, _) in w.shard_rows(broken).await {
+        if index < 3 {
+            std::fs::remove_file(w.object_file(account, &name)).unwrap();
+        }
+    }
+    let objects_before = w.stored_objects();
+
+    let result = w
+        .copy("/t", "/u", MoveMode::NoReplace, CopyDepth::Infinity, &[b])
+        .await;
+    assert!(
+        matches!(result, Err(PoolError::NotEnoughShards { .. })),
+        "{result:?}"
+    );
+    assert!(matches!(
+        w.pool.ns.stat(&p("/u")).await,
+        Err(NamespaceError::NotFound(_))
+    ));
+    // The first file's copy was staged, then abandoned and deleted.
+    let (staged, _, abandoned) = w.version_states().await;
+    assert_eq!(staged, 0);
+    assert!(abandoned >= 1, "{abandoned}");
+    assert_eq!(w.stored_objects(), objects_before);
+    assert_eq!(w.reserved_rows().await, 0);
 }

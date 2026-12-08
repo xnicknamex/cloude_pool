@@ -22,7 +22,7 @@ use cloude_pool::clock::{SystemWallClock, WallClock};
 use cloude_pool::config::{Config, ReadConnections};
 use cloude_pool::hosts::Backend;
 use cloude_pool::http::tls::{CertOrigin, TlsSource};
-use cloude_pool::keys::{Keyring, RecoveryKey};
+use cloude_pool::keys::{KeyError, Keyring, RecoveryKey};
 use cloude_pool::metadata::MetadataStore;
 use cloude_pool::state::StateLock;
 use zeroize::Zeroizing;
@@ -260,6 +260,7 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
+    let dav = open_dav(store, clock.clone()).await?;
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
     let loaded = cloude_pool::http::tls::load(tls, store.state_dir(), now)?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -278,7 +279,7 @@ async fn serve_store(
         cloude_pool::http::LoginLimits::default(),
         Arc::new(cloude_pool::clock::SystemClock::new()),
     );
-    let app = cloude_pool::http::router(auth, clock, limiter);
+    let app = cloude_pool::http::router(auth, clock, limiter, dav);
     cloude_pool::http::server::serve(
         listener,
         loaded.config,
@@ -289,6 +290,33 @@ async fn serve_store(
     .await;
     println!("stopped");
     Ok(())
+}
+
+/// The WebDAV service over the content pool, or `None` (with a notice)
+/// while no data key exists. Recovery from the previous run happens here.
+async fn open_dav(
+    store: &MetadataStore,
+    clock: Arc<SystemWallClock>,
+) -> Result<Option<cloude_pool::http::dav::Dav>, Box<dyn std::error::Error>> {
+    use cloude_pool::storage::pool::{BackendSet, Pool, PoolOptions};
+    let keys = match Keyring::new(store).load().await {
+        Ok(keys) => keys,
+        Err(KeyError::NotInitialized) => {
+            println!("WebDAV: unavailable until `cloude_pool init-keys` has run");
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let backends = BackendSet::open_localdisk(&cloude_pool::hosts::Registry::new(store)).await?;
+    let (pool, report) =
+        Pool::open_with_clock(store, keys, backends, PoolOptions::default(), clock.clone()).await?;
+    println!("WebDAV: pool opened; recovery: {report:?}");
+    Ok(Some(cloude_pool::http::dav::Dav::new(
+        store,
+        pool,
+        clock,
+        cloude_pool::http::dav::DavOptions::default(),
+    )))
 }
 
 /// Completes on Ctrl-C, or on SIGTERM where it exists. A signal source

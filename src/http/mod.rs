@@ -6,12 +6,13 @@
 //! | `/login` | public, rate-limited ([`limit`]) | login form; no pool metadata |
 //! | `/admin/...`, `/logout` | owner session (+ CSRF/Origin for POST) | devices and sessions |
 //! | `/api/...` | owner session | nothing yet (404 after authentication) |
-//! | `/dav`, `/dav/...` | device Basic or owner session | 501 after authentication (WebDAV is M3) |
+//! | `/dav`, `/dav/...` | device Basic or owner session | WebDAV ([`dav`]); 501 without a data key |
 //! | anything else | nobody | 404 |
 //!
 //! Every response carries the security headers in [`security_headers`].
 
 mod admin;
+pub mod dav;
 mod guard;
 mod html;
 mod limit;
@@ -51,16 +52,24 @@ pub(crate) struct AppState {
     auth: Auth,
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
+    dav: Option<Arc<dav::Dav>>,
 }
 
 /// The complete application: every route, guard, and response header.
 /// Login attempts are charged to `limiter`, by the [`ClientAddr`] the
-/// server puts into each request.
-pub fn router(auth: Auth, clock: Arc<dyn WallClock>, limiter: LoginLimiter) -> Router {
+/// server puts into each request. Without `dav` (no data key yet),
+/// `/dav` answers 501 after authentication.
+pub fn router(
+    auth: Auth,
+    clock: Arc<dyn WallClock>,
+    limiter: LoginLimiter,
+    dav: Option<dav::Dav>,
+) -> Router {
     let state = AppState {
         auth,
         clock,
         limiter,
+        dav: dav.map(Arc::new),
     };
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
@@ -87,10 +96,13 @@ pub fn router(auth: Auth, clock: Arc<dyn WallClock>, limiter: LoginLimiter) -> R
         .merge(owner)
         .layer(DefaultBodyLimit::max(FORM_LIMIT))
         .layer(middleware::from_fn(deadline));
+    // No browser deadline and no form limit: bodies stream, and PUT
+    // bounds itself by its declared length.
     let dav = Router::new()
-        .route("/dav", any(dav_unavailable))
-        .route("/dav/", any(dav_unavailable))
-        .route("/dav/{*rest}", any(dav_unavailable))
+        .route("/dav", any(dav_handler))
+        .route("/dav/", any(dav_handler))
+        .route("/dav/{*rest}", any(dav_handler))
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), guard::dav));
     browser
         .merge(dav)
@@ -131,11 +143,19 @@ async fn not_found() -> Response {
 }
 
 /// Reached only after [`guard::dav`] authenticated the request and checked
-/// its capability. WebDAV itself arrives in M3.
-async fn dav_unavailable(
-    axum::Extension(guard::DavGrant(_grant)): axum::Extension<guard::DavGrant>,
+/// its capability.
+async fn dav_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Extension(guard::DavGrant(grant)): axum::Extension<guard::DavGrant>,
+    request: Request,
 ) -> Response {
-    plain(StatusCode::NOT_IMPLEMENTED, "WebDAV is not available yet")
+    match state.dav {
+        Some(dav) => dav.handle(grant, request).await,
+        None => plain(
+            StatusCode::NOT_IMPLEMENTED,
+            "WebDAV is not available: no data key; run init-keys",
+        ),
+    }
 }
 
 pub(crate) fn plain(status: StatusCode, message: &'static str) -> Response {

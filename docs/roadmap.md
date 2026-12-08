@@ -9,8 +9,9 @@ implemented: M2-1 (owner, sessions, device credentials, commit fence; ADR
 0009), M2-2 (HTTPS service, authentication boundaries; ADR 0010), and M2-3
 (login rate limits, log check, gate; ADR 0010), with the M2 gate recorded in
 [verification](verification.md) for Linux only. M3 is in progress (ADR
-0011): M3-1 (row-granular streaming reads) is implemented; M3-2 to M3-4 are
-not. A phase's written test cases are not
+0011): M3-1 (row-granular streaming reads), M3-2 (namespace operations
+and persistent locks), and M3-3 (the WebDAV handler) are implemented; M3-4
+(rclone mounts, the gate) is not. A phase's written test cases are not
 execution evidence. Real cloud use is deliberately late.
 
 ## Phase boundary
@@ -95,9 +96,10 @@ semantics. Authenticate even discovery/listing methods and both MOVE/COPY paths.
 Handle ETags/conditional writes and the lock behavior shared with browser actions.
 
 Slices (ADR 0011): M3-1 row-granular streaming reads (implemented
-2026-12-08); M3-2 namespace operations and persistent locks; M3-3 the own
-WebDAV handler (owner decision: not dav-server); M3-4 rclone mounts and the
-gate.
+2026-12-08); M3-2 namespace operations and persistent locks (implemented
+2026-12-08); M3-3 the own
+WebDAV handler (owner decision: not dav-server; implemented 2026-12-08 with
+DAV-1 to DAV-5 as regression tests); M3-4 rclone mounts and the gate.
 
 Before wiring DAV GET, replace whole-stripe reads with row-granular streaming
 reads (ADR 0007 section 5; done in M3-1). The M1b-4 read path downloads k whole shard objects

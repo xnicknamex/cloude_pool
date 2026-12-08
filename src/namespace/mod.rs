@@ -8,13 +8,23 @@
 //! Deleting a node writes a tombstone (`deleted_at_ms`); rows are kept so that
 //! node IDs are never reused and old file versions stay attributable.
 
+pub mod locks;
 pub mod path;
 
 use std::fmt;
+use std::sync::Arc;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
+use crate::clock::{SystemWallClock, WallClock};
+use crate::metadata::{
+    BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, in_transaction,
+};
+pub use locks::{
+    Actor, LockDepth, LockHolder, LockInfo, LockOutcome, LockRequest, LockToken, MAX_LIVE_LOCKS,
+    MAX_LOCK_OWNER_BYTES, MAX_LOCK_TIMEOUT,
+};
+use locks::{Scope, drop_locks_in_subtree, require_unlocked};
 pub use path::{Name, NamespacePath, PathError};
 
 /// Largest page [`Namespace::list_dir`] returns.
@@ -101,6 +111,41 @@ pub struct Node {
     pub size_bytes: Option<u64>,
     pub created_at_ms: i64,
     pub modified_at_ms: i64,
+    /// For files: the entity tag of the current version. Directories have
+    /// none.
+    pub etag: Option<ETag>,
+}
+
+/// Strong entity tag of a committed file version: its id and commit time.
+/// The commit time guards against an id issued again after a metadata
+/// restore rolled the id sequence back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ETag {
+    pub version: FileVersionId,
+    pub committed_at_ms: i64,
+}
+
+impl ETag {
+    /// Parses the quoted form [`fmt::Display`] writes, e.g. `"12.1796000000000"`.
+    /// A weak tag (`W/"..."`) or any other form is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+        let (version, committed) = inner.split_once('.')?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(version) || !digits(committed) {
+            return None;
+        }
+        Some(Self {
+            version: FileVersionId(version.parse().ok()?),
+            committed_at_ms: committed.parse().ok()?,
+        })
+    }
+}
+
+impl fmt::Display for ETag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{}.{}\"", self.version.0, self.committed_at_ms)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +192,11 @@ pub enum CommitPrecondition {
     MustNotExist,
     /// Fail unless a file exists whose current version is this one.
     CurrentVersion(FileVersionId),
+    /// Fail unless a file exists (HTTP `If-Match: *`).
+    MustExist,
+    /// Fail unless a file exists whose current version has this entity tag
+    /// (HTTP `If-Match`).
+    Matches(ETag),
 }
 
 /// How [`Namespace::move_node`] treats an existing destination.
@@ -158,6 +208,12 @@ pub enum MoveMode {
     /// The replaced node is tombstoned; its versions are retained.
     /// Directories are never replaced.
     ReplaceFile,
+    /// Atomically replace whatever exists at the destination, file or
+    /// directory, as WebDAV `Overwrite: T` does (owner decision
+    /// 2026-12-08): the destination and its subtree are tombstoned in the
+    /// same transaction, their versions retained. The destination must not
+    /// contain the source.
+    Replace,
 }
 
 /// Opaque keyset-pagination cursor for [`Namespace::list_dir`].
@@ -203,11 +259,39 @@ pub enum NamespaceError {
     IsADirectory(NamespacePath),
     #[error("the root directory cannot be {0}")]
     RootImmutable(&'static str),
-    #[error("cannot move {from} into its own subtree at {to}")]
+    #[error("cannot move or copy {from} into its own subtree at {to}")]
     MoveIntoSelf {
         from: NamespacePath,
         to: NamespacePath,
     },
+    #[error("cannot replace {to}: it contains the source {from}")]
+    DestinationContainsSource {
+        from: NamespacePath,
+        to: NamespacePath,
+    },
+    #[error("{path} is locked")]
+    Locked {
+        /// The root of the lock that refused the change.
+        path: NamespacePath,
+    },
+    #[error("no such live lock covers this path")]
+    LockNotFound,
+    #[error("the lock belongs to another credential")]
+    LockNotHeld,
+    #[error("this caller cannot hold locks")]
+    NoLockHolder,
+    #[error("lock owner description of {0} bytes is too long")]
+    LockOwnerTooLong(usize),
+    #[error("at most {0} locks may be live at once")]
+    TooManyLocks(usize),
+    #[error("not permitted: {0}")]
+    NotPermitted(&'static str),
+    #[error("change refused: {0}")]
+    Fenced(#[from] FenceRejected),
+    #[error("the operation would touch more than {limit} nodes")]
+    TooManyNodes { limit: usize },
+    #[error("random number generator: {0}")]
+    Random(String),
     #[error("{0} not found")]
     VersionNotFound(FileVersionId),
     #[error("{id} is {state:?}, not staged")]
@@ -240,10 +324,18 @@ pub enum NamespaceError {
 }
 
 /// Namespace operations over a [`MetadataStore`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Namespace {
     writer: SqlitePool,
     reader: SqlitePool,
+    /// Timestamps and lock expiry.
+    clock: Arc<dyn WallClock>,
+}
+
+impl fmt::Debug for Namespace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Namespace").finish_non_exhaustive()
+    }
 }
 
 /// Builds a static `SELECT` over nodes joined with their
@@ -252,7 +344,8 @@ macro_rules! select_nodes {
     ($where_clause:literal) => {
         concat!(
             "SELECT n.id, n.parent_id, n.name, n.name_key, n.kind, ",
-            "n.current_version_id, v.size_bytes, n.created_at_ms, n.modified_at_ms ",
+            "n.current_version_id, v.size_bytes, v.committed_at_ms, n.created_at_ms, ",
+            "n.modified_at_ms ",
             "FROM nodes n LEFT JOIN file_versions v ON v.id = n.current_version_id ",
             $where_clause
         )
@@ -268,6 +361,7 @@ struct NodeRow {
     kind: String,
     current_version_id: Option<i64>,
     size_bytes: Option<i64>,
+    committed_at_ms: Option<i64>,
     created_at_ms: i64,
     modified_at_ms: i64,
 }
@@ -281,6 +375,19 @@ impl NodeRow {
                     .map_err(|_| NamespaceError::Corrupt(format!("negative size {size}")))
             })
             .transpose()?;
+        let etag = match (self.current_version_id, self.committed_at_ms) {
+            (Some(version), Some(committed_at_ms)) => Some(ETag {
+                version: FileVersionId(version),
+                committed_at_ms,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(NamespaceError::Corrupt(format!(
+                    "node {} has a current version that is not committed",
+                    self.id
+                )));
+            }
+        };
         Ok(Node {
             id: NodeId(self.id),
             parent_id: self.parent_id.map(NodeId),
@@ -290,6 +397,7 @@ impl NodeRow {
             size_bytes,
             created_at_ms: self.created_at_ms,
             modified_at_ms: self.modified_at_ms,
+            etag,
         })
     }
 }
@@ -321,10 +429,21 @@ impl VersionRow {
 
 impl Namespace {
     pub fn new(store: &MetadataStore) -> Self {
+        Self::with_clock(store, Arc::new(SystemWallClock))
+    }
+
+    /// As [`Namespace::new`], with `clock` for timestamps and lock expiry.
+    pub fn with_clock(store: &MetadataStore, clock: Arc<dyn WallClock>) -> Self {
         Self {
             writer: store.writer().clone(),
             reader: store.reader().clone(),
+            clock,
         }
+    }
+
+    /// The current time of this namespace's clock.
+    pub(crate) fn now(&self) -> Result<i64, NamespaceError> {
+        self.clock.unix_ms().ok_or(NamespaceError::Clock)
     }
 
     /// Returns the live node at `path`.
@@ -385,45 +504,57 @@ impl Namespace {
         Ok(ListPage { entries, next })
     }
 
-    /// Creates an empty directory. The parent must exist.
+    /// Creates an empty directory. The parent must exist. Acts as
+    /// [`Actor::system`]: locks are honored, none can be satisfied.
     pub async fn create_dir(&self, path: &NamespacePath) -> Result<Node, NamespaceError> {
-        let Some((parent_path, name)) = path.split_last() else {
-            return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
-        };
-        let now = now_ms()?;
-        in_transaction(&self.writer, BEGIN_WRITE, async |conn: &mut SqliteConnection| {
-            let parent = resolve_directory(conn, &parent_path).await?;
-            if lookup_child(conn, parent.id, &name.key()).await?.is_some() {
-                return Err(NamespaceError::AlreadyExists(path.clone()));
-            }
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO nodes (parent_id, name, name_key, kind, created_at_ms, modified_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-            )
-            .bind(parent.id)
-            .bind(name.as_str())
-            .bind(name.key())
-            .bind(NodeKind::Directory.as_sql())
-            .bind(now)
-            .bind(now)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| map_unique_violation(e, path))?;
-            touch(conn, parent.id, now).await?;
-            node_by_id(conn, id).await?.into_node()
-        })
+        self.create_dir_as(path, &Actor::system()).await
+    }
+
+    /// [`Namespace::create_dir`] for `actor`: its fence is re-checked and
+    /// the locks on the parent must be satisfied, in the same transaction.
+    pub async fn create_dir_as(
+        &self,
+        path: &NamespacePath,
+        actor: &Actor<'_>,
+    ) -> Result<Node, NamespaceError> {
+        let now = self.now()?;
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                actor.check_fence(conn).await?;
+                let id = create_dir_in(conn, path, actor, now).await?;
+                node_by_id(conn, id).await?.into_node()
+            },
+        )
         .await
     }
 
     /// Renames and/or moves the node at `from` to `to`, keeping its ID.
     /// The destination parent must be an existing directory. A directory
     /// cannot be moved into itself or its own subtree. A rename that changes
-    /// only case or Unicode normalization is allowed.
+    /// only case or Unicode normalization is allowed. Acts as
+    /// [`Actor::system`].
     pub async fn move_node(
         &self,
         from: &NamespacePath,
         to: &NamespacePath,
         mode: MoveMode,
+    ) -> Result<Node, NamespaceError> {
+        self.move_node_as(from, to, mode, &Actor::system()).await
+    }
+
+    /// [`Namespace::move_node`] for `actor`. In one transaction: the fence
+    /// is re-checked; the locks on both parents, on the source subtree, and
+    /// on a replaced destination subtree must be satisfied; a replaced
+    /// destination is tombstoned; locks rooted in the moved or replaced
+    /// subtrees are removed (a lock does not move with its node).
+    pub async fn move_node_as(
+        &self,
+        from: &NamespacePath,
+        to: &NamespacePath,
+        mode: MoveMode,
+        actor: &Actor<'_>,
     ) -> Result<Node, NamespaceError> {
         if from.is_root() {
             return Err(NamespaceError::RootImmutable("moved"));
@@ -432,11 +563,12 @@ impl Namespace {
             return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
         };
         let to_key = to_name.key();
-        let now = now_ms()?;
+        let now = self.now()?;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
+                actor.check_fence(conn).await?;
                 let source = resolve(conn, from).await?;
                 let dest_parent = resolve_directory(conn, &to_parent_path).await?;
 
@@ -448,7 +580,11 @@ impl Namespace {
                         to: to.clone(),
                     });
                 }
+                let source_parent = source.parent_id.ok_or_else(|| {
+                    NamespaceError::Corrupt(format!("non-root node {} has no parent", source.id))
+                })?;
 
+                let mut replaced = None;
                 if let Some(existing) = lookup_child(conn, dest_parent.id, &to_key).await? {
                     if existing.id == source.id {
                         // Same entry: a no-op, or a case/normalization-only rename.
@@ -456,19 +592,25 @@ impl Namespace {
                             return source.into_node();
                         }
                     } else {
-                        let replaceable = mode == MoveMode::ReplaceFile
-                            && source.kind == NodeKind::File.as_sql()
-                            && existing.kind == NodeKind::File.as_sql();
-                        if !replaceable {
-                            return Err(NamespaceError::AlreadyExists(to.clone()));
-                        }
-                        tombstone(conn, existing.id, now).await?;
+                        check_replaceable(conn, mode, source.id, &source.kind, &existing, from, to)
+                            .await?;
+                        replaced = Some(existing.id);
                     }
                 }
 
-                let source_parent = source.parent_id.ok_or_else(|| {
-                    NamespaceError::Corrupt(format!("non-root node {} has no parent", source.id))
-                })?;
+                let mut scopes = vec![
+                    Scope::Node(source_parent),
+                    Scope::Subtree(source.id),
+                    Scope::Node(dest_parent.id),
+                ];
+                scopes.extend(replaced.map(Scope::Subtree));
+                require_unlocked(conn, actor, &scopes, now).await?;
+
+                if let Some(existing) = replaced {
+                    drop_locks_in_subtree(conn, existing, now).await?;
+                    tombstone_subtree(conn, existing, now).await?;
+                }
+                drop_locks_in_subtree(conn, source.id, now).await?;
                 sqlx::query("UPDATE nodes SET parent_id = ?, name = ?, name_key = ? WHERE id = ?")
                     .bind(dest_parent.id)
                     .bind(to_name.as_str())
@@ -491,24 +633,45 @@ impl Namespace {
     /// writing tombstones. The whole subtree is deleted in one transaction:
     /// either every node is tombstoned or none is. Names become reusable;
     /// node IDs are never reused; versions of deleted files are retained.
+    /// Acts as [`Actor::system`].
     ///
     /// The subtree is collected in a SQLite temp table (not in memory) and
     /// tombstoned deepest level first, so the "no live children" database
     /// trigger still guards every individual tombstone. The single writer is
     /// held for the duration; this is metadata-only work with no other I/O.
     pub async fn delete(&self, path: &NamespacePath) -> Result<DeleteSummary, NamespaceError> {
+        self.delete_as(path, &Actor::system()).await
+    }
+
+    /// [`Namespace::delete`] for `actor`: the fence is re-checked, the locks
+    /// on the parent and in the whole subtree must be satisfied, and the
+    /// locks rooted in the subtree are removed, in the same transaction.
+    pub async fn delete_as(
+        &self,
+        path: &NamespacePath,
+        actor: &Actor<'_>,
+    ) -> Result<DeleteSummary, NamespaceError> {
         if path.is_root() {
             return Err(NamespaceError::RootImmutable("deleted"));
         }
-        let now = now_ms()?;
+        let now = self.now()?;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
+                actor.check_fence(conn).await?;
                 let node = resolve(conn, path).await?;
                 let parent = node.parent_id.ok_or_else(|| {
                     NamespaceError::Corrupt(format!("non-root node {} has no parent", node.id))
                 })?;
+                require_unlocked(
+                    conn,
+                    actor,
+                    &[Scope::Node(parent), Scope::Subtree(node.id)],
+                    now,
+                )
+                .await?;
+                drop_locks_in_subtree(conn, node.id, now).await?;
                 let summary = tombstone_subtree(conn, node.id, now).await?;
                 touch(conn, parent, now).await?;
                 Ok(summary)
@@ -519,7 +682,7 @@ impl Namespace {
 
     /// Records a new, invisible file version of `size_bytes` logical bytes.
     pub async fn stage_version(&self, size_bytes: u64) -> Result<FileVersion, NamespaceError> {
-        let now = now_ms()?;
+        let now = self.now()?;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
@@ -531,18 +694,23 @@ impl Namespace {
     /// Atomically publishes a staged version at `path`: creates the file, or
     /// makes the version current for an existing file. The previously current
     /// version stays committed (retained). On any error nothing changes.
+    ///
+    /// This commits metadata only and does not check that content exists;
+    /// it acts as [`Actor::system`] and has no fenced variant. Client
+    /// requests commit through [`Pool::commit_as`](crate::storage::pool::Pool::commit_as),
+    /// which requires a complete host (ADR 0007 section 5).
     pub async fn commit_version(
         &self,
         version: FileVersionId,
         path: &NamespacePath,
         precondition: CommitPrecondition,
     ) -> Result<Node, NamespaceError> {
-        let now = now_ms()?;
+        let now = self.now()?;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
-                commit_version_in(conn, version, path, precondition, now).await
+                commit_version_in(conn, version, path, precondition, &Actor::system(), now).await
             },
         )
         .await
@@ -600,12 +768,15 @@ pub(crate) async fn stage_version_in(
     row.into_version()
 }
 
-/// [`Namespace::commit_version`] inside the caller's write transaction.
+/// [`Namespace::commit_version`] inside the caller's write transaction. The
+/// locks on the replaced file, or on the parent of a new file, must be
+/// satisfied by `actor`; its fence is the caller's to check.
 pub(crate) async fn commit_version_in(
     conn: &mut SqliteConnection,
     version: FileVersionId,
     path: &NamespacePath,
     precondition: CommitPrecondition,
+    actor: &Actor<'_>,
     now: i64,
 ) -> Result<Node, NamespaceError> {
     let Some((parent_path, name)) = path.split_last() else {
@@ -626,9 +797,13 @@ pub(crate) async fn commit_version_in(
         Some(file) => {
             let current = file.current_version_id.map(FileVersionId);
             let allowed = match precondition {
-                CommitPrecondition::Any => true,
+                CommitPrecondition::Any | CommitPrecondition::MustExist => true,
                 CommitPrecondition::MustNotExist => false,
                 CommitPrecondition::CurrentVersion(expected) => current == Some(expected),
+                CommitPrecondition::Matches(etag) => {
+                    current == Some(etag.version)
+                        && file.committed_at_ms == Some(etag.committed_at_ms)
+                }
             };
             if !allowed {
                 return Err(NamespaceError::PreconditionFailed {
@@ -636,6 +811,7 @@ pub(crate) async fn commit_version_in(
                     current,
                 });
             }
+            require_unlocked(conn, actor, &[Scope::Node(file.id)], now).await?;
             mark_committed(conn, version, file.id, now).await?;
             sqlx::query("UPDATE nodes SET current_version_id = ?, modified_at_ms = ? WHERE id = ?")
                 .bind(version.0)
@@ -646,12 +822,18 @@ pub(crate) async fn commit_version_in(
             file.id
         }
         None => {
-            if let CommitPrecondition::CurrentVersion(_) = precondition {
+            if matches!(
+                precondition,
+                CommitPrecondition::CurrentVersion(_)
+                    | CommitPrecondition::MustExist
+                    | CommitPrecondition::Matches(_)
+            ) {
                 return Err(NamespaceError::PreconditionFailed {
                     path: path.clone(),
                     current: None,
                 });
             }
+            require_unlocked(conn, actor, &[Scope::Node(parent.id)], now).await?;
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO nodes (parent_id, name, name_key, kind, current_version_id, \
              created_at_ms, modified_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -693,6 +875,14 @@ pub(crate) async fn abandon_version_in(
     Ok(())
 }
 
+/// The live node at `path`, inside the caller's transaction.
+pub(crate) async fn stat_in(
+    conn: &mut SqliteConnection,
+    path: &NamespacePath,
+) -> Result<Node, NamespaceError> {
+    resolve(conn, path).await?.into_node()
+}
+
 /// Metadata of any version, inside the caller's transaction.
 pub(crate) async fn file_version_in(
     conn: &mut SqliteConnection,
@@ -701,8 +891,201 @@ pub(crate) async fn file_version_in(
     version_by_id(conn, version).await?.into_version()
 }
 
-fn now_ms() -> Result<i64, NamespaceError> {
-    crate::clock::unix_now_ms().ok_or(NamespaceError::Clock)
+/// Creates a directory inside the caller's write transaction after checking
+/// the locks on its parent; returns its id.
+pub(crate) async fn create_dir_in(
+    conn: &mut SqliteConnection,
+    path: &NamespacePath,
+    actor: &Actor<'_>,
+    now: i64,
+) -> Result<i64, NamespaceError> {
+    let Some((parent_path, name)) = path.split_last() else {
+        return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
+    };
+    let parent = resolve_directory(conn, &parent_path).await?;
+    if lookup_child(conn, parent.id, &name.key()).await?.is_some() {
+        return Err(NamespaceError::AlreadyExists(path.clone()));
+    }
+    require_unlocked(conn, actor, &[Scope::Node(parent.id)], now).await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO nodes (parent_id, name, name_key, kind, created_at_ms, modified_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(parent.id)
+    .bind(name.as_str())
+    .bind(name.key())
+    .bind(NodeKind::Directory.as_sql())
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| map_unique_violation(e, path))?;
+    touch(conn, parent.id, now).await?;
+    Ok(id)
+}
+
+/// One node of a subtree to copy.
+#[derive(Debug, Clone)]
+pub(crate) struct CopyEntry {
+    /// Names below the copied root; empty for the root itself.
+    pub relative: Vec<Name>,
+    /// The version to copy and its size; `None` for a directory.
+    pub file: Option<(FileVersionId, u64)>,
+}
+
+/// A consistent snapshot of what a copy reads, parents before children.
+#[derive(Debug, Clone)]
+pub(crate) struct CopySource {
+    pub id: i64,
+    pub kind: NodeKind,
+    pub entries: Vec<CopyEntry>,
+}
+
+/// Snapshots the node at `from` and, if `recursive`, everything below it, in
+/// the caller's read transaction. More than `limit` nodes fail.
+pub(crate) async fn copy_snapshot_in(
+    conn: &mut SqliteConnection,
+    from: &NamespacePath,
+    recursive: bool,
+    limit: usize,
+) -> Result<CopySource, NamespaceError> {
+    fn entry(row: &NodeRow, relative: Vec<Name>) -> Result<CopyEntry, NamespaceError> {
+        let file = match (row.current_version_id, row.size_bytes) {
+            (Some(version), Some(size)) => Some((
+                FileVersionId(version),
+                u64::try_from(size)
+                    .map_err(|_| NamespaceError::Corrupt(format!("negative size {size}")))?,
+            )),
+            (None, None) => None,
+            _ => {
+                return Err(NamespaceError::Corrupt(format!(
+                    "node {} half a file",
+                    row.id
+                )));
+            }
+        };
+        Ok(CopyEntry { relative, file })
+    }
+
+    let root = resolve(conn, from).await?;
+    let kind = NodeKind::from_sql(&root.kind)?;
+    let mut entries = vec![entry(&root, Vec::new())?];
+    if kind == NodeKind::Directory && recursive {
+        let mut queue = std::collections::VecDeque::from([(root.id, Vec::<Name>::new())]);
+        while let Some((dir, relative)) = queue.pop_front() {
+            let room = limit.saturating_sub(entries.len()) + 1;
+            let children: Vec<NodeRow> = sqlx::query_as(select_nodes!(
+                "WHERE n.parent_id = ? AND n.deleted_at_ms IS NULL ORDER BY n.name_key LIMIT ?"
+            ))
+            .bind(dir)
+            .bind(i64::try_from(room).unwrap_or(i64::MAX))
+            .fetch_all(&mut *conn)
+            .await?;
+            for child in children {
+                let name = Name::new(child.name.clone()).map_err(|e| {
+                    NamespaceError::Corrupt(format!("stored name of node {}: {e}", child.id))
+                })?;
+                let mut path = relative.clone();
+                path.push(name);
+                entries.push(entry(&child, path.clone())?);
+                if entries.len() > limit {
+                    return Err(NamespaceError::TooManyNodes { limit });
+                }
+                if child.kind == NodeKind::Directory.as_sql() {
+                    queue.push_back((child.id, path));
+                }
+            }
+        }
+    }
+    if entries.len() > limit {
+        return Err(NamespaceError::TooManyNodes { limit });
+    }
+    Ok(CopySource {
+        id: root.id,
+        kind,
+        entries,
+    })
+}
+
+/// Checks, in the caller's transaction, that a copy of `source` may be
+/// placed at `to` under `mode` and `actor`'s locks. With `apply`, a
+/// destination to be replaced is tombstoned (and its locks removed), so the
+/// caller can then create the copy. Returns whether a destination existed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_copy_destination_in(
+    conn: &mut SqliteConnection,
+    source: &CopySource,
+    from: &NamespacePath,
+    to: &NamespacePath,
+    mode: MoveMode,
+    actor: &Actor<'_>,
+    apply: bool,
+    now: i64,
+) -> Result<bool, NamespaceError> {
+    let Some((parent_path, name)) = to.split_last() else {
+        return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
+    };
+    let dest_parent = resolve_directory(conn, &parent_path).await?;
+    if source.kind == NodeKind::Directory
+        && is_ancestor_or_self(conn, source.id, dest_parent.id).await?
+    {
+        return Err(NamespaceError::MoveIntoSelf {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    let mut scopes = vec![Scope::Node(dest_parent.id)];
+    let existing = lookup_child(conn, dest_parent.id, &name.key()).await?;
+    if let Some(existing) = &existing {
+        check_replaceable(
+            conn,
+            mode,
+            source.id,
+            source.kind.as_sql(),
+            existing,
+            from,
+            to,
+        )
+        .await?;
+        scopes.push(Scope::Subtree(existing.id));
+    }
+    require_unlocked(conn, actor, &scopes, now).await?;
+    if apply && let Some(existing) = &existing {
+        drop_locks_in_subtree(conn, existing.id, now).await?;
+        tombstone_subtree(conn, existing.id, now).await?;
+        touch(conn, dest_parent.id, now).await?;
+    }
+    Ok(existing.is_some())
+}
+
+/// Whether `mode` lets the source (`source_id`, of kind `source_kind`)
+/// replace `existing`.
+async fn check_replaceable(
+    conn: &mut SqliteConnection,
+    mode: MoveMode,
+    source_id: i64,
+    source_kind: &str,
+    existing: &NodeRow,
+    from: &NamespacePath,
+    to: &NamespacePath,
+) -> Result<(), NamespaceError> {
+    let file = NodeKind::File.as_sql();
+    match mode {
+        MoveMode::NoReplace => Err(NamespaceError::AlreadyExists(to.clone())),
+        MoveMode::ReplaceFile if source_kind != file || existing.kind != file => {
+            Err(NamespaceError::AlreadyExists(to.clone()))
+        }
+        MoveMode::ReplaceFile => Ok(()),
+        MoveMode::Replace => {
+            if is_ancestor_or_self(conn, existing.id, source_id).await? {
+                return Err(NamespaceError::DestinationContainsSource {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 fn map_unique_violation(error: sqlx::Error, path: &NamespacePath) -> NamespaceError {
@@ -856,15 +1239,6 @@ async fn tombstone_subtree(
         directories: count(directories)?,
         files: count(files)?,
     })
-}
-
-async fn tombstone(conn: &mut SqliteConnection, id: i64, now: i64) -> Result<(), NamespaceError> {
-    sqlx::query("UPDATE nodes SET deleted_at_ms = ? WHERE id = ?")
-        .bind(now)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
 }
 
 async fn version_by_id(

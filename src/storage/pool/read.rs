@@ -44,7 +44,7 @@ use crate::namespace::{
 };
 use crate::storage::format::{
     FRAME_PLAINTEXT_LEN, FormatError, HEADER_LEN, ShardHeader, ShardIndex, StripeGeometry,
-    VersionKeys, decode_stripe_range, verify_shard_object,
+    VersionIdentity, VersionKeys, decode_stripe_range, verify_shard_object,
 };
 
 /// One chosen shard object of a stripe: its checked header and the cells of
@@ -139,34 +139,7 @@ impl Pool {
         range: Range<u64>,
         sink: Sink<'_>,
     ) -> Result<u64, PoolError> {
-        let pool_id = self.pool_id;
-        let (identity, shards) = in_transaction(
-            &self.reader,
-            BEGIN_READ,
-            async |conn: &mut SqliteConnection| {
-                let v = namespace::file_version_in(conn, version).await?;
-                if v.state != VersionState::Committed {
-                    return Err(PoolError::NotReadable {
-                        version,
-                        state: v.state,
-                    });
-                }
-                if range.start > range.end || range.end > v.size_bytes {
-                    return Err(PoolError::RangeNotSatisfiable {
-                        start: range.start,
-                        end: range.end,
-                        len: v.size_bytes,
-                    });
-                }
-                let identity = rows::identity(conn, pool_id, version, v.size_bytes).await?;
-                let shards = match identity {
-                    Some(_) => rows::stored_shards(conn, version).await?,
-                    None => Vec::new(),
-                };
-                Ok((identity, shards))
-            },
-        )
-        .await?;
+        let (identity, shards) = self.read_plan(version, &range).await?;
         if range.is_empty() {
             return Ok(0);
         }
@@ -206,6 +179,42 @@ impl Pool {
         let ((), written) = tokio::try_join!(produce, consume)?;
         sink.flush().await.map_err(PoolError::Sink)?;
         Ok(written)
+    }
+
+    /// The version's identity and stored shards, if `range` can be read.
+    async fn read_plan(
+        &self,
+        version: FileVersionId,
+        range: &Range<u64>,
+    ) -> Result<(Option<VersionIdentity>, Vec<ShardRow>), PoolError> {
+        let pool_id = self.pool_id;
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let v = namespace::file_version_in(conn, version).await?;
+                if v.state != VersionState::Committed {
+                    return Err(PoolError::NotReadable {
+                        version,
+                        state: v.state,
+                    });
+                }
+                if range.start > range.end || range.end > v.size_bytes {
+                    return Err(PoolError::RangeNotSatisfiable {
+                        start: range.start,
+                        end: range.end,
+                        len: v.size_bytes,
+                    });
+                }
+                let identity = rows::identity(conn, pool_id, version, v.size_bytes).await?;
+                let shards = match identity {
+                    Some(_) => rows::stored_shards(conn, version).await?,
+                    None => Vec::new(),
+                };
+                Ok((identity, shards))
+            },
+        )
+        .await
     }
 
     /// Reads from the current version of the file at `path`.
@@ -314,40 +323,57 @@ impl Pool {
                     found: sources.len(),
                 });
             }
-            let expected = |index| ShardHeader {
-                identity: *keys.identity(),
-                stripe,
-                index,
-            };
-            let fetched: Vec<Option<Source>> = stream::iter(batch)
-                .map(|row| async move {
-                    let backend = self.backends.get(row.account)?;
-                    let mut raw = Vec::with_capacity(HEADER_LEN);
-                    backend
-                        .get(&row.name, 0..HEADER_LEN as u64, &mut raw)
-                        .await
-                        .ok()?;
-                    let header: [u8; HEADER_LEN] = raw.try_into().ok()?;
-                    // A header of another pool, version, stripe, or index is
-                    // this copy's fault: drop it before reading its rows.
-                    if ShardHeader::parse(&header).ok()? != expected(row.index) {
-                        return None;
-                    }
-                    Some(Source {
-                        index: row.index,
-                        row,
-                        header,
-                        rows_start: first_row,
-                        rows_end: first_row,
-                        cells: Vec::new(),
-                    })
-                })
+            let identity = *keys.identity();
+            // Futures are lazy: building them all starts nothing; the
+            // buffer runs at most `parallel_transfers` at once.
+            let opens: Vec<_> = batch
+                .into_iter()
+                .map(|row| self.open_source(row, identity, stripe, first_row))
+                .collect();
+            let fetched: Vec<Option<Source>> = stream::iter(opens)
                 .buffer_unordered(self.options.parallel_transfers)
                 .collect()
                 .await;
             sources.extend(fetched.into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Fetches the header of the shard object `row` and opens it as a
+    /// source, or `None` if it cannot be fetched or belongs elsewhere. A
+    /// method, for the reason given at [`Pool::fetch_source_rows`].
+    async fn open_source(
+        &self,
+        row: ShardRow,
+        identity: VersionIdentity,
+        stripe: u64,
+        first_row: u64,
+    ) -> Option<Source> {
+        let backend = self.backends.get(row.account)?;
+        let mut raw = Vec::with_capacity(HEADER_LEN);
+        backend
+            .get(&row.name, 0..HEADER_LEN as u64, &mut raw)
+            .await
+            .ok()?;
+        let header: [u8; HEADER_LEN] = raw.try_into().ok()?;
+        // A header of another pool, version, stripe, or index is this
+        // copy's fault: drop it before reading its rows.
+        let expected = ShardHeader {
+            identity,
+            stripe,
+            index: row.index,
+        };
+        if ShardHeader::parse(&header).ok()? != expected {
+            return None;
+        }
+        Some(Source {
+            index: row.index,
+            row,
+            header,
+            rows_start: first_row,
+            rows_end: first_row,
+            cells: Vec::new(),
+        })
     }
 
     /// Makes every source hold rows `first..=last`, fetching only those it
@@ -359,30 +385,11 @@ impl Pool {
         first: u64,
         last: u64,
     ) -> Vec<ShardIndex> {
-        let results: Vec<(ShardIndex, Fetched)> = stream::iter(sources.iter_mut())
-            .map(|source| async move {
-                source.keep_from(first, geometry);
-                if source.rows_end > last {
-                    return (source.index, Fetched::Ok);
-                }
-                let wanted = geometry.rows_object_range(source.rows_end, last);
-                let Some(backend) = self.backends.get(source.row.account) else {
-                    return (source.index, Fetched::Failed);
-                };
-                let before = source.cells.len();
-                let expected = usize::try_from(wanted.end - wanted.start).unwrap_or(usize::MAX);
-                source.cells.reserve(expected);
-                let ok = backend
-                    .get(&source.row.name, wanted, &mut source.cells)
-                    .await
-                    .is_ok();
-                if ok && source.cells.len() - before == expected {
-                    source.rows_end = last + 1;
-                    (source.index, Fetched::Ok)
-                } else {
-                    (source.index, Fetched::Failed)
-                }
-            })
+        let fetches: Vec<_> = sources
+            .iter_mut()
+            .map(|source| self.fetch_source_rows(source, geometry, first, last))
+            .collect();
+        let results: Vec<(ShardIndex, Fetched)> = stream::iter(fetches)
             .buffer_unordered(self.options.parallel_transfers)
             .collect()
             .await;
@@ -393,6 +400,41 @@ impl Pool {
                 Fetched::Failed => Some(index),
             })
             .collect()
+    }
+
+    /// Makes `source` hold rows up to `last`, fetching only those it lacks.
+    ///
+    /// A method whose futures are built before buffering: a closure inside
+    /// the buffered stream makes the read future fail rustc's `Send` check
+    /// (rust-lang/rust#64552), and the WebDAV handler needs it `Send`.
+    async fn fetch_source_rows(
+        &self,
+        source: &mut Source,
+        geometry: &StripeGeometry,
+        first: u64,
+        last: u64,
+    ) -> (ShardIndex, Fetched) {
+        source.keep_from(first, geometry);
+        if source.rows_end > last {
+            return (source.index, Fetched::Ok);
+        }
+        let wanted = geometry.rows_object_range(source.rows_end, last);
+        let Some(backend) = self.backends.get(source.row.account) else {
+            return (source.index, Fetched::Failed);
+        };
+        let before = source.cells.len();
+        let expected = usize::try_from(wanted.end - wanted.start).unwrap_or(usize::MAX);
+        source.cells.reserve(expected);
+        let ok = backend
+            .get(&source.row.name, wanted, &mut source.cells)
+            .await
+            .is_ok();
+        if ok && source.cells.len() - before == expected {
+            source.rows_end = last + 1;
+            (source.index, Fetched::Ok)
+        } else {
+            (source.index, Fetched::Failed)
+        }
     }
 
     /// The shard indexes to blame for a decode failure: the one the error

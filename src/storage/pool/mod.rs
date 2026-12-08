@@ -22,6 +22,7 @@
 //! plaintext reaches the sink. A shard that fails its checks is set aside
 //! and another index or copy is tried.
 
+mod copy;
 mod read;
 mod rows;
 mod write;
@@ -36,17 +37,20 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use sqlx::{SqliteConnection, SqlitePool};
 
+use crate::clock::{SystemWallClock, WallClock};
 use crate::hosts::{AccountId, Backend, BackendError, HostId, Lifecycle, Registry, RegistryError};
 use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
     in_transaction,
 };
 use crate::namespace::{
-    self, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node, VersionState,
+    self, Actor, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node,
+    VersionState,
 };
 use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
 use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPolicy};
 
+pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use write::StagedWrite;
 
 /// Most transfers one operation runs at once.
@@ -359,6 +363,17 @@ impl Pool {
         backends: BackendSet,
         options: PoolOptions,
     ) -> Result<(Self, RecoveryReport), PoolError> {
+        Self::open_with_clock(store, keys, backends, options, Arc::new(SystemWallClock)).await
+    }
+
+    /// [`Pool::open`] with `clock` for commit timestamps and lock expiry.
+    pub async fn open_with_clock(
+        store: &MetadataStore,
+        keys: PoolKeys,
+        backends: BackendSet,
+        options: PoolOptions,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<(Self, RecoveryReport), PoolError> {
         if !(1..=MAX_PARALLEL_TRANSFERS).contains(&options.parallel_transfers) {
             return Err(PoolError::InvalidOption(
                 "parallel transfers must be 1 to 64",
@@ -394,7 +409,7 @@ impl Pool {
         let pool = Self {
             writer,
             reader: store.reader().clone(),
-            namespace: namespace::Namespace::new(store),
+            namespace: namespace::Namespace::with_clock(store, clock),
             pool_id,
             keys,
             backends,
@@ -450,18 +465,21 @@ impl Pool {
     /// Publishes a staged version at `path` if one host holds every shard of
     /// every stripe. The namespace change, shard records, and capacity
     /// settlement commit together. On error nothing changes and the version
-    /// stays staged; the caller may retry or [`Pool::abandon`] it.
+    /// stays staged; the caller may retry or [`Pool::abandon`] it. Acts as
+    /// [`Actor::system`]: locks are honored, none can be satisfied.
     pub async fn commit(
         &self,
         version: FileVersionId,
         path: &NamespacePath,
         precondition: CommitPrecondition,
     ) -> Result<Node, PoolError> {
-        self.commit_inner(version, path, precondition, None).await
+        self.commit_as(version, path, precondition, &Actor::system())
+            .await
     }
 
     /// [`Pool::commit`], with `fence` checked in the commit transaction
-    /// first: a credential revoked before the commit stops it.
+    /// first: a credential revoked before the commit stops it. Holds no
+    /// locks.
     pub async fn commit_fenced(
         &self,
         version: FileVersionId,
@@ -469,51 +487,28 @@ impl Pool {
         precondition: CommitPrecondition,
         fence: &dyn WriteFence,
     ) -> Result<Node, PoolError> {
-        self.commit_inner(version, path, precondition, Some(fence))
+        self.commit_as(version, path, precondition, &Actor::fenced(fence))
             .await
     }
 
-    async fn commit_inner(
+    /// [`Pool::commit`] for `actor`: its fence is checked first, and the
+    /// locks on the file (or on the parent of a new file) must be satisfied,
+    /// in the commit transaction.
+    pub async fn commit_as(
         &self,
         version: FileVersionId,
         path: &NamespacePath,
         precondition: CommitPrecondition,
-        fence: Option<&dyn WriteFence>,
+        actor: &Actor<'_>,
     ) -> Result<Node, PoolError> {
-        let now = now_ms()?;
+        let now = self.namespace.now()?;
         let pool_id = self.pool_id;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
-                if let Some(fence) = fence {
-                    fence.check(conn).await?;
-                }
-                let staged = namespace::file_version_in(conn, version).await?;
-                let identity = rows::identity(conn, pool_id, version, staged.size_bytes).await?;
-                if let Some(identity) = &identity {
-                    let expected =
-                        identity.stripe_count() * u64::from(identity.profile().total_shards());
-                    let hosts = rows::host_copies(conn, version, expected).await?;
-                    if staged.state == VersionState::Staged
-                        && !hosts.iter().any(HostCopy::is_complete)
-                    {
-                        return Err(PoolError::NoCompleteHost {
-                            version,
-                            hosts,
-                            blocked: Vec::new(),
-                            failures: Vec::new(),
-                        });
-                    }
-                } else if staged.size_bytes > 0 {
-                    return Err(PoolError::NoContent(version));
-                }
-                let node =
-                    namespace::commit_version_in(conn, version, path, precondition, now).await?;
-                if identity.is_some() {
-                    rows::settle_commit(conn, version).await?;
-                }
-                Ok(node)
+                check_fence(actor, conn).await?;
+                commit_checked_in(conn, pool_id, version, path, precondition, actor, now).await
             },
         )
         .await
@@ -615,6 +610,49 @@ impl Pool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.staging.join(format!("{kind}-{n}"))
     }
+}
+
+/// Runs the actor's fence, reporting a refusal as [`PoolError::Fenced`].
+async fn check_fence(actor: &Actor<'_>, conn: &mut SqliteConnection) -> Result<(), PoolError> {
+    actor.check_fence(conn).await.map_err(|e| match e {
+        NamespaceError::Fenced(rejected) => PoolError::Fenced(rejected),
+        other => PoolError::Namespace(other),
+    })
+}
+
+/// Publishes `version` at `path` inside the caller's write transaction if it
+/// has no content or one host holds every shard; the actor's fence is the
+/// caller's to check.
+async fn commit_checked_in(
+    conn: &mut SqliteConnection,
+    pool_id: PoolId,
+    version: FileVersionId,
+    path: &NamespacePath,
+    precondition: CommitPrecondition,
+    actor: &Actor<'_>,
+    now: i64,
+) -> Result<Node, PoolError> {
+    let staged = namespace::file_version_in(conn, version).await?;
+    let identity = rows::identity(conn, pool_id, version, staged.size_bytes).await?;
+    if let Some(identity) = &identity {
+        let expected = identity.stripe_count() * u64::from(identity.profile().total_shards());
+        let hosts = rows::host_copies(conn, version, expected).await?;
+        if staged.state == VersionState::Staged && !hosts.iter().any(HostCopy::is_complete) {
+            return Err(PoolError::NoCompleteHost {
+                version,
+                hosts,
+                blocked: Vec::new(),
+                failures: Vec::new(),
+            });
+        }
+    } else if staged.size_bytes > 0 {
+        return Err(PoolError::NoContent(version));
+    }
+    let node = namespace::commit_version_in(conn, version, path, precondition, actor, now).await?;
+    if identity.is_some() {
+        rows::settle_commit(conn, version).await?;
+    }
+    Ok(node)
 }
 
 /// Removes staging files, ignoring files that are already gone.

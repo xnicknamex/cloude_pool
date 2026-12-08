@@ -1,5 +1,282 @@
 # Verification record
 
+## M3-3 - the WebDAV handler (2026-12-08)
+
+Change:
+- `src/http/dav/` (new): `mod.rs` (dispatch, the twelve methods, `If`
+  evaluation, error map), `xml.rs` (bounded request parsing, multistatus
+  writing), `href.rs` (paths, hrefs, `Destination`), `ifheader.rs`,
+  `body.rs` (upload reader; download stream without a spawned task).
+- `src/http/mod.rs`: `router` takes `Option<Dav>`; `/dav` routes go to the
+  handler (501 without a data key), without the browser deadline or form
+  limit. `guard::challenge` is `pub(crate)`.
+- `src/main.rs`: `serve` loads the data key, opens the local accounts and
+  the pool (recovery first), and builds the handler; without a key it
+  serves without WebDAV.
+- `src/storage/pool/read.rs`: the same read, restructured so its future is
+  `Send` (per-source futures built by methods before buffering; the
+  transaction moved into `read_plan`). No behavior change; the pool tests
+  pass unchanged.
+- `Cargo.toml`: quick-xml 0.42.0 (new in the lock, 251 entries),
+  percent-encoding and httpdate as direct dependencies (already in the
+  lock).
+- ADR 0011 section 3 with the owner's four M3-3 decisions.
+
+Platform: Linux x86_64 (Arch Linux, rustc 1.100.1). No schema change.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| `cargo test --locked --all-targets` | **313 passed, 0 failed**; 4 ignored (unchanged) |
+| `cargo deny --locked check` | advisories, bans, licenses, sources ok (exit 0); duplicate warnings unchanged (base64, cpufeatures, hashbrown, syn) |
+| `cargo audit` | No vulnerabilities in 251 crates (exit 0; 1,629 advisories loaded) |
+| `tests/dav.rs` repeated 5 times | 19 passed each time (about 3.2 s per run) |
+| Existing tests | All pass unchanged; `tests/http.rs` and `tests/http_tls.rs` only pass `None` for the new router argument |
+| Mutation checks (27 deliberate breaks) | 27 caught, 2 of them only after tests were added; 0 equivalent |
+
+**New tests (34):**
+- Unit (15):
+  - XML: any namespace prefix; `allprop`/`propname`/`prop`; DOCTYPE,
+    unbalanced, too deep, too many elements, and wrong roots refused;
+    PROPPATCH names; lock owners re-serialized safely; multistatus hrefs
+    escaped;
+  - paths decoded per segment; encoded `/` and bad UTF-8 refused;
+    destinations on other servers or outside `/dav` refused; hrefs encoded;
+  - `If` headers: tagged and untagged lists, `Not`, ETags; malformed ones
+    refused;
+  - ranges per RFC 9110 (suffix, open, clamped, unsatisfiable, ignored
+    forms, `If-Range`); PUT preconditions pinned to the observed version;
+    declared lengths and lock timeouts; HTTP and ISO dates;
+  - the error map: only missing shards and no complete host are 503 with
+    `Retry-After`; corruption stays 500; capacity 507; body framing 400;
+    missing target 404, missing parent 409.
+- `tests/dav.rs` (19), through the router with five local accounts behind
+  `FaultyBackend`, a fake wall clock, device credentials, and an owner
+  session:
+  - every method: OPTIONS, MKCOL (201/405/409/415), PUT create and replace
+    with ETags, GET, HEAD, ranges, `If-None-Match` (304), empty files,
+    collections (405), DELETE of a subtree, 404 below a missing or file
+    parent;
+  - PUT: 411 without a length, `X-Expected-Entity-Length`, partial PUT 400,
+    `If-Match`/`If-None-Match` including a stale ETag;
+  - **PUT preconditions hold at commit:** a PUT conditional on v1 that
+    streams while another PUT commits v2 gets 412, and v2 stays;
+  - PROPFIND depth 0 and 1 with escaping and encoded hrefs, named and
+    unknown properties, `propname`, infinity refused, DOCTYPE refused;
+    PROPPATCH refuses each property;
+  - a depth-1 PROPFIND of 1,101 entries streamed over three pages as one
+    well-formed document;
+  - paths and destinations: encoded separators, bad UTF-8, other servers,
+    `/admin`, non-http schemes, a missing `Destination`, path-only
+    destinations, moves into itself or onto itself, a missing source (404),
+    a missing destination parent (409);
+  - COPY of a tree, depth 0 COPY, MOVE, a case-only rename, MOVE with
+    depth 0 refused;
+  - **DAV-1:** a short body, a long body, and a body error each keep the
+    old version and ETag and leave nothing staged; a device revoked during
+    the upload gets 401 at commit and a lock taken during the upload gets
+    423, both with the old version kept and nothing staged;
+  - **DAV-2:** one corrupt account is read around; three of five give 503
+    before any header, with a plain-text body; when every account fails
+    after the headers, the body ends with an error after a verified prefix
+    (compared byte for byte), never padded;
+  - **DAV-3:** `Overwrite: F` refused with both files intact; `T` replaces
+    a file and a directory in one step; a move blocked by a destination
+    lock and a COPY whose upload fails both leave the destination as it
+    was;
+  - **DAV-4:** locks bind their credential (another device with the token
+    is refused; the holder needs the token); unknown tokens fail the `If`
+    header; an owner browser session honors a device's lock; lock
+    discovery (depth infinity on members, depth 0 only on its root);
+    shared locks refused; the lock survives a restart, is refreshed, is
+    unlocked only by its holder; LOCK on an unmapped URL creates an empty
+    file; expiry on the clock; ETag conditions on DELETE and MOVE, tagged
+    and untagged `If` ETags, `Not <DAV:no-lock>`;
+  - **DAV-5:** all accounts unavailable or rate-limited give 503 with
+    `Retry-After` for GET and PUT, while MKCOL and PROPFIND still work;
+  - read-only devices read and are refused every write method; revoked
+    devices get 401; without a data key `/dav` is 501;
+  - **read bound:** with one permit, a second GET waits while a body is
+    open, HEAD does not, and the second GET completes once the first body
+    is dropped;
+  - **on the wire** (the router behind `http::server::serve` on loopback
+    TLS, a hyper HTTP/1.1 client): a whole download; a download whose
+    accounts fail after the headers reaches the client as a body error
+    (rustls: peer closed without `close_notify`) after a verified prefix
+    short of `Content-Length`; an upload whose client disconnects mid-body
+    leaves the old version, and its staged version was abandoned while the
+    server ran (nothing left for recovery after a restart).
+
+**Mutation checks** (throwaway script, one exact replacement per mutant;
+focused tests `--lib`, `dav`, `http`; files restored byte-identical). Four
+tests were written before the run because the plan named mutants no test
+would catch: the PUT race, depth-0 lock discovery, MKCOL with a body, and
+`Not` in `If`.
+- Caught (25): zero fill or a clean end on a read error; the read bound
+  ignored; PUT keeping its staged version after a failed commit; the PUT
+  precondition not pinned; PUT accepted without a length; a failed `If`
+  ignored; submitted tokens dropped; `If` ETags always matching; the
+  destination host unchecked; encoded separators accepted; `Overwrite: F`
+  replacing; missing shards or no complete host mapped to 500; depth
+  infinity served; PROPFIND stopping after one page; lock discovery
+  ignoring depth; `If-Match` ignored on DELETE and on MOVE; MKCOL bodies
+  accepted; 201/204 ignoring node identity; a lock refresh using another
+  token; `If-None-Match` on GET ignored; a new file answered 204; `Not`
+  ignored.
+- Caught only after a test was added: a missing MOVE/COPY source answered
+  409; a shared LOCK accepted (the first version of that test hit an
+  existing lock and was moved to an unlocked file, so the kill is not
+  coincidental).
+- Two patterns first failed to match after rustfmt and were rebuilt.
+
+**Not run:**
+- Any real WebDAV client: rclone (M3-4), the Windows WebDAV client,
+  Finder, Office, davfs2. How they treat 403 on depth-infinity PROPFIND,
+  403 on PROPPATCH, and 411 on chunked PUTs is unknown.
+- Windows, aarch64, and a real network (only loopback).
+- Load: concurrent GETs near the bound, read memory at the bound (5.3 MiB
+  per read is the ADR 0011 estimate, not a measurement), large PROPFIND
+  listings beyond 1,101 entries, long slow uploads.
+- Timeouts for slow `/dav` bodies: none exist (ADR 0011 section 3).
+- A handler future dropped mid-PUT (rather than a body error): left to
+  recovery at the next start by design, not exercised.
+- `serve` with WebDAV from the binary: the binary path is covered only by
+  the existing tests without a data key; no account can be added from the
+  command line yet.
+
+## M3-2 - namespace operations and persistent locks (2026-12-08)
+
+Change:
+- `migrations/0007_locks.sql` (`dav_locks`).
+- `src/namespace/locks.rs`: `Actor`, `LockToken`, lock, refresh, unlock,
+  break, discovery, `check_writable`, and the in-transaction lock check.
+- `src/namespace/mod.rs`:
+  - the `*_as` variants of mkdir, move, and delete, fenced and
+    lock-checked;
+  - `MoveMode::Replace`;
+  - `ETag` on `Node`;
+  - `CommitPrecondition::{MustExist, Matches}`;
+  - a wall clock in `Namespace` (`with_clock`);
+  - new error variants.
+- `src/storage/pool/copy.rs` (`Pool::copy`).
+- `Pool::commit_as` and `Pool::open_with_clock`.
+- `Grant::actor` and `Grant::lock_holder`.
+- ADR 0011 section 2 with the owner's two M3-2 decisions.
+
+Schema version 7. No new dependency; Cargo.lock is unchanged (250 entries).
+Platform: Linux x86_64 (Arch Linux, rustc 1.100.1); the earlier slices ran
+on WSL2.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| `cargo test --locked --all-targets` | **279 passed, 0 failed**; 4 ignored (unchanged) |
+| `cargo deny --locked check`, `cargo audit` | **Not run**: neither tool is installed on this machine. No dependency changed since both passed at M3-1. |
+| Existing tests | All pass unchanged except the schema version assertions (6 to 7) |
+| Mutation checks (38 deliberate breaks) | 36 caught, 3 of them only after tests were added; 2 equivalent |
+
+**New tests (27):**
+- Unit (3):
+  - generated tokens are version-4 UUIDs and parse;
+  - foreign token forms are refused;
+  - timeouts are clamped.
+- `tests/locks.rs` (20), with a fake wall clock shared by auth and
+  namespace, two read-write devices, a read-only device, and an owner
+  session:
+  - **holder and token:** another device with the token, the holder without
+    it, and the system are all refused, for delete, commit, move, and
+    replace; reads pass; a moved node leaves its lock behind;
+  - **depth infinity:** covers mkdir, delete, and moves into and out of the
+    subtree, and the preflight; the holder works inside it; nodes moved in
+    fall under it; discovery returns it;
+  - **depth 0 on a collection:** protects membership (create, delete,
+    rename, move out), not the members' content;
+  - a lock inside a subtree blocks deleting, replacing, or moving the
+    subtree; the holder's delete removes the lock rows;
+  - exclusive conflicts, whoever holds the lock; depth-0 locks on a parent
+    and on a member coexist;
+  - locking an unmapped path creates an empty file, but not under a missing
+    or foreign-locked parent;
+  - expiry, refresh, and the 1 h cap; refresh needs the holder and a covered
+    path;
+  - unlock needs the holder and a path in scope;
+  - only an owner session breaks a lock;
+  - revoking the device or ending the session releases its locks;
+  - read-only devices, the system, and holder-less actors cannot lock; the
+    owner text is limited to 4 KiB;
+  - locks survive a restart;
+  - **live-lock cap:** 1,000 live locks, the next refused, and space
+    regained after expiry (1,000 locks plus a full check: about 5 s);
+  - **`Replace`:** directory onto directory, file onto directory, directory
+    onto file, replaced versions retained; never onto an ancestor of the
+    source; onto itself a no-op;
+  - **ETags:** format and parsing; `Matches` refuses a stale version and a
+    reissued id with another commit time; `MustExist` and `MustNotExist`;
+    directories have none;
+  - read-only and revoked credentials stop mkdir, move, and delete inside
+    the transaction;
+  - pool commits and copies honor destination locks; a locked source can
+    be copied; a read-only device cannot copy; replacing a destination with
+    a lock inside it needs that token;
+  - a copy refused at publishing (a fence that passes the preflight only)
+    abandons its three staged versions;
+  - copying 11,111 nodes is refused before any transfer; 1,111 nodes copy.
+- `tests/pool.rs` (4), with local accounts:
+  - a copied file is a new version with its own objects on the requested
+    hosts, the same bytes, and a new ETag;
+  - a directory copy appears complete with empty directories and empty
+    files; depth 0 copies the directory only;
+  - copies that are refused (exists, `ReplaceFile` onto a directory, onto
+    itself, into its own subtree, onto an ancestor, missing paths) stage
+    nothing; `Replace` replaces directories and files;
+  - a copy whose second file cannot be read (3 of 5 indexes deleted)
+    reports `NotEnoughShards`, publishes nothing, abandons and deletes the
+    first file's copy, and leaves no reservations.
+
+**Mutation checks** (throwaway script, one exact replacement per mutant;
+focused tests `--lib` plus `locks`, `pool`, `namespace`, `auth`; files
+restored byte-identical):
+- Caught (36), including:
+  - lock coverage: depth ignored, the node's own lock ignored, subtree
+    locks ignored;
+  - the token or the holder not required;
+  - expiry, device revocation, and session revocation ignored;
+  - the lock cap off by one;
+  - a new depth-infinity lock checking only its node;
+  - refresh or unlock ignoring the holder or the path;
+  - a device allowed to break locks;
+  - move or delete keeping lock rows;
+  - each lock scope of move, delete, commit, mkdir, and copy removed;
+  - `Replace` onto an ancestor;
+  - `ReplaceFile` onto directories;
+  - copy into its own subtree;
+  - the commit time ignored in `Matches`;
+  - `MustExist` creating;
+  - each fence removed (mkdir, pool commit, copy preflight, copy publish);
+  - copy keeping staged versions after a failure;
+  - copy reporting the write error instead of the read error;
+  - copy depth ignored.
+- Caught only after a test was added:
+  - the source parent dropped from the move check (moving a member out of
+    a depth-0-locked collection);
+  - copy keeping staged versions when publishing fails;
+  - the copy preflight fence (new with that test).
+- Equivalent (2):
+  - The live-lock clause requiring a live root. Every path that tombstones
+    nodes (delete, `Replace`, copy with replace) removes the lock rows
+    first. The clause stays as defense in depth.
+  - The `missing == path` guard when locking an unmapped path. The commit
+    that creates the empty file resolves the parent and reports the same
+    `NotFound` (or `NotADirectory`).
+
+**Not run:**
+- `cargo deny` and `cargo audit` on this machine (see the table).
+- Any WebDAV request: the handler is M3-3; these are library calls.
+- Lock-check cost under load beyond the 1,000-lock test; copy throughput.
+- Concurrency races between a copy's transfer and changes to its source
+  (the design copies the snapshot; no test interleaves them).
+- Windows and aarch64.
+
 ## M3-1 - row-granular streaming reads (2026-12-08)
 
 Change: `src/storage/pool/read.rs` rewritten (ranged header and row gets,

@@ -349,7 +349,7 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let limiter = LoginLimiter::new(login, Arc::new(SystemClock::new()));
-        let app = cloude_pool::http::router(auth, clock, limiter);
+        let app = cloude_pool::http::router(auth, clock, limiter, None);
         let task = tokio::spawn(serve(listener, config, app, limits, async {
             let _ = stopped.await;
         }));
