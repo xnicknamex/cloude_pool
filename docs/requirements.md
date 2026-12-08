@@ -48,5 +48,28 @@ loss overrides still require their own reviewed implementation decisions.
 M1a (2026-12-07) implements the Rust package, SQLite metadata store, and
 persistent namespace (U6 directory structure, without the admin display), with
 file versions that have no content storage. The Python prototype and its CI were
-removed at the owner's request (ADR 0003). U2-U5 and U7-U9 are not implemented. See
+removed at the owner's request (ADR 0003). M1b-1 adds the storage format
+(ADR 0004); M1b-2 adds the host/account registry with independent account
+counts per host (the U3 data model, without placement) and local simulated
+accounts with fault injection (groundwork for U9; ADR 0005). M1b-3 adds
+per-host placement and durable capacity reservations: 5/8/13-account hosts
+each place 3+2 locally, and undersized hosts are reported blocked, never
+narrowed (U3 placement; ADR 0006). M1b-4 stores and reads file content on
+those local accounts: one complete host acknowledges a write, reads combine
+indexes across hosts and bypass damaged shards (U9 groundwork without health
+state or repair; ADR 0007). M1b-5 keeps the data key in a key file with an
+offline recovery key and backs up encrypted metadata checkpoints to a local
+directory and/or chosen accounts, restorable into an empty state directory
+(ADR 0008; scheduling and the settings page come later). M2-1 adds owner
+login, sessions, and revocable read-only/read-write device credentials as a
+library, with revocation checked at the final commit (ADR 0009). M2-2
+serves HTTPS only (owner PEM or generated self-signed certificate) with
+default-deny routing, owner-session/CSRF/Origin checks, device Basic
+authentication and read-only enforcement on `/dav`, and a minimal
+device/session page; WebDAV answers 501 until M3. M2-3 adds login rate
+limits per source and globally and the secret-free log check, which completes
+the M2 gate (ADR 0010). U4's authentication boundary therefore exists, but
+nothing behind it serves files or pool data yet. U2, U5, U7, and U8 are not
+implemented, and
+U3/U9 behavior beyond that is not either. See
 [verification](verification.md) for checks actually executed.

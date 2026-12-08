@@ -1,9 +1,20 @@
 # Rust architecture and target layout
 
-Status: target design; M1a implemented. Rust is accepted in
+Status: target design; M1a, M1b, M2-1, and M2-2 implemented. Rust is accepted in
 [ADR 0002](decisions/0002-language.md). The Cargo package, metadata store, and
-namespace exist (see [ADR 0003](decisions/0003-namespace-foundation.md)); everything
-else below is planned. Create modules with their first working behavior and
+namespace exist (see [ADR 0003](decisions/0003-namespace-foundation.md)), as does
+the pure storage format (see [ADR 0004](decisions/0004-storage-format.md)), and
+the host/account registry with the backend contract, localdisk, and fault
+wrapper (see [ADR 0005](decisions/0005-accounts-and-backends.md)), and
+per-host placement with the capacity ledger (see
+[ADR 0006](decisions/0006-placement-and-reservations.md)), and the content
+write/read path (see [ADR 0007](decisions/0007-write-read-path.md)), and key
+storage with metadata backup/restore (see
+[ADR 0008](decisions/0008-keys-and-backups.md)), and the auth core (see
+[ADR 0009](decisions/0009-owner-auth-and-devices.md)), and the HTTPS service
+with its authentication boundaries (see
+[ADR 0010](decisions/0010-https-service.md)); everything else below
+is planned. Create modules with their first working behavior and
 tests, not as an empty scaffold.
 
 ## Contents
@@ -19,15 +30,16 @@ tests, not as an empty scaffold.
 ## 1. One daemon and one state store
 
 Use one Cargo package containing a library and daemon binary, one SQLite database,
-a bounded persistent job runner, and one HTTP service. Plan on Tokio + Axum/Tower;
-evaluate dav-server against the logical filesystem and lock/commit semantics.
+a bounded persistent job runner, and one HTTP service on Tokio + Axum/Tower.
+WebDAV is an own handler over the logical filesystem and lock/commit semantics
+(owner decision, ADR 0011; dav-server was evaluated and not chosen).
 Authenticate all DAV methods. Embed a small admin UI rather than add another
 runtime or frontend service. Library/version selection and integration gates are
 in [Rust implementation](rust-implementation.md); availability is not validation.
 
 ## 2. Target layout
 
-Entries marked EXISTS were delivered by M1a; all others are FUTURE. The
+Entries marked EXISTS were delivered by M1a or M1b; all others are FUTURE. The
 Python prototype was removed (ADR 0003). M1a keeps typed IDs in `namespace`;
 a separate `domain.rs` is added only when a second module needs shared types.
 
@@ -43,31 +55,39 @@ cloude_pool/
   rust-toolchain.toml            # EXISTS: Rust 1.100.1
   .github/workflows/rust.yml     # EXISTS: fmt/Clippy/locked tests, Linux + Windows
   src/
-    main.rs                      # EXISTS (M1a: validate config, open/migrate, report, exit)
+    main.rs                      # EXISTS: open/migrate/report; init-keys; restore; init-owner; reset-password
     lib.rs                       # EXISTS: testable application wiring
     config.rs                    # EXISTS: validated local settings, connection limits
+    clock.rs                     # EXISTS (M1b-2): system and fake clocks
+    keys.rs                      # EXISTS (M1b-5): key file, recovery key, envelope, keyring
     state.rs                     # EXISTS: exclusive state-directory lock
     domain.rs                    # FUTURE: shared typed IDs/outcomes once needed
     metadata.rs                  # EXISTS: SQLite pools, migrations, snapshots
     namespace/                   # EXISTS: nodes, directories, paths, file versions
-    auth/                        # owner/session/device credentials, capabilities
-    hosts/                       # backend trait, localdisk, faults; providers M8
+    backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore
+    auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
+    hosts/                       # EXISTS (M1b-2): registry, backend trait, localdisk, faults; providers M8
     storage/
-      format/                    # framing, AEAD, coding, versioned fixtures
-      placement/                 # pure per-host selection and reservations
-      pool/                      # write/read/commit/repair orchestration
+      format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
+      placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
+      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); repair M6
     mirrors/                     # inheritance, desired targets, safe retirement
     jobs/                        # persistent intent, leases, bounded workers
     health/                      # separate account conditions and retry decisions
-    http/
-      mod.rs                     # routing, TLS, authentication/CSRF boundaries
-      admin/                     # management API/UI handlers through shared services
-      dav/                       # protocol/filesystem/lock adapter and error mapping
+    http/                        # EXISTS (M2-2, M2-3)
+      mod.rs                     # EXISTS: default-deny routing, security headers
+      guard.rs                   # EXISTS: owner session/CSRF/Origin, device Basic, capability
+      limit.rs                   # EXISTS (M2-3): login rate limits per source and global
+      server.rs                  # EXISTS: bounded TLS accept loop, deadlines, drain
+      tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
+      admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
+      html.rs                    # EXISTS: escaping, page shell
+      dav/                       # M3-3: own WebDAV handler (ADR 0011), locks, error mapping
     probe/                       # FUTURE M8: owned, bounded runs on backend trait
   web/                           # FUTURE: embedded templates/static assets
-  migrations/                    # EXISTS: 0001_namespace.sql
-  tests/                         # EXISTS: namespace/version/persistence tests
-    fixtures/                    # FUTURE: deterministic format and scenario fixtures
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql
+  tests/                         # EXISTS: namespace/version/persistence/format tests
+    fixtures/                    # EXISTS: format-v1 shard objects; scenario fixtures FUTURE
   benches/                       # FUTURE: measured workloads, not correctness gates
 ```
 
@@ -124,7 +144,8 @@ core services. No live provider SDKs, OAuth, or credentials before M8.
 
 Acceptance requirements carried forward from the removed Python prototype
 (its source was absent when removed, so only its documented lessons remain; see
-ADR 0003). Each one needs a Rust test with the M1b localdisk backend:
+ADR 0003). Each now has a Rust test against localdisk and the fault wrapper
+(`tests/backend.rs`, M1b-2):
 
 - A ranged get past the end, or a short object, reports a typed range or
   integrity outcome. It never uses a private EOF convention or returns

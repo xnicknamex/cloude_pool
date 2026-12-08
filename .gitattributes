@@ -1,0 +1,2 @@
+# Byte-exact storage format fixtures: never convert line endings or diff as text.
+tests/fixtures/** binary

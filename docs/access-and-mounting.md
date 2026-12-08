@@ -1,6 +1,10 @@
 # Authentication, access, and mounting
 
-Status: planned behavior, not an implemented security system. Owner requirements
+Status: mostly planned behavior. Implemented so far: the auth core (M2-1, ADR
+0009), the HTTPS service with its authentication boundaries (M2-2, ADR 0010),
+and login rate limits plus the secret-free log check (M2-3, ADR 0010 sections
+8-9). There is no cleartext mode at all, which is stricter than section 4
+allows. WebDAV and mounts are not implemented. Owner requirements
 are one user, restricted access, and authenticated mounting. The mechanisms below
 are recommended defaults. Implement and test them locally in M2-M3 before any
 real provider work. Primary references are listed in [sources](sources.md).
@@ -146,8 +150,8 @@ Carry the assessed dav-server risks into regression tests: no zero-filled output
 on unexpected EOF, atomic destination replacement on MOVE, real shared locks,
 and correct availability mapping. A streaming error after headers terminates
 the response; it cannot retroactively replace the HTTP status. See DAV-1 through
-DAV-6 in [Rust implementation](rust-implementation.md). These are acceptance gates,
-not statements that the selected dependency has been built or patched.
+DAV-5 in [Rust implementation](rust-implementation.md). These are acceptance gates
+for the own handler the owner chose (ADR 0011), not statements that it exists.
 
 Keep authoritative permissions and revocation in transactional metadata, not
 mutable browser-session flags. Bound password verification and test concurrent
@@ -230,4 +234,8 @@ the chosen plain-DAV client; do not assume vendor-specific properties work.
 | Restore old auth DB | Old sessions/devices stay invalid |
 | Linux and Windows client runs | Separate recorded outcomes; no inferred platform pass |
 
-No item in this matrix is marked executed in this plan revision.
+M2 executed the authentication-boundary part of the rows for missing
+credentials, device tokens on admin routes, browser login/logout/expiry/CSRF,
+HTTPS failure, and an old restored auth DB, on Linux only (see
+[verification](verification.md), M2-3). Those rows still need rerunning
+against real DAV and admin handlers in M3/M4. No other row has been executed.

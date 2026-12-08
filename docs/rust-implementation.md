@@ -1,7 +1,7 @@
 # Rust implementation plan and integration gates
 
-Language status: **Rust accepted by the owner; M1a implemented** (selected
-toolchain and crates are recorded in ADR 0003).
+Language status: **Rust accepted by the owner; M1a, M1b, M2-1, and M2-2 implemented**
+(selected toolchain and crates are recorded in ADR 0003 and ADR 0004).
 Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
 the v2 plan, and the explicit Rust selection. This document turns that assessment
 into implementation tasks; it is not a new source-code audit or a resolved build.
@@ -28,15 +28,16 @@ Do not reopen the language comparison as the next task.
 
 | Boundary | Planned direction / candidate | Required decision or evidence |
 |---|---|---|
-| Runtime and HTTP | Tokio + Axum/Tower | Resolve compatible versions; bound tasks and blocking work |
-| Mount protocol | dav-server behind a narrow adapter | All DAV gates below; audited release/patch if needed |
+| Runtime and HTTP | **Selected (M2-2, ADR 0010):** Tokio 1.54.1 (+`net`, `signal`), axum 0.8.9 (`http1`, `tokio`, `form`), hyper 1.13.1 and hyper-util 0.1.21, HTTP/1.1 only | Connections, handshakes, header waits, form bodies, and request time bounded; tracked connection tasks and drain |
+| Mount protocol | **Owner decision (2026-12-08, ADR 0011):** own WebDAV handler on axum, not dav-server; locks persistent in SQLite | DAV-1 to DAV-5 below as behavior gates for our handler; DAV-6 (a dav-server advisory) no longer applies |
 | SQLite | Prefer SQLx SQLite | Short transactions, consistent snapshots, actual linked SQLite version |
 | SQLite alternative | rusqlite behind a bounded database worker | Use instead if driver/backup evaluation warrants; do not casually mix both |
-| Human passwords | RustCrypto argon2 with Argon2id | Parameters, salts, verification budget, reset/revocation tests |
-| Browser sessions | tower-sessions with persistent store | Canonical authorization/revocation in transactional metadata |
-| TLS | rustls | Crypto-provider choice, native requirements, target/certificate tests |
-| Framed AEAD | Retained AES-GCM direction; assessment also considers RustCrypto chacha20poly1305 | Explicit algorithm/nonce/key/format decision; no silent cipher replacement |
-| Erasure coding | Compare reed-solomon-erasure and reed-solomon-simd | 3+2 / 1+2 correctness, maintenance, stable bytes, measured workloads |
+| Human passwords | **Selected (M2-1, ADR 0009):** argon2 0.6.0, Argon2id m=19 MiB t=2 p=1, at most 2 concurrent, refused beyond; rpassword 7.5.5 for no-echo prompts | rpassword's unsafe termios/console FFI reviewed; Windows prompt untested |
+| Browser sessions | **Selected (M2-1, ADR 0009):** own SQLite session table (SHA-256 token hashes), not tower-sessions | Canonical authorization/revocation in transactional metadata; no in-memory session flags |
+| TLS | **Selected (M2-2, ADR 0010):** rustls 0.23.48 with the aws-lc-rs provider (ring provider deprecated: no post-quantum key exchange), tokio-rustls 0.26.6, rcgen 0.14.12 for the generated self-signed certificate | aws-lc-sys native C/asm builds with the C compiler on Linux; Windows build untested; ISC and BSD-3-Clause allowed globally (owner, 2026-12-08) |
+| Framed AEAD | **Selected (ADR 0004):** aes-gcm 0.11.1, AES-256-GCM, HKDF-SHA256 per-version keys | Owner chose AES-256-GCM; no silent cipher replacement |
+| Erasure coding | **Selected (ADR 0004):** reed-solomon-simd 3.1.0; reed-solomon-erasure rejected (unmaintained, advisories) | Crate-scoped BSD-3-Clause exception approved by the owner (2026-12-08); binaries must carry its notice; NEON engine untested |
+| Randomness and in-future concurrency | **Selected (M1b-4, ADR 0007):** getrandom 0.4.4 (version salts), futures-util 0.3.34 (bounded `buffer_unordered` transfers) | Both were already in the lock through sqlx/dev dependencies |
 | Future provider HTTP | reqwest; possibly OpenDAL inside selected adapters | M8 only; preserve provider-specific capabilities and outcomes |
 
 These are candidates/directions, not an installed or proven-compatible dependency
@@ -66,8 +67,10 @@ storage acceptance. See source groups R3-R5 in [sources](sources.md).
 
 The assessment inspected dav-server v0.12.0 and compared relevant development
 code. The findings below are source observations from that assessment, not tests
-run by this revision and not assumptions about all later releases. Map the exact
-selected release and make these regression tests before claiming M3 completion.
+run by this revision and not assumptions about all later releases. The owner
+then chose an own WebDAV handler instead (ADR 0011, 2026-12-08): DAV-1 to
+DAV-5 remain behavior gates our handler must pass as regression tests before
+M3 completes, and DAV-6 concerns only dav-server and no longer applies.
 
 | ID | Assessment finding | CloudPool integration requirement |
 |---|---|---|

@@ -1,0 +1,188 @@
+//! The HTTPS service (M2-2; ADR 0010): TLS, default-deny routing, and the
+//! authentication boundaries that later handlers sit behind.
+//!
+//! | Path | Who | Now |
+//! |---|---|---|
+//! | `/login` | public, rate-limited ([`limit`]) | login form; no pool metadata |
+//! | `/admin/...`, `/logout` | owner session (+ CSRF/Origin for POST) | devices and sessions |
+//! | `/api/...` | owner session | nothing yet (404 after authentication) |
+//! | `/dav`, `/dav/...` | device Basic or owner session | 501 after authentication (WebDAV is M3) |
+//! | anything else | nobody | 404 |
+//!
+//! Every response carries the security headers in [`security_headers`].
+
+mod admin;
+mod guard;
+mod html;
+mod limit;
+pub mod server;
+pub mod tls;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+
+use crate::auth::Auth;
+use crate::clock::WallClock;
+
+pub use guard::CSRF_HEADER;
+pub use limit::{ClientAddr, LoginLimiter, LoginLimits};
+
+/// The owner's browser session cookie. The `__Host-` prefix makes browsers
+/// require `Secure`, `Path=/`, and no `Domain`, so no other host or path
+/// can set or shadow it.
+pub const SESSION_COOKIE: &str = "__Host-cp_session";
+/// Largest form body (login and admin forms).
+const FORM_LIMIT: usize = 16 * 1024;
+/// Browser routes answer within this time or fail.
+const BROWSER_DEADLINE: Duration = Duration::from_secs(30);
+
+const CONTENT_SECURITY_POLICY: &str =
+    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+#[derive(Clone)]
+pub(crate) struct AppState {
+    auth: Auth,
+    clock: Arc<dyn WallClock>,
+    limiter: LoginLimiter,
+}
+
+/// The complete application: every route, guard, and response header.
+/// Login attempts are charged to `limiter`, by the [`ClientAddr`] the
+/// server puts into each request.
+pub fn router(auth: Auth, clock: Arc<dyn WallClock>, limiter: LoginLimiter) -> Router {
+    let state = AppState {
+        auth,
+        clock,
+        limiter,
+    };
+    let public = Router::new()
+        .route("/", get(|| async { see_other("/admin/") }))
+        .route("/login", get(admin::login_page).post(admin::login));
+    let owner = Router::new()
+        .route("/admin", get(|| async { see_other("/admin/") }))
+        .route("/admin/", get(admin::overview))
+        .route("/admin/devices", post(admin::create_device))
+        .route("/admin/devices/revoke-all", post(admin::revoke_all_devices))
+        .route("/admin/devices/{id}/revoke", post(admin::revoke_device))
+        .route(
+            "/admin/sessions/revoke-others",
+            post(admin::revoke_other_sessions),
+        )
+        .route("/admin/sessions/{id}/revoke", post(admin::revoke_session))
+        .route("/admin/{*rest}", any(not_found))
+        .route("/logout", post(admin::logout))
+        .route("/api", any(not_found))
+        .route("/api/", any(not_found))
+        .route("/api/{*rest}", any(not_found))
+        // `layer`, not `route_layer`: the guard also runs before 405s.
+        .layer(middleware::from_fn_with_state(state.clone(), guard::owner));
+    let browser = public
+        .merge(owner)
+        .layer(DefaultBodyLimit::max(FORM_LIMIT))
+        .layer(middleware::from_fn(deadline));
+    let dav = Router::new()
+        .route("/dav", any(dav_unavailable))
+        .route("/dav/", any(dav_unavailable))
+        .route("/dav/{*rest}", any(dav_unavailable))
+        .layer(middleware::from_fn_with_state(state.clone(), guard::dav));
+    browser
+        .merge(dav)
+        .fallback(not_found)
+        .with_state(state)
+        .layer(middleware::map_response(security_headers))
+}
+
+/// Applied to every response, including errors and fallbacks.
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("strict-transport-security", "max-age=31536000"),
+        ("content-security-policy", CONTENT_SECURITY_POLICY),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn deadline(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(BROWSER_DEADLINE, next.run(request)).await {
+        Ok(response) => response,
+        // Handlers commit in single transactions; a dropped one has not
+        // committed (sqlx rolls it back before reusing the connection).
+        Err(_) => plain(StatusCode::SERVICE_UNAVAILABLE, "request timed out"),
+    }
+}
+
+async fn not_found() -> Response {
+    plain(StatusCode::NOT_FOUND, "not found")
+}
+
+/// Reached only after [`guard::dav`] authenticated the request and checked
+/// its capability. WebDAV itself arrives in M3.
+async fn dav_unavailable(
+    axum::Extension(guard::DavGrant(_grant)): axum::Extension<guard::DavGrant>,
+) -> Response {
+    plain(StatusCode::NOT_IMPLEMENTED, "WebDAV is not available yet")
+}
+
+pub(crate) fn plain(status: StatusCode, message: &'static str) -> Response {
+    let mut response = (status, message).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+pub(crate) fn see_other(location: &'static str) -> Response {
+    let mut response = StatusCode::SEE_OTHER.into_response();
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static(location));
+    response
+}
+
+/// Logs an internal failure without request data and answers 500. Auth
+/// errors carry no secrets: credentials never enter their messages.
+pub(crate) fn internal_error(context: &str, error: &dyn std::fmt::Display) -> Response {
+    eprintln!("error: {context}: {error}");
+    plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+fn session_cookie_header(token: &str, max_age_secs: i64) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}"
+    ))
+    .ok()
+}
+
+pub(crate) fn clear_cookie() -> HeaderValue {
+    HeaderValue::from_static(
+        "__Host-cp_session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clearing_cookie_names_the_session_cookie() {
+        let value = clear_cookie();
+        let text = value.to_str().unwrap_or_default();
+        assert!(text.starts_with(&format!("{SESSION_COOKIE}=;")));
+    }
+}

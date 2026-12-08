@@ -1,0 +1,497 @@
+//! The read path (ADR 0007 section 3, ADR 0011): k distinct verified indexes
+//! per stripe, from any hosts, fetched row by row.
+//!
+//! A read walks its range in windows of [`PoolOptions::read_window_frames`]
+//! frames. For each stripe it chooses k sources (data indexes first) and
+//! fetches each one's header once. For each window it fetches, with ranged
+//! gets, only the rows that hold the window's frames. Rows already fetched
+//! for the previous window are kept, never fetched twice. The existing
+//! decoder then runs on a blocking worker over readers that hold just the
+//! header and those rows; it authenticates every frame before releasing its
+//! plaintext.
+//!
+//! Fetching and decoding run ahead of the sink by at most
+//! [`PoolOptions::read_ahead`] windows, through a bounded channel, so
+//! downloads overlap sending. Both halves run in the caller's task; nothing
+//! is spawned except the blocking decode, which finishes its one window.
+//!
+//! Memory per read is about `read_ahead + 2` windows of plaintext plus, per
+//! source, the window's rows and one more (a frame can straddle two rows):
+//! `(read_ahead + 2) * W * 64 KiB + k * (rows(W) + 1) * 64 KiB` for a
+//! window of W frames.
+//!
+//! [`PoolOptions::read_window_frames`]: super::PoolOptions::read_window_frames
+//! [`PoolOptions::read_ahead`]: super::PoolOptions::read_ahead
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures_util::{StreamExt, stream};
+use sqlx::SqliteConnection;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+
+use super::rows::{self, ShardRow};
+use super::write::fetch;
+use super::{Pool, PoolError, remove_staging};
+use crate::hosts::Sink;
+use crate::metadata::{BEGIN_READ, in_transaction};
+use crate::namespace::{
+    self, FileVersionId, NamespaceError, NamespacePath, NodeKind, VersionState,
+};
+use crate::storage::format::{
+    FRAME_PLAINTEXT_LEN, FormatError, HEADER_LEN, ShardHeader, ShardIndex, StripeGeometry,
+    VersionKeys, decode_stripe_range, verify_shard_object,
+};
+
+/// One chosen shard object of a stripe: its checked header and the cells of
+/// a contiguous run of rows.
+struct Source {
+    index: ShardIndex,
+    row: ShardRow,
+    header: [u8; HEADER_LEN],
+    /// First row held in `cells`.
+    rows_start: u64,
+    /// Row after the last one held.
+    rows_end: u64,
+    cells: Vec<u8>,
+}
+
+impl Source {
+    /// Keeps only rows from `first` on, so a window never refetches a row the
+    /// previous one already holds. Rows before `first` are full rows.
+    fn keep_from(&mut self, first: u64, geometry: &StripeGeometry) {
+        if first < self.rows_start || first >= self.rows_end {
+            self.cells.clear();
+            self.rows_start = first;
+            self.rows_end = first;
+        } else if first > self.rows_start {
+            let drop = geometry.rows_object_range(self.rows_start, first - 1);
+            let n = usize::try_from(drop.end - drop.start).unwrap_or(usize::MAX);
+            self.cells.drain(..n.min(self.cells.len()));
+            self.rows_start = first;
+        }
+    }
+}
+
+/// What a window's fetch did to one source.
+enum Fetched {
+    Ok,
+    /// The copy failed (backend error, wrong length, or no backend): drop it.
+    Failed,
+}
+
+/// The header and fetched rows of one source as the decoder sees them: a
+/// shard object of which only those bytes exist.
+struct WindowReader<'a> {
+    header: &'a [u8; HEADER_LEN],
+    rows_offset: u64,
+    cells: &'a [u8],
+    pos: u64,
+}
+
+impl Read for WindowReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let header_len = HEADER_LEN as u64;
+        let (bytes, at) = if self.pos < header_len {
+            (&self.header[..], self.pos)
+        } else if self.pos >= self.rows_offset
+            && self.pos < self.rows_offset + self.cells.len() as u64
+        {
+            (self.cells, self.pos - self.rows_offset)
+        } else {
+            // The decoder reads only the header and the rows it was given;
+            // anything else is a bug here, never shard damage.
+            return Err(io::Error::other("read outside the fetched rows"));
+        };
+        let at = usize::try_from(at).map_err(io::Error::other)?;
+        let n = buf.len().min(bytes.len() - at);
+        buf[..n].copy_from_slice(&bytes[at..at + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for WindowReader<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match to {
+            SeekFrom::Start(pos) => {
+                self.pos = pos;
+                Ok(pos)
+            }
+            _ => Err(io::Error::other("only absolute seeks are supported")),
+        }
+    }
+}
+
+impl Pool {
+    /// Writes plaintext bytes `range` of a committed version (current or
+    /// retained) to `sink` and returns how many were written.
+    ///
+    /// Only authenticated plaintext is written. On error, `sink` may hold a
+    /// verified prefix of the range, never unverified or filler bytes.
+    pub async fn read(
+        &self,
+        version: FileVersionId,
+        range: Range<u64>,
+        sink: Sink<'_>,
+    ) -> Result<u64, PoolError> {
+        let pool_id = self.pool_id;
+        let (identity, shards) = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let v = namespace::file_version_in(conn, version).await?;
+                if v.state != VersionState::Committed {
+                    return Err(PoolError::NotReadable {
+                        version,
+                        state: v.state,
+                    });
+                }
+                if range.start > range.end || range.end > v.size_bytes {
+                    return Err(PoolError::RangeNotSatisfiable {
+                        start: range.start,
+                        end: range.end,
+                        len: v.size_bytes,
+                    });
+                }
+                let identity = rows::identity(conn, pool_id, version, v.size_bytes).await?;
+                let shards = match identity {
+                    Some(_) => rows::stored_shards(conn, version).await?,
+                    None => Vec::new(),
+                };
+                Ok((identity, shards))
+            },
+        )
+        .await?;
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let identity = identity.ok_or(PoolError::NoContent(version))?;
+        if identity.key_id() != self.keys.key_id {
+            return Err(PoolError::KeyUnavailable(identity.key_id().get()));
+        }
+        let keys = Arc::new(VersionKeys::derive(&self.keys.data_key, &identity)?);
+        let mut by_stripe: BTreeMap<u64, Vec<ShardRow>> = BTreeMap::new();
+        for row in shards {
+            by_stripe.entry(row.stripe).or_default().push(row);
+        }
+        let first = identity.stripe_of_offset(range.start)?;
+        let last = identity.stripe_of_offset(range.end - 1)?;
+
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(self.options.read_ahead);
+        let produce = async move {
+            for stripe in first..=last {
+                let plain = identity.stripe_plaintext_range(stripe)?;
+                let part = range.start.max(plain.start)..range.end.min(plain.end);
+                let candidates = by_stripe.remove(&stripe).unwrap_or_default();
+                self.read_stripe(&keys, stripe, part, candidates, &tx)
+                    .await?;
+            }
+            Ok::<(), PoolError>(())
+        };
+        let consume = async {
+            let mut written = 0u64;
+            while let Some(plain) = rx.recv().await {
+                sink.write_all(&plain).await.map_err(PoolError::Sink)?;
+                written += plain.len() as u64;
+            }
+            Ok::<u64, PoolError>(written)
+        };
+        // A producer error ends the read at once; windows still queued are
+        // dropped, so the sink holds a verified prefix.
+        let ((), written) = tokio::try_join!(produce, consume)?;
+        sink.flush().await.map_err(PoolError::Sink)?;
+        Ok(written)
+    }
+
+    /// Reads from the current version of the file at `path`.
+    pub async fn read_path(
+        &self,
+        path: &NamespacePath,
+        range: Range<u64>,
+        sink: Sink<'_>,
+    ) -> Result<u64, PoolError> {
+        let node = self.namespace.stat(path).await?;
+        if node.kind != NodeKind::File {
+            return Err(NamespaceError::IsADirectory(path.clone()).into());
+        }
+        let version = node
+            .current_version
+            .ok_or_else(|| PoolError::Corrupt("file without a current version".into()))?;
+        self.read(version, range, sink).await
+    }
+
+    /// Decodes `part` of one stripe window by window and sends each window's
+    /// verified plaintext to `tx`.
+    async fn read_stripe(
+        &self,
+        keys: &Arc<VersionKeys>,
+        stripe: u64,
+        part: Range<u64>,
+        candidates: Vec<ShardRow>,
+        tx: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), PoolError> {
+        let identity = *keys.identity();
+        let geometry = identity.stripe_geometry(stripe)?;
+        let stripe_start = identity.stripe_plaintext_range(stripe)?.start;
+        let window = u64::from(self.options.read_window_frames) * FRAME_PLAINTEXT_LEN as u64;
+        // Candidates per index, data indexes first, hosts in id order.
+        let mut pending: BTreeMap<u8, VecDeque<ShardRow>> = BTreeMap::new();
+        for row in candidates {
+            pending.entry(row.index.get()).or_default().push_back(row);
+        }
+        let mut sources: Vec<Source> = Vec::new();
+        let mut pos = part.start;
+        while pos < part.end {
+            // Windows are whole frames counted from the stripe start, so
+            // every window but the first and last decodes exactly W frames.
+            let frame_start = stripe_start + (pos - stripe_start) / window * window;
+            let end = (frame_start + window).min(part.end);
+            let (first_row, last_row) = identity.rows_for_range(stripe, &(pos..end))?;
+            let plain = loop {
+                self.fill_sources(keys, stripe, &mut sources, &mut pending, first_row)
+                    .await?;
+                let failed = self
+                    .fetch_rows(&geometry, &mut sources, first_row, last_row)
+                    .await;
+                if !failed.is_empty() {
+                    sources.retain(|s| !failed.contains(&s.index));
+                    continue;
+                }
+                let (back, decoded) = decode_window(keys, stripe, sources, pos..end).await?;
+                sources = back;
+                match decoded {
+                    Ok(plain) => break plain,
+                    Err(FormatError::Io(e)) => {
+                        return Err(PoolError::Corrupt(format!("window decode: {e}")));
+                    }
+                    Err(error) => {
+                        let bad = self.attribute(keys, stripe, &sources, &error).await?;
+                        if bad.is_empty() {
+                            return Err(error.into());
+                        }
+                        sources.retain(|s| !bad.contains(&s.index));
+                    }
+                }
+            };
+            if tx.send(plain).await.is_err() {
+                // The consumer stopped (sink error); its error is returned.
+                return Ok(());
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    /// Adds sources until there are k distinct indexes, fetching and
+    /// checking each new one's header. Each stored copy is tried at most
+    /// once.
+    async fn fill_sources(
+        &self,
+        keys: &VersionKeys,
+        stripe: u64,
+        sources: &mut Vec<Source>,
+        pending: &mut BTreeMap<u8, VecDeque<ShardRow>>,
+        first_row: u64,
+    ) -> Result<(), PoolError> {
+        let k = usize::from(keys.identity().profile().data_shards());
+        while sources.len() < k {
+            let have: Vec<u8> = sources.iter().map(|s| s.index.get()).collect();
+            let batch: Vec<ShardRow> = pending
+                .iter_mut()
+                .filter(|(index, _)| !have.contains(index))
+                .filter_map(|(_, copies)| copies.pop_front())
+                .take(k - sources.len())
+                .collect();
+            if batch.is_empty() {
+                return Err(PoolError::NotEnoughShards {
+                    stripe,
+                    needed: keys.identity().profile().data_shards(),
+                    found: sources.len(),
+                });
+            }
+            let expected = |index| ShardHeader {
+                identity: *keys.identity(),
+                stripe,
+                index,
+            };
+            let fetched: Vec<Option<Source>> = stream::iter(batch)
+                .map(|row| async move {
+                    let backend = self.backends.get(row.account)?;
+                    let mut raw = Vec::with_capacity(HEADER_LEN);
+                    backend
+                        .get(&row.name, 0..HEADER_LEN as u64, &mut raw)
+                        .await
+                        .ok()?;
+                    let header: [u8; HEADER_LEN] = raw.try_into().ok()?;
+                    // A header of another pool, version, stripe, or index is
+                    // this copy's fault: drop it before reading its rows.
+                    if ShardHeader::parse(&header).ok()? != expected(row.index) {
+                        return None;
+                    }
+                    Some(Source {
+                        index: row.index,
+                        row,
+                        header,
+                        rows_start: first_row,
+                        rows_end: first_row,
+                        cells: Vec::new(),
+                    })
+                })
+                .buffer_unordered(self.options.parallel_transfers)
+                .collect()
+                .await;
+            sources.extend(fetched.into_iter().flatten());
+        }
+        Ok(())
+    }
+
+    /// Makes every source hold rows `first..=last`, fetching only those it
+    /// lacks. Returns the indexes whose fetch failed.
+    async fn fetch_rows(
+        &self,
+        geometry: &StripeGeometry,
+        sources: &mut [Source],
+        first: u64,
+        last: u64,
+    ) -> Vec<ShardIndex> {
+        let results: Vec<(ShardIndex, Fetched)> = stream::iter(sources.iter_mut())
+            .map(|source| async move {
+                source.keep_from(first, geometry);
+                if source.rows_end > last {
+                    return (source.index, Fetched::Ok);
+                }
+                let wanted = geometry.rows_object_range(source.rows_end, last);
+                let Some(backend) = self.backends.get(source.row.account) else {
+                    return (source.index, Fetched::Failed);
+                };
+                let before = source.cells.len();
+                let expected = usize::try_from(wanted.end - wanted.start).unwrap_or(usize::MAX);
+                source.cells.reserve(expected);
+                let ok = backend
+                    .get(&source.row.name, wanted, &mut source.cells)
+                    .await
+                    .is_ok();
+                if ok && source.cells.len() - before == expected {
+                    source.rows_end = last + 1;
+                    (source.index, Fetched::Ok)
+                } else {
+                    (source.index, Fetched::Failed)
+                }
+            })
+            .buffer_unordered(self.options.parallel_transfers)
+            .collect()
+            .await;
+        results
+            .into_iter()
+            .filter_map(|(index, fetched)| match fetched {
+                Fetched::Ok => None,
+                Fetched::Failed => Some(index),
+            })
+            .collect()
+    }
+
+    /// The shard indexes to blame for a decode failure: the one the error
+    /// names, or every source whose whole object fails its check. The whole
+    /// objects are downloaded to staging for that check only; it runs when
+    /// a frame fails authentication, which a healthy pool never sees.
+    async fn attribute(
+        &self,
+        keys: &Arc<VersionKeys>,
+        stripe: u64,
+        sources: &[Source],
+        error: &FormatError,
+    ) -> Result<Vec<ShardIndex>, PoolError> {
+        let named = match error {
+            FormatError::IdentityMismatch { index }
+            | FormatError::Truncated { index }
+            | FormatError::TrailingBytes { index }
+            | FormatError::ShardIntegrity { index } => Some(ShardIndex::new(*index)),
+            _ => None,
+        };
+        if let Some(index) = named {
+            return Ok(vec![index]);
+        }
+        let mut bad = Vec::new();
+        for source in sources {
+            let Some(backend) = self.backends.get(source.row.account) else {
+                bad.push(source.index);
+                continue;
+            };
+            let path = self.staging_path("r");
+            let fetched = fetch(backend.as_ref(), &source.row.name, source.row.len, &path).await;
+            let verdict = match fetched {
+                Ok(Ok(())) => verify_staged(keys, stripe, source.index, path.clone()).await,
+                Ok(Err(_)) => Ok(false),
+                Err(e) => Err(e),
+            };
+            remove_staging(&[path]).await;
+            if !verdict? {
+                bad.push(source.index);
+            }
+        }
+        Ok(bad)
+    }
+}
+
+/// Decodes `range` from the sources' fetched rows on a blocking worker and
+/// hands the sources back. The outer error is local; the inner one is the
+/// format's verdict on the shards.
+async fn decode_window(
+    keys: &Arc<VersionKeys>,
+    stripe: u64,
+    sources: Vec<Source>,
+    range: Range<u64>,
+) -> Result<(Vec<Source>, Result<Vec<u8>, FormatError>), PoolError> {
+    let keys = Arc::clone(keys);
+    tokio::task::spawn_blocking(move || {
+        let geometry = keys.identity().stripe_geometry(stripe);
+        let result = geometry.and_then(|geometry| {
+            let mut readers: Vec<(ShardIndex, WindowReader<'_>)> = sources
+                .iter()
+                .map(|s| {
+                    let rows_offset = if s.rows_end > s.rows_start {
+                        geometry.rows_object_range(s.rows_start, s.rows_start).start
+                    } else {
+                        u64::MAX
+                    };
+                    (
+                        s.index,
+                        WindowReader {
+                            header: &s.header,
+                            rows_offset,
+                            cells: &s.cells,
+                            pos: 0,
+                        },
+                    )
+                })
+                .collect();
+            let capacity = usize::try_from(range.end - range.start).unwrap_or(0);
+            let mut out = Vec::with_capacity(capacity);
+            decode_stripe_range(&keys, stripe, &mut readers, range, &mut out).map(|_| out)
+        });
+        (sources, result)
+    })
+    .await
+    .map_err(|e| PoolError::Worker(e.to_string()))
+}
+
+/// Checks one staged whole object on a blocking worker.
+async fn verify_staged(
+    keys: &Arc<VersionKeys>,
+    stripe: u64,
+    index: ShardIndex,
+    path: PathBuf,
+) -> Result<bool, PoolError> {
+    let keys = Arc::clone(keys);
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path).map_err(PoolError::Staging)?;
+        Ok(verify_shard_object(&keys, stripe, index, &mut file).is_ok())
+    })
+    .await
+    .map_err(|e| PoolError::Worker(e.to_string()))?
+}

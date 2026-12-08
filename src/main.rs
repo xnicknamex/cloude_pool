@@ -1,25 +1,82 @@
 //! cloude_pool daemon entry point.
 //!
-//! M1a has no network service: the binary validates its configuration, takes
-//! the exclusive state-directory lock, opens the metadata store (applying
-//! migrations), reports its state, and exits.
+//! `serve` runs the HTTPS service (M2-2) until interrupted. The default
+//! command validates its configuration, takes the exclusive state-directory
+//! lock, opens the metadata store (applying migrations), reports its state,
+//! and exits.
+//! `init-keys` creates the pool's data key and prints the recovery key once;
+//! `restore` rebuilds an empty state directory from backups, reading the
+//! recovery key from standard input.
 
 #![forbid(unsafe_code)]
 
+use std::io::{BufRead, IsTerminal};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use cloude_pool::auth::{Auth, AuthError, AuthPolicy, Password};
+use cloude_pool::backup::{open_local_backup_dir, restore};
+use cloude_pool::clock::{SystemWallClock, WallClock};
 use cloude_pool::config::{Config, ReadConnections};
+use cloude_pool::hosts::Backend;
+use cloude_pool::http::tls::{CertOrigin, TlsSource};
+use cloude_pool::keys::{Keyring, RecoveryKey};
 use cloude_pool::metadata::MetadataStore;
 use cloude_pool::state::StateLock;
+use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]";
+const USAGE: &str = "\
+usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]
+       cloude_pool serve --state-dir <ABSOLUTE_DIR> [--listen <IP:PORT>]
+                 [--tls-cert <PEM> --tls-key <PEM>] [--tls-name <NAME>]...
+           (HTTPS only; default listen 127.0.0.1:8443. Without --tls-cert a
+           self-signed certificate is generated in the state directory for
+           localhost, 127.0.0.1, ::1, the listen address, and each --tls-name)
+       cloude_pool init-keys --state-dir <ABSOLUTE_DIR>
+       cloude_pool init-owner --state-dir <ABSOLUTE_DIR> --username <NAME>
+       cloude_pool reset-password --state-dir <ABSOLUTE_DIR>
+           (passwords are read without echo from the terminal, or as two
+           lines from standard input; reset ends every session and device)
+       cloude_pool restore --state-dir <ABSOLUTE_DIR> --from <DIR> [--from <DIR>]...
+           (each DIR is a backup directory or the root of a localdisk account
+           that receives backups; the recovery key is read from standard input)";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help,
     Version,
-    Run { state_dir: String, read: u32 },
+    Run {
+        state_dir: String,
+        read: u32,
+    },
+    Serve(ServeArgs),
+    InitKeys {
+        state_dir: String,
+    },
+    InitOwner {
+        state_dir: String,
+        username: String,
+    },
+    ResetPassword {
+        state_dir: String,
+    },
+    Restore {
+        state_dir: String,
+        sources: Vec<String>,
+    },
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct ServeArgs {
+    state_dir: String,
+    read: u32,
+    listen: SocketAddr,
+    tls: TlsSource,
+}
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     if let [flag] = args {
@@ -29,31 +86,104 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             _ => {}
         }
     }
+    let (sub, args) = match args.split_first() {
+        Some((first, rest)) if !first.starts_with('-') => (Some(first.as_str()), rest),
+        _ => (None, args),
+    };
     let mut state_dir = None;
-    let mut read = ReadConnections::DEFAULT.get();
+    let mut read = None;
+    let mut sources = Vec::new();
+    let mut username = None;
+    let mut listen = None;
+    let mut tls_cert = None;
+    let mut tls_key = None;
+    let mut tls_names = Vec::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
-        match flag.as_str() {
-            "--state-dir" if state_dir.is_none() => state_dir = Some(value.clone()),
-            "--read-connections" => {
-                read = value
-                    .parse::<u32>()
-                    .map_err(|_| format!("{flag} expects a number, got {value:?}"))?;
+        match (sub, flag.as_str()) {
+            (_, "--state-dir") if state_dir.is_none() => state_dir = Some(value.clone()),
+            (None | Some("serve"), "--read-connections") if read.is_none() => {
+                read = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("{flag} expects a number, got {value:?}"))?,
+                );
+            }
+            (Some("restore"), "--from") => sources.push(value.clone()),
+            (Some("serve"), "--listen") if listen.is_none() => {
+                listen = Some(
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| format!("{flag} expects IP:PORT, got {value:?}"))?,
+                );
+            }
+            (Some("serve"), "--tls-cert") if tls_cert.is_none() => {
+                tls_cert = Some(PathBuf::from(value));
+            }
+            (Some("serve"), "--tls-key") if tls_key.is_none() => {
+                tls_key = Some(PathBuf::from(value));
+            }
+            (Some("serve"), "--tls-name") => tls_names.push(value.clone()),
+            (Some("init-owner"), "--username") if username.is_none() => {
+                username = Some(value.clone());
             }
             _ => return Err(format!("unexpected argument {flag:?}")),
         }
     }
     let state_dir = state_dir.ok_or("--state-dir is required")?;
-    Ok(Command::Run { state_dir, read })
+    match sub {
+        None => Ok(Command::Run {
+            state_dir,
+            read: read.unwrap_or(ReadConnections::DEFAULT.get()),
+        }),
+        Some("serve") => {
+            let listen = match listen {
+                Some(listen) => listen,
+                None => DEFAULT_LISTEN
+                    .parse()
+                    .map_err(|_| "invalid default listen address")?,
+            };
+            let tls = match (tls_cert, tls_key) {
+                (Some(cert), Some(key)) if tls_names.is_empty() => TlsSource::Files { cert, key },
+                (Some(_), Some(_)) => {
+                    return Err("--tls-name applies only to a generated certificate".into());
+                }
+                (None, None) => {
+                    let mut names = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+                    if !listen.ip().is_unspecified() {
+                        names.push(listen.ip().to_string());
+                    }
+                    names.extend(tls_names);
+                    TlsSource::Generated { names }
+                }
+                _ => return Err("--tls-cert and --tls-key go together".into()),
+            };
+            Ok(Command::Serve(ServeArgs {
+                state_dir,
+                read: read.unwrap_or(ReadConnections::DEFAULT.get()),
+                listen,
+                tls,
+            }))
+        }
+        Some("init-keys") => Ok(Command::InitKeys { state_dir }),
+        Some("init-owner") => Ok(Command::InitOwner {
+            state_dir,
+            username: username.ok_or("init-owner needs --username")?,
+        }),
+        Some("reset-password") => Ok(Command::ResetPassword { state_dir }),
+        Some("restore") if sources.is_empty() => Err("restore needs at least one --from".into()),
+        Some("restore") => Ok(Command::Restore { state_dir, sources }),
+        Some(other) => Err(format!("unknown command {other:?}")),
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (state_dir, read) = match parse_args(&args) {
+    let command = match parse_args(&args) {
         Ok(Command::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -62,13 +192,25 @@ async fn main() -> ExitCode {
             println!("cloude_pool {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Ok(Command::Run { state_dir, read }) => (state_dir, read),
+        Ok(command) => command,
         Err(message) => {
             eprintln!("error: {message}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run(state_dir, read).await {
+    let result = match command {
+        Command::Run { state_dir, read } => run(state_dir, read).await,
+        Command::Serve(args) => serve(args).await,
+        Command::InitKeys { state_dir } => init_keys(state_dir).await,
+        Command::InitOwner {
+            state_dir,
+            username,
+        } => init_owner(state_dir, username).await,
+        Command::ResetPassword { state_dir } => reset_password(state_dir).await,
+        Command::Restore { state_dir, sources } => restore_from(state_dir, sources).await,
+        Command::Help | Command::Version => Ok(()),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -98,8 +240,203 @@ async fn run(state_dir: String, read: u32) -> Result<(), Box<dyn std::error::Err
     Ok(report?)
 }
 
+async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let config =
+        Config::new(args.state_dir)?.with_read_connections(ReadConnections::new(args.read)?);
+    let lock = StateLock::acquire(&config)?;
+    let store = MetadataStore::open(lock, config.read_connections()).await?;
+    let result = serve_store(&store, args.listen, &args.tls).await;
+    store.close().await;
+    result
+}
+
+async fn serve_store(
+    store: &MetadataStore,
+    listen: SocketAddr,
+    tls: &TlsSource,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let clock = Arc::new(SystemWallClock);
+    let auth = Auth::new(store, clock.clone(), AuthPolicy::default())?;
+    if auth.owner().await?.is_none() {
+        return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
+    }
+    let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
+    let loaded = cloude_pool::http::tls::load(tls, store.state_dir(), now)?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let local = listener.local_addr()?;
+    match &loaded.origin {
+        CertOrigin::Files => println!("certificate: owner-provided PEM files"),
+        CertOrigin::Generated { cert_path, created } => println!(
+            "certificate: {} self-signed {}",
+            if *created { "new" } else { "existing" },
+            cert_path.display()
+        ),
+    }
+    println!("certificate SHA-256: {}", loaded.fingerprint);
+    println!("listening on https://{local}/");
+    let limiter = cloude_pool::http::LoginLimiter::new(
+        cloude_pool::http::LoginLimits::default(),
+        Arc::new(cloude_pool::clock::SystemClock::new()),
+    );
+    let app = cloude_pool::http::router(auth, clock, limiter);
+    cloude_pool::http::server::serve(
+        listener,
+        loaded.config,
+        app,
+        cloude_pool::http::server::Limits::default(),
+        shutdown_signal(),
+    )
+    .await;
+    println!("stopped");
+    Ok(())
+}
+
+/// Completes on Ctrl-C, or on SIGTERM where it exists. A signal source
+/// that cannot be installed is reported and never fires: the server does
+/// not stop on its own account.
+async fn shutdown_signal() {
+    async fn ctrl_c() {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("warning: Ctrl-C handler unavailable: {error}");
+            std::future::pending::<()>().await;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    () = ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(error) => {
+                eprintln!("warning: SIGTERM handler unavailable: {error}");
+                ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c().await;
+}
+
+/// Reads a new password twice: hidden from the terminal, or as two lines of
+/// standard input when it is not a terminal (scripts, tests).
+fn read_new_password() -> Result<Password, Box<dyn std::error::Error>> {
+    let (first, second) = if std::io::stdin().is_terminal() {
+        (
+            Zeroizing::new(rpassword::prompt_password("New owner password: ")?),
+            Zeroizing::new(rpassword::prompt_password("Repeat password: ")?),
+        )
+    } else {
+        let mut lines = std::io::stdin().lock();
+        let mut read = || -> std::io::Result<Zeroizing<String>> {
+            let mut line = Zeroizing::new(String::new());
+            lines.read_line(&mut line)?;
+            let trimmed = Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned());
+            Ok(trimmed)
+        };
+        (read()?, read()?)
+    };
+    if *first != *second {
+        return Err("the passwords differ".into());
+    }
+    Ok(Password::new(&first)?)
+}
+
+async fn open_auth(state_dir: String) -> Result<(MetadataStore, Auth), Box<dyn std::error::Error>> {
+    let config = Config::new(state_dir)?;
+    let lock = StateLock::acquire(&config)?;
+    let store = MetadataStore::open(lock, config.read_connections()).await?;
+    let auth = Auth::new(&store, Arc::new(SystemWallClock), AuthPolicy::default())?;
+    Ok((store, auth))
+}
+
+async fn init_owner(state_dir: String, username: String) -> Result<(), Box<dyn std::error::Error>> {
+    let (store, auth) = open_auth(state_dir).await?;
+    let result = async {
+        if auth.owner().await?.is_some() {
+            return Err(AuthError::AlreadyInitialized.into());
+        }
+        let password = read_new_password()?;
+        auth.create_owner(&username, &password).await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    store.close().await;
+    result?;
+    println!("owner {username:?} created");
+    Ok(())
+}
+
+async fn reset_password(state_dir: String) -> Result<(), Box<dyn std::error::Error>> {
+    let (store, auth) = open_auth(state_dir).await?;
+    let result = async {
+        if auth.owner().await?.is_none() {
+            return Err(AuthError::NotInitialized.into());
+        }
+        let password = read_new_password()?;
+        Ok::<_, Box<dyn std::error::Error>>(auth.reset_password(&password).await?)
+    }
+    .await;
+    store.close().await;
+    let report = result?;
+    println!(
+        "password changed; ended {} sessions and {} device credentials",
+        report.sessions_revoked, report.devices_revoked
+    );
+    Ok(())
+}
+
+async fn init_keys(state_dir: String) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::new(state_dir)?;
+    let lock = StateLock::acquire(&config)?;
+    let store = MetadataStore::open(lock, config.read_connections()).await?;
+    let result = Keyring::new(&store).initialize().await;
+    store.close().await;
+    let (_, recovery) = result?;
+    eprintln!(
+        "Recovery key (shown once, stored nowhere). Write it down and keep it \
+         offline; without it, backups cannot be restored:"
+    );
+    println!("{}", recovery.to_text().as_str());
+    Ok(())
+}
+
+async fn restore_from(
+    state_dir: String,
+    sources: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::new(state_dir)?;
+    let lock = StateLock::acquire(&config)?;
+    let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+    for source in &sources {
+        backends.push(open_local_backup_dir(source.as_ref()).await?);
+    }
+    eprintln!("Recovery key:");
+    let mut line = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().lock().read_line(&mut line)?;
+    let recovery = RecoveryKey::parse(line.trim())?;
+    let (store, report) = restore(lock, config.read_connections(), &recovery, &backends).await?;
+    store.close().await;
+    for (seq, reason) in &report.skipped {
+        eprintln!("skipped checkpoint {seq}: {reason}");
+    }
+    for (i, reason) in &report.unreadable_sources {
+        eprintln!("source {} unreadable: {reason}", i + 1);
+    }
+    println!(
+        "restored checkpoint {} (newest seen: {})",
+        report.checkpoint, report.highest_seen
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -127,6 +464,109 @@ mod tests {
     }
 
     #[test]
+    fn parses_key_and_restore_commands() {
+        assert_eq!(
+            parse_args(&args(&["init-keys", "--state-dir", "/s"])),
+            Ok(Command::InitKeys {
+                state_dir: "/s".into()
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "restore",
+                "--from",
+                "/b",
+                "--state-dir",
+                "/s",
+                "--from",
+                "/r",
+            ])),
+            Ok(Command::Restore {
+                state_dir: "/s".into(),
+                sources: vec!["/b".into(), "/r".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn parses_owner_commands() {
+        assert_eq!(
+            parse_args(&args(&[
+                "init-owner",
+                "--username",
+                "me",
+                "--state-dir",
+                "/s"
+            ])),
+            Ok(Command::InitOwner {
+                state_dir: "/s".into(),
+                username: "me".into()
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["reset-password", "--state-dir", "/s"])),
+            Ok(Command::ResetPassword {
+                state_dir: "/s".into()
+            })
+        );
+    }
+
+    #[test]
+    fn parses_serve() {
+        let generated = |names: &[&str]| TlsSource::Generated {
+            names: names.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(
+            parse_args(&args(&["serve", "--state-dir", "/s"])),
+            Ok(Command::Serve(ServeArgs {
+                state_dir: "/s".into(),
+                read: ReadConnections::DEFAULT.get(),
+                listen: "127.0.0.1:8443".parse().unwrap(),
+                tls: generated(&["localhost", "127.0.0.1", "::1", "127.0.0.1"]),
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "serve",
+                "--state-dir",
+                "/s",
+                "--listen",
+                "0.0.0.0:443",
+                "--tls-name",
+                "nas.home.arpa",
+            ])),
+            Ok(Command::Serve(ServeArgs {
+                state_dir: "/s".into(),
+                read: ReadConnections::DEFAULT.get(),
+                listen: "0.0.0.0:443".parse().unwrap(),
+                tls: generated(&["localhost", "127.0.0.1", "::1", "nas.home.arpa"]),
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "serve",
+                "--state-dir",
+                "/s",
+                "--tls-key",
+                "/k.pem",
+                "--tls-cert",
+                "/c.pem",
+                "--read-connections",
+                "2",
+            ])),
+            Ok(Command::Serve(ServeArgs {
+                state_dir: "/s".into(),
+                read: 2,
+                listen: "127.0.0.1:8443".parse().unwrap(),
+                tls: TlsSource::Files {
+                    cert: "/c.pem".into(),
+                    key: "/k.pem".into()
+                },
+            }))
+        );
+    }
+
+    #[test]
     fn rejects_bad_arguments() {
         for bad in [
             &[][..],
@@ -137,6 +577,61 @@ mod tests {
             &["--state-dir", "/s", "--bogus", "1"][..],
             // There is no writer setting: always exactly one writer.
             &["--state-dir", "/s", "--write-connections", "2"][..],
+            &["init-keys"][..],
+            &["init-keys", "--state-dir", "/s", "--read-connections", "2"][..],
+            &["init-keys", "--state-dir", "/s", "--from", "/b"][..],
+            &["restore", "--state-dir", "/s"][..],
+            &["restore", "--from", "/b"][..],
+            &["restore", "--state-dir", "/s", "--from"][..],
+            &["restore", "--state-dir", "/s", "--from-dir", "/b"][..],
+            &["--state-dir", "/s", "--from", "/b"][..],
+            &[
+                "--state-dir",
+                "/s",
+                "--read-connections",
+                "2",
+                "--read-connections",
+                "3",
+            ][..],
+            &["frobnicate", "--state-dir", "/s"][..],
+            &["serve", "--state-dir", "/s", "--listen", "localhost:8443"][..],
+            &["serve", "--state-dir", "/s", "--listen", "8443"][..],
+            &["serve", "--state-dir", "/s", "--tls-cert", "/c.pem"][..],
+            &["serve", "--state-dir", "/s", "--tls-key", "/k.pem"][..],
+            &[
+                "serve",
+                "--state-dir",
+                "/s",
+                "--tls-cert",
+                "/c.pem",
+                "--tls-key",
+                "/k.pem",
+                "--tls-name",
+                "x",
+            ][..],
+            &["--state-dir", "/s", "--listen", "127.0.0.1:1"][..],
+            &["init-keys", "--state-dir", "/s", "--tls-name", "x"][..],
+            &["init-owner", "--state-dir", "/s"][..],
+            &[
+                "init-owner",
+                "--state-dir",
+                "/s",
+                "--username",
+                "a",
+                "--username",
+                "b",
+            ][..],
+            &["reset-password", "--state-dir", "/s", "--username", "a"][..],
+            // Passwords are never accepted as arguments.
+            &[
+                "init-owner",
+                "--state-dir",
+                "/s",
+                "--username",
+                "a",
+                "--password",
+                "x",
+            ][..],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }

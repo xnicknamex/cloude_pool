@@ -6,9 +6,29 @@ Rust is the owner-selected production language (ADR 0002). Start with one Cargo
 package containing a library and daemon binary; no mixed-language sidecar.
 M1a exists: the Cargo package (`src/config.rs`, `src/state.rs`, `src/metadata.rs`,
 `src/namespace/`; one daemon process per state directory, enforced by a lock), the SQLite migrations, and the persistent namespace with a
-file-version model that has no content storage. Decisions: ADR 0003. The Python
-prototype has been removed. Content storage, auth, HTTP/WebDAV, the admin UI,
-mirrors, and providers do not exist. Do not report them as working.
+file-version model that has no content storage. Decisions: ADR 0003. M1b-1
+exists: the pure storage format `src/storage/format/` (AES-256-GCM frames,
+per-row Reed-Solomon 3+2 / 1+2, shard objects, v1 fixtures; ADR 0004). M1b-2
+exists: `src/hosts/` (host/account registry, backend contract, localdisk,
+fault wrapper) and `src/clock.rs` (ADR 0005). M1b-3 exists:
+`src/storage/placement/` (pure per-host planner, durable capacity ledger and
+reservations; ADR 0006). M1b-4 exists: `src/storage/pool/` (staged
+write with durable upload intent, one-complete-host commit, verified range
+reads, abandon/recovery; ADR 0007). M1b-5 exists: `src/keys.rs` (key file,
+recovery key, envelope) and `src/backup/` (encrypted metadata checkpoints to a
+local dir and/or accounts, retention, restore; `init-keys`/`restore` CLI;
+ADR 0008). M2-1 exists: `src/auth/` (owner Argon2id login, sessions, device
+credentials, commit fence; `init-owner`/`reset-password` CLI; ADR 0009). M2-2
+exists: `src/http/` (HTTPS-only `serve`, default-deny routing, session/CSRF/
+Origin and device Basic guards, `/dav` answering 501, minimal device/session
+page, PEM or generated self-signed certificate; ADR 0010). M2-3 exists:
+`src/http/limit.rs` (login rate limits per source and global) and the log
+checks (`tests/log_sites.rs`, binary log test); the M2 gate passed on Linux.
+M3 is in progress (ADR 0011; owner chose an own WebDAV handler, not
+dav-server, and persistent locks): M3-1 exists, reads fetch only the needed
+rows with ranged gets and bounded read-ahead (`src/storage/pool/read.rs`).
+The Python prototype has been removed. WebDAV, the full admin UI,
+scheduled backups, mirrors, and providers do not exist. Do not report them as working.
 
 ## Checks
 
@@ -24,9 +44,10 @@ cargo audit                    # optional second RustSec check
 
 Tools: cargo-deny 0.22.3 and cargo-audit 0.23.0 (`cargo install --locked`).
 The first build needs network access for crates and a C compiler for the
-bundled SQLite. Tests use temporary local folders only. CI
-(`.github/workflows/rust.yml`) targets Linux and Windows; the local runs were
-Linux only.
+bundled SQLite and aws-lc-sys (TLS). Tests use temporary local folders only. CI
+(`.github/workflows/rust.yml`) targets Linux and Windows but has not run: the
+repository has no remote. All verification so far is Linux only; Windows is
+deferred by owner decision and remains an open M1a gate item.
 
 ## Requirements and implementation order
 
@@ -43,6 +64,12 @@ mount share services. Mirror membership is inherited per directory/file;
 desired membership, physical copies, and job status are separate state.
 Hosts may have unequal account counts. Never resize from the smallest host
 or co-locate different indexes to conceal insufficient accounts.
+
+## Start of a session
+
+Read `docs/handoff.md` first: current state, owner decisions, how the owner
+works with the agent (commit only when asked, slice reports, decision
+questions), the verification practice, and the next step (M3-2).
 
 ## Read on demand
 

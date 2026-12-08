@@ -14,8 +14,15 @@ yanked = "deny"
 ignore = []
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+# ISC and BSD-3-Clause were added globally by owner decision (2026-12-08, M2-2)
+# for the TLS/HTTP stack: ring, untrusted, rustls-webpki (ISC); subtle and
+# matchit (BSD-3-Clause). Both require shipping their notices with binaries.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "ISC", "BSD-3-Clause"]
 confidence-threshold = 0.93
+
+# reed-solomon-simd ("MIT AND BSD-3-Clause", derived from the Leopard codec)
+# had a crate-scoped exception (ADR 0004); the global allowance above now
+# covers it.
 
 [licenses.private]
 # This unpublished package has no license selected yet.

@@ -22,9 +22,10 @@ metadata, not mutable browser-session flags. Bound password verification.
 
 Use shared namespace/storage services for admin and mounted access, including
 empty directories, overwrite visibility, ETags, lock checks, and safe moves.
-Pass DAV-1 through DAV-6 in docs/rust-implementation.md: explicit finalization,
+Pass DAV-1 through DAV-5 in docs/rust-implementation.md: explicit finalization,
 length/error propagation, no zero-filled short reads, atomic replacement, real
-locks, correct availability errors, and a reviewed patched dependency.
+locks, and correct availability errors. WebDAV is an own handler (ADR 0011),
+so DAV-6 (a patched dav-server release) no longer applies.
 
 Rclone cache acceptance is not server commit or cloud durability. Revocation does
 not erase downloaded plaintext. Record Linux and Windows results separately;

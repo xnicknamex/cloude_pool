@@ -99,9 +99,9 @@ async fn committed_state_persists_without_graceful_close() {
 #[tokio::test]
 async fn reopening_applies_migrations_once() {
     let t = TestPool::new().await;
-    assert_eq!(t.store.schema_version().await.unwrap(), 1);
+    assert_eq!(t.store.schema_version().await.unwrap(), 6);
     let t = t.restart().await;
-    assert_eq!(t.store.schema_version().await.unwrap(), 1);
+    assert_eq!(t.store.schema_version().await.unwrap(), 6);
     let t = t.restart().await;
     // Exactly one root after repeated migrations.
     assert!(names(&t.ns, "/").await.is_empty());
@@ -143,7 +143,7 @@ async fn snapshot_restores_into_a_fresh_state_directory() {
     assert_eq!(names(&ns, "/a").await, ["b", "f"]);
     assert!(names(&ns, "/empty").await.is_empty());
     assert_eq!(ns.stat(&p("/a/f")).await.unwrap(), file);
-    assert_eq!(restored.schema_version().await.unwrap(), 1);
+    assert_eq!(restored.schema_version().await.unwrap(), 6);
     // The restored namespace is fully usable.
     ns.create_dir(&p("/a/b/new")).await.unwrap();
     restored.close().await;
@@ -297,4 +297,51 @@ async fn recursive_delete_survives_restart_without_resurrection() {
     t.ns.create_dir(&p("/tree")).await.unwrap();
     assert!(names(&t.ns, "/tree").await.is_empty());
     t.store.close().await;
+}
+
+/// A database written by M1a (only migration 0001) gains the host and account
+/// tables on open, keeping its namespace.
+#[tokio::test]
+async fn an_m1a_database_upgrades_in_place() {
+    let state = tempfile::tempdir().unwrap();
+    let first_only = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/0001_namespace.sql"),
+        first_only.path().join("0001_namespace.sql"),
+    )
+    .unwrap();
+    let path = common::metadata_path(state.path());
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate::Migrator::new(first_only.path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (parent_id, name, name_key, kind, created_at_ms, modified_at_ms) \
+             VALUES (1, 'From M1a', 'from m1a', 'directory', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    let (store, ns) = open_at(state.path()).await;
+    assert_eq!(store.schema_version().await.unwrap(), 6);
+    assert_eq!(names(&ns, "/").await, ["From M1a"]);
+    let registry = cloude_pool::hosts::Registry::new(&store);
+    assert!(registry.hosts().await.unwrap().is_empty());
+    registry.create_host("first", "local").await.unwrap();
+    store.close().await;
 }

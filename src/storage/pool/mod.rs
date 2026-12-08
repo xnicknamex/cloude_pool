@@ -1,0 +1,626 @@
+//! The content write/read path (M1b-4, ADR 0007).
+//!
+//! **Write:** [`Pool::write`] stages a version and, in the same transaction,
+//! records its format parameters, reserves capacity, and records one
+//! `planned` row per shard object per host (the durable upload intent). It
+//! then encrypts and encodes one stripe at a time on a blocking worker into
+//! bounded local staging (ciphertext only), uploads each stripe's shard
+//! objects to every placed host, and records each outcome. The version stays
+//! invisible: [`Pool::commit`] publishes it only if one host holds every
+//! shard of every stripe (default acknowledgement, ADR 0001), atomically with
+//! the namespace change and capacity settlement. A failed or replaced
+//! write never touches the previous version.
+//!
+//! **Cancellation is not rollback.** Dropping a write leaves a staged version
+//! and rows that name every object it may have created. [`Pool::abandon`]
+//! or the recovery in [`Pool::open`] deletes exactly those objects.
+//!
+//! **Read:** [`Pool::read`] serves any committed version (current or
+//! retained) by plaintext range. Each stripe needs any k distinct stored
+//! indexes, from any hosts (every host stores identical objects). Shards are
+//! fetched into staging, decoded in bounded chunks, and only authenticated
+//! plaintext reaches the sink. A shard that fails its checks is set aside
+//! and another index or copy is tried.
+
+mod read;
+mod rows;
+mod write;
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use futures_util::StreamExt;
+use futures_util::stream;
+use sqlx::{SqliteConnection, SqlitePool};
+
+use crate::hosts::{AccountId, Backend, BackendError, HostId, Lifecycle, Registry, RegistryError};
+use crate::metadata::{
+    BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
+    in_transaction,
+};
+use crate::namespace::{
+    self, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node, VersionState,
+};
+use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
+use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPolicy};
+
+pub use write::StagedWrite;
+
+/// Most transfers one operation runs at once.
+pub const MAX_PARALLEL_TRANSFERS: usize = 64;
+/// Upper bound of [`PoolOptions::read_window_frames`] (16 MiB of plaintext).
+pub const MAX_READ_WINDOW_FRAMES: u32 = 256;
+/// Upper bound of [`PoolOptions::read_ahead`].
+pub const MAX_READ_AHEAD: usize = 16;
+
+/// The data key this process holds, normally loaded from the key file by
+/// [`Keyring::load`](crate::keys::Keyring::load).
+#[derive(Clone)]
+pub struct PoolKeys {
+    key_id: KeyId,
+    data_key: DataKey,
+}
+
+impl PoolKeys {
+    pub fn new(key_id: KeyId, data_key: DataKey) -> Self {
+        Self { key_id, data_key }
+    }
+
+    pub fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+
+    pub(crate) fn data_key(&self) -> &DataKey {
+        &self.data_key
+    }
+}
+
+impl std::fmt::Debug for PoolKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolKeys")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The opened backend of each account the pool may use. An account without
+/// an entry is treated as unavailable: never planned, never read.
+#[derive(Clone, Default)]
+pub struct BackendSet {
+    backends: HashMap<AccountId, Arc<dyn Backend>>,
+}
+
+impl std::fmt::Debug for BackendSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ids: Vec<_> = self.backends.keys().copied().collect();
+        ids.sort();
+        f.debug_struct("BackendSet")
+            .field("accounts", &ids)
+            .finish()
+    }
+}
+
+impl BackendSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, account: AccountId, backend: Arc<dyn Backend>) {
+        self.backends.insert(account, backend);
+    }
+
+    pub fn get(&self, account: AccountId) -> Option<&Arc<dyn Backend>> {
+        self.backends.get(&account)
+    }
+
+    /// Opens every account of every host that is not removed.
+    pub async fn open_localdisk(registry: &Registry) -> Result<Self, RegistryError> {
+        let mut set = Self::new();
+        for host in registry.hosts().await? {
+            for account in registry.accounts(host.id).await? {
+                if account.lifecycle != Lifecycle::Removed {
+                    let disk = registry.open_localdisk(&account).await?;
+                    set.insert(account.id, Arc::new(disk));
+                }
+            }
+        }
+        Ok(set)
+    }
+}
+
+/// Tunables of a [`Pool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolOptions {
+    /// Uploads, downloads, or deletes one operation runs at once
+    /// (1 to [`MAX_PARALLEL_TRANSFERS`]).
+    pub parallel_transfers: usize,
+    /// Frames per stripe for new versions; `None` uses the profile default.
+    /// Smaller stripes bound staging more tightly at some overhead.
+    pub frames_per_stripe: Option<u32>,
+    pub placement: PlacementPolicy,
+    /// Frames (64 KiB of plaintext each) one read fetches and decodes at
+    /// once (1 to [`MAX_READ_WINDOW_FRAMES`]).
+    pub read_window_frames: u32,
+    /// Decoded windows a read may hold ahead of its sink (1 to
+    /// [`MAX_READ_AHEAD`]), so downloads overlap sending.
+    pub read_ahead: usize,
+}
+
+impl Default for PoolOptions {
+    fn default() -> Self {
+        Self {
+            parallel_transfers: 8,
+            frames_per_stripe: None,
+            placement: PlacementPolicy::default(),
+            read_window_frames: 16,
+            read_ahead: 2,
+        }
+    }
+}
+
+/// State of one shard row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardState {
+    /// Recorded before upload; the object may or may not exist.
+    Planned,
+    /// Published with the expected length and MAC.
+    Stored,
+    /// Known not to exist.
+    Absent,
+}
+
+impl ShardState {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Stored => "stored",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+/// Shard counts of one host for one version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCopy {
+    pub host: HostId,
+    /// k+m times the stripe count.
+    pub expected: u64,
+    pub stored: u64,
+    /// Planned shards whose upload outcome is not known.
+    pub unknown: u64,
+    pub absent: u64,
+}
+
+impl HostCopy {
+    /// Every shard of every stripe is stored on this host.
+    pub fn is_complete(&self) -> bool {
+        self.stored == self.expected
+    }
+}
+
+/// One shard that did not reach `stored` during a write.
+#[derive(Debug)]
+pub struct ShardFailure {
+    pub host: HostId,
+    pub stripe: u64,
+    pub index: u8,
+    pub account: AccountId,
+    /// `Planned` when the outcome is unknown, `Absent` when it surely failed.
+    pub state: ShardState,
+    pub error: Option<BackendError>,
+}
+
+/// Result of deleting a version's objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Objects deleted or confirmed missing.
+    pub removed: u64,
+    /// Objects that may still exist (account unavailable or delete failed).
+    pub remaining: u64,
+}
+
+impl std::ops::AddAssign for CleanupReport {
+    fn add_assign(&mut self, other: Self) {
+        self.removed += other.removed;
+        self.remaining += other.remaining;
+    }
+}
+
+/// What [`Pool::open`] found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Writes interrupted by the previous shutdown, now abandoned.
+    pub abandoned: Vec<FileVersionId>,
+    pub cleanup: CleanupReport,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PoolError {
+    #[error(transparent)]
+    Namespace(#[from] NamespaceError),
+    #[error(transparent)]
+    Placement(#[from] PlacementError),
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    #[error("no requested host can hold this version")]
+    NoHostPlaced { plans: Vec<HostPlan> },
+    #[error("no host holds every shard of version {version:?}")]
+    NoCompleteHost {
+        version: FileVersionId,
+        hosts: Vec<HostCopy>,
+        blocked: Vec<(HostId, Blocked)>,
+        failures: Vec<ShardFailure>,
+    },
+    #[error("write of version {version:?} aborted: {cause}")]
+    WriteAborted {
+        version: FileVersionId,
+        cause: Box<PoolError>,
+        /// `None` if cleanup itself failed; recovery retries it.
+        cleanup: Option<CleanupReport>,
+    },
+    #[error("body ended after {got} of {expected} bytes")]
+    BodyTooShort { expected: u64, got: u64 },
+    #[error("body is longer than the declared {expected} bytes")]
+    BodyTooLong { expected: u64 },
+    #[error("reading the body: {0}")]
+    Body(#[source] io::Error),
+    #[error("version {version:?} is {state:?}; only committed versions are readable")]
+    NotReadable {
+        version: FileVersionId,
+        state: VersionState,
+    },
+    #[error("range {start}..{end} is not within the version's {len} bytes")]
+    RangeNotSatisfiable { start: u64, end: u64, len: u64 },
+    #[error("version {0:?} has no stored content")]
+    NoContent(FileVersionId),
+    #[error("data key {0} is not loaded")]
+    KeyUnavailable(u32),
+    #[error("stripe {stripe}: need {needed} distinct verified shard indexes, found {found}")]
+    NotEnoughShards {
+        stripe: u64,
+        needed: u8,
+        found: usize,
+    },
+    #[error("writing to the sink: {0}")]
+    Sink(#[source] io::Error),
+    #[error("local staging: {0}")]
+    Staging(#[source] io::Error),
+    #[error("random number generator: {0}")]
+    Random(String),
+    #[error("commit refused: {0}")]
+    Fenced(#[from] FenceRejected),
+    #[error("a pool is already open on this metadata store")]
+    AlreadyOpen,
+    #[error("invalid pool option: {0}")]
+    InvalidOption(&'static str),
+    #[error("system clock is before the Unix epoch or out of range")]
+    Clock,
+    #[error("blocking worker failed: {0}")]
+    Worker(String),
+    #[error("database: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("corrupt metadata: {0}")]
+    Corrupt(String),
+    #[error("{original}; rollback also failed: {rollback}")]
+    RollbackFailed {
+        original: Box<PoolError>,
+        rollback: sqlx::Error,
+    },
+}
+
+impl TransactionError for PoolError {
+    fn rollback_failed(original: Self, rollback: sqlx::Error) -> Self {
+        Self::RollbackFailed {
+            original: Box::new(original),
+            rollback,
+        }
+    }
+}
+
+fn now_ms() -> Result<i64, PoolError> {
+    crate::clock::unix_now_ms().ok_or(PoolError::Clock)
+}
+
+/// The content service over one metadata store.
+pub struct Pool {
+    writer: SqlitePool,
+    reader: SqlitePool,
+    namespace: namespace::Namespace,
+    pool_id: PoolId,
+    keys: PoolKeys,
+    backends: BackendSet,
+    staging: PathBuf,
+    options: PoolOptions,
+    next_staging: AtomicU64,
+}
+
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pool")
+            .field("keys", &self.keys)
+            .field("backends", &self.backends)
+            .field("staging", &self.staging)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pool {
+    /// Opens the content service, at most once per store, and recovers from
+    /// the previous run: clears staging, abandons every version still staged
+    /// (no write survives a restart), and deletes the objects of abandoned
+    /// versions that may still exist.
+    pub async fn open(
+        store: &MetadataStore,
+        keys: PoolKeys,
+        backends: BackendSet,
+        options: PoolOptions,
+    ) -> Result<(Self, RecoveryReport), PoolError> {
+        if !(1..=MAX_PARALLEL_TRANSFERS).contains(&options.parallel_transfers) {
+            return Err(PoolError::InvalidOption(
+                "parallel transfers must be 1 to 64",
+            ));
+        }
+        if !(1..=MAX_READ_WINDOW_FRAMES).contains(&options.read_window_frames) {
+            return Err(PoolError::InvalidOption(
+                "read window frames must be 1 to 256",
+            ));
+        }
+        if !(1..=MAX_READ_AHEAD).contains(&options.read_ahead) {
+            return Err(PoolError::InvalidOption("read-ahead must be 1 to 16"));
+        }
+        if !store.claim_pool() {
+            return Err(PoolError::AlreadyOpen);
+        }
+        let writer = store.writer().clone();
+        let pool_id = in_transaction(
+            store.reader(),
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| rows::pool_id(conn).await,
+        )
+        .await?;
+        let staging = store.state_dir().join("staging");
+        match tokio::fs::remove_dir_all(&staging).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PoolError::Staging(e)),
+        }
+        tokio::fs::create_dir(&staging)
+            .await
+            .map_err(PoolError::Staging)?;
+        let pool = Self {
+            writer,
+            reader: store.reader().clone(),
+            namespace: namespace::Namespace::new(store),
+            pool_id,
+            keys,
+            backends,
+            staging,
+            options,
+            next_staging: AtomicU64::new(0),
+        };
+        let report = pool.recover().await?;
+        Ok((pool, report))
+    }
+
+    async fn recover(&self) -> Result<RecoveryReport, PoolError> {
+        let staged = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| rows::staged_versions(conn).await,
+        )
+        .await?;
+        for &version in &staged {
+            in_transaction(
+                &self.writer,
+                BEGIN_WRITE,
+                async |conn: &mut SqliteConnection| {
+                    namespace::abandon_version_in(conn, version).await?;
+                    rows::settle_abandoned(conn, version).await
+                },
+            )
+            .await?;
+        }
+        let cleanup = self.cleanup_abandoned().await?;
+        Ok(RecoveryReport {
+            abandoned: staged,
+            cleanup,
+        })
+    }
+
+    /// Retries deleting the objects of abandoned versions that may still
+    /// exist. Safe to call at any time.
+    pub async fn cleanup_abandoned(&self) -> Result<CleanupReport, PoolError> {
+        let versions = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| rows::abandoned_with_live_shards(conn).await,
+        )
+        .await?;
+        let mut total = CleanupReport::default();
+        for version in versions {
+            total += self.delete_objects(version).await?;
+        }
+        Ok(total)
+    }
+
+    /// Publishes a staged version at `path` if one host holds every shard of
+    /// every stripe. The namespace change, shard records, and capacity
+    /// settlement commit together. On error nothing changes and the version
+    /// stays staged; the caller may retry or [`Pool::abandon`] it.
+    pub async fn commit(
+        &self,
+        version: FileVersionId,
+        path: &NamespacePath,
+        precondition: CommitPrecondition,
+    ) -> Result<Node, PoolError> {
+        self.commit_inner(version, path, precondition, None).await
+    }
+
+    /// [`Pool::commit`], with `fence` checked in the commit transaction
+    /// first: a credential revoked before the commit stops it.
+    pub async fn commit_fenced(
+        &self,
+        version: FileVersionId,
+        path: &NamespacePath,
+        precondition: CommitPrecondition,
+        fence: &dyn WriteFence,
+    ) -> Result<Node, PoolError> {
+        self.commit_inner(version, path, precondition, Some(fence))
+            .await
+    }
+
+    async fn commit_inner(
+        &self,
+        version: FileVersionId,
+        path: &NamespacePath,
+        precondition: CommitPrecondition,
+        fence: Option<&dyn WriteFence>,
+    ) -> Result<Node, PoolError> {
+        let now = now_ms()?;
+        let pool_id = self.pool_id;
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                if let Some(fence) = fence {
+                    fence.check(conn).await?;
+                }
+                let staged = namespace::file_version_in(conn, version).await?;
+                let identity = rows::identity(conn, pool_id, version, staged.size_bytes).await?;
+                if let Some(identity) = &identity {
+                    let expected =
+                        identity.stripe_count() * u64::from(identity.profile().total_shards());
+                    let hosts = rows::host_copies(conn, version, expected).await?;
+                    if staged.state == VersionState::Staged
+                        && !hosts.iter().any(HostCopy::is_complete)
+                    {
+                        return Err(PoolError::NoCompleteHost {
+                            version,
+                            hosts,
+                            blocked: Vec::new(),
+                            failures: Vec::new(),
+                        });
+                    }
+                } else if staged.size_bytes > 0 {
+                    return Err(PoolError::NoContent(version));
+                }
+                let node =
+                    namespace::commit_version_in(conn, version, path, precondition, now).await?;
+                if identity.is_some() {
+                    rows::settle_commit(conn, version).await?;
+                }
+                Ok(node)
+            },
+        )
+        .await
+    }
+
+    /// Abandons a staged version and deletes every object it may have
+    /// created. Objects on unreachable accounts are retried by
+    /// [`Pool::cleanup_abandoned`] and at the next open.
+    pub async fn abandon(&self, version: FileVersionId) -> Result<CleanupReport, PoolError> {
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                namespace::abandon_version_in(conn, version).await?;
+                rows::settle_abandoned(conn, version).await
+            },
+        )
+        .await?;
+        self.delete_objects(version).await
+    }
+
+    /// Per-host shard counts of a version (empty for a version without
+    /// content).
+    pub async fn host_copies(&self, version: FileVersionId) -> Result<Vec<HostCopy>, PoolError> {
+        let pool_id = self.pool_id;
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let v = namespace::file_version_in(conn, version).await?;
+                match rows::identity(conn, pool_id, version, v.size_bytes).await? {
+                    Some(identity) => {
+                        let expected =
+                            identity.stripe_count() * u64::from(identity.profile().total_shards());
+                        rows::host_copies(conn, version, expected).await
+                    }
+                    None => Ok(Vec::new()),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Deletes the objects of an abandoned version that may exist, and
+    /// records each confirmed removal.
+    async fn delete_objects(&self, version: FileVersionId) -> Result<CleanupReport, PoolError> {
+        let live = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| rows::live_shards(conn, version).await,
+        )
+        .await?;
+        let outcomes: Vec<(rows::ShardRow, bool)> = stream::iter(live)
+            .map(|row| async move {
+                let removed = match self.backends.get(row.account) {
+                    Some(backend) => matches!(
+                        backend.delete(&row.name).await,
+                        Ok(()) | Err(BackendError::NotFound)
+                    ),
+                    None => false,
+                };
+                (row, removed)
+            })
+            .buffer_unordered(self.options.parallel_transfers)
+            .collect()
+            .await;
+        let report = CleanupReport {
+            removed: outcomes.iter().filter(|(_, r)| *r).count() as u64,
+            remaining: outcomes.iter().filter(|(_, r)| !*r).count() as u64,
+        };
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                for (row, removed) in &outcomes {
+                    if *removed {
+                        rows::set_state(
+                            conn,
+                            version,
+                            row.host,
+                            row.stripe,
+                            row.index,
+                            ShardState::Absent,
+                            None,
+                        )
+                        .await?;
+                    }
+                }
+                rows::settle_abandoned(conn, version).await
+            },
+        )
+        .await?;
+        Ok(report)
+    }
+
+    fn staging_path(&self, kind: &str) -> PathBuf {
+        let n = self
+            .next_staging
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.staging.join(format!("{kind}-{n}"))
+    }
+}
+
+/// Removes staging files, ignoring files that are already gone.
+async fn remove_staging(paths: &[PathBuf]) {
+    for path in paths {
+        // Best effort: leftovers are cleared at the next open.
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}

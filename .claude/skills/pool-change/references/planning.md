@@ -2,10 +2,9 @@
 
 1. Read the actual requirements and roadmap. Distinguish owner requirements,
    recommended implementation defaults, open details, and existing code.
-2. Select the smallest independently testable slice. The next slice is M1a:
-   one Rust Cargo package (library + daemon), pinned toolchain/lockfile, SQLite
-   namespace, empty/nested directories, atomic CRUD/rename, restart/snapshot tests.
-   Rust is selected; do not reopen comparison. This is not a probe or full build.
+2. Select the smallest independently testable slice. The next slice is named
+   in `docs/handoff.md` (section 6); milestones are cut into slices such as
+   M2-1..M2-3 and M3-1..M3-4. Rust is selected; do not reopen comparison.
 3. Keep all storage accounts simulated through M7. Later HTTP/TLS/mount tests
    can use loopback without contacting a cloud provider.
 4. Name files and responsibility boundaries; do not generate empty architecture

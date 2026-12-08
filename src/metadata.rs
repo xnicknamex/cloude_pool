@@ -11,7 +11,10 @@
 //! Opening requires a [`StateLock`], so only one process uses a state
 //! directory's database through this API.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -19,6 +22,29 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::config::ReadConnections;
 use crate::state::StateLock;
+
+/// A check run inside a write transaction just before a change becomes
+/// visible, on that transaction's connection: for example, that the
+/// credential behind a request is still valid. Because SQLite serializes
+/// writers, a revocation committed earlier is always seen, and one committed
+/// later is ordered after the change.
+pub trait WriteFence: Send + Sync {
+    fn check<'c>(
+        &'c self,
+        conn: &'c mut sqlx::SqliteConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FenceRejected>> + Send + 'c>>;
+}
+
+/// Why a [`WriteFence`] refused a change.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FenceRejected {
+    #[error("the credential behind this change is no longer valid")]
+    CredentialInvalid,
+    #[error("the credential behind this change does not allow writing")]
+    ReadOnly,
+    #[error("checking the credential failed: {0}")]
+    Check(String),
+}
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -44,6 +70,11 @@ pub struct MetadataStore {
     writer: SqlitePool,
     reader: SqlitePool,
     read_connections: ReadConnections,
+    /// Set once a content [`Pool`](crate::storage::pool::Pool) is opened:
+    /// its startup recovery must not run while another pool is writing.
+    pool_claimed: AtomicBool,
+    /// The same for the [`Backups`](crate::backup::Backups) service.
+    backups_claimed: AtomicBool,
     // Declared last: released only after the pools are dropped.
     state: StateLock,
 }
@@ -90,6 +121,8 @@ impl MetadataStore {
             writer,
             reader,
             read_connections,
+            pool_claimed: AtomicBool::new(false),
+            backups_claimed: AtomicBool::new(false),
             state,
         })
     }
@@ -163,6 +196,57 @@ impl MetadataStore {
 
     pub(crate) fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+
+    /// True the first time only.
+    pub(crate) fn claim_pool(&self) -> bool {
+        !self.pool_claimed.swap(true, Ordering::SeqCst)
+    }
+
+    /// True the first time only.
+    pub(crate) fn claim_backups(&self) -> bool {
+        !self.backups_claimed.swap(true, Ordering::SeqCst)
+    }
+}
+
+/// Read transactions see one committed snapshot.
+pub(crate) const BEGIN_READ: &str = "BEGIN";
+
+/// Write transactions take SQLite's write lock at their first statement, so a
+/// transaction never reads a snapshot that another writer then invalidates.
+/// The daemon has one writer connection; this also covers writes from outside
+/// this API (for example the `sqlite3` tool) at no cost.
+pub(crate) const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
+
+/// Error types of services that run transactions through [`in_transaction`].
+pub(crate) trait TransactionError: From<sqlx::Error> {
+    /// The operation failed and the explicit rollback also failed. SQLite
+    /// still discards the uncommitted transaction when the connection closes.
+    fn rollback_failed(original: Self, rollback: sqlx::Error) -> Self;
+}
+
+/// Runs `body` in one transaction and finalizes it explicitly: commit on
+/// success, an awaited rollback on error. Neither depends on `Drop`.
+///
+/// If the future is cancelled mid-transaction, nothing has been committed;
+/// sqlx then rolls back before the connection is reused. Cancellation is
+/// therefore never a commit, but callers must not treat it as a reported
+/// outcome either.
+pub(crate) async fn in_transaction<T, E: TransactionError>(
+    pool: &SqlitePool,
+    begin: &'static str,
+    body: impl AsyncFnOnce(&mut sqlx::SqliteConnection) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut tx = pool.begin_with(begin).await?;
+    match body(&mut tx).await {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(original) => match tx.rollback().await {
+            Ok(()) => Err(original),
+            Err(rollback) => Err(E::rollback_failed(original, rollback)),
+        },
     }
 }
 
@@ -239,7 +323,7 @@ mod tests {
             parts.as_slice() >= [3, 51, 3].as_slice(),
             "linked SQLite {version} predates 3.51.3"
         );
-        assert_eq!(store.schema_version().await.unwrap(), 1);
+        assert_eq!(store.schema_version().await.unwrap(), 6);
         store.close().await;
     }
 }

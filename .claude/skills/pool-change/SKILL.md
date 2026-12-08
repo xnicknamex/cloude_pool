@@ -33,10 +33,11 @@ not cloud traffic or an unsolicited broad rewrite. Load only relevant references
 ## Establish evidence and phase
 
 Read `CLAUDE.md`, `docs/requirements.md`, the relevant roadmap/design/decision
-sections, and actual source/tests. Rust is accepted by the owner. M1a exists: one
-Cargo package with `src/config.rs`, `src/metadata.rs`, `src/namespace/`, SQLite
-migrations, and tests (ADR 0003). The Python prototype was removed. Update that
-status only when implementation evidence changes. A planned filename is not existing code.
+sections, and actual source/tests. Rust is accepted by the owner. The current
+implementation state, owner decisions, and next slice are in `CLAUDE.md` and
+`docs/handoff.md` (M1a through M3-1 exist as of 2026-12-08); trust those and the
+code over any status written in this skill. The Python prototype was removed.
+A planned filename is not existing code.
 
 Keep M1-M7 provider-independent: local simulated accounts exercise the real
 core, namespace, auth, UI/mount, mirror, outage, and recovery behavior. Do not move

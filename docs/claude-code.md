@@ -7,13 +7,14 @@ Detailed designs are linked for on-demand reading, not imported into every sessi
 | Location | Role |
 |---|---|
 | `CLAUDE.md` | Actual status, current commands, required boundaries, document map |
+| `docs/handoff.md` | State, owner decisions and working agreements, next step |
 | `.claude/rules/rust.md` | Ownership, tasks, bounded resources, dependencies, and Rust checks |
 | `.claude/rules/hosts.md` | Rust/backend contract, local-only phase, provider safety |
 | `.claude/rules/storage.md` | Commit, unequal counts, policy/retirement safety |
 | `.claude/rules/access.md` | Browser and device auth, DAV, namespace safety |
 | `.claude/skills/pool-change/` | On-demand plan, adapter, and review workflows |
 | `docs/` | Requirements, architecture, acceptance plans, evidence |
-| `src/`, `migrations/`, `tests/` | M1a Rust package: config, metadata store, namespace |
+| `src/`, `migrations/`, `tests/` | Rust package through M3-1 (see `docs/handoff.md`) |
 
 Claude documents project instructions, scoped rules, and project skills; see
 [sources](sources.md). Keep this repository's rules project-local. Do not place
@@ -27,26 +28,11 @@ session helps avoid continuing with superseded instructions. Remove stale
 personal/project memory that still insists on Go/Python as production, equal
 account counts, or provider-first implementation. The project files are the source of truth.
 
-First task:
-
-```text
-/pool-change plan M1a: minimal Rust namespace foundation.
-Read docs/requirements.md, docs/roadmap.md, docs/architecture.md,
-and the relevant parts of docs/rust-implementation.md.
-Rust is selected; do not reopen the language comparison.
-(Historical M1a prompt; M1a is delivered. Plan M1b next, see README.)
-Plan one Cargo package with library/daemon, a pinned toolchain and lockfile,
-SQLite migrations, typed inode IDs, nested/empty directories, atomic operations,
-path validation, and focused restart/snapshot-restore tests.
-Keep all data temporary and local. No real providers, probes, UI framework,
-or empty future-package scaffolding. Name the files and acceptance tests.
-```
-
-Then authorize only the bounded implementation slice, require focused/full test
-output, and run `/pool-change review` separately. Advance milestones only with
-execution evidence. No command in the archive claims a working Rust application.
-The removed Python reference tests never validated
-future Rust auth or filesystem code.
+First task: read `docs/handoff.md`. It holds the current state (M3-1 done),
+the owner's decisions and working agreements, the verification practice, and
+the next step (M3-2). The original M1a planning prompt is in the git history
+of this file. Advance milestones only with execution evidence, and run
+`/pool-change review` separately when a review is wanted.
 
 ## Included skill
 

@@ -11,11 +11,10 @@
 pub mod path;
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::metadata::MetadataStore;
+use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 pub use path::{Name, NamespacePath, PathError};
 
 /// Largest page [`Namespace::list_dir`] returns.
@@ -355,15 +354,17 @@ impl Namespace {
             BEGIN_READ,
             async |conn: &mut SqliteConnection| {
                 let dir = resolve_directory(conn, path).await?;
-                Ok(sqlx::query_as(select_nodes!(
-                    "WHERE n.parent_id = ? AND n.deleted_at_ms IS NULL \
+                Ok::<_, NamespaceError>(
+                    sqlx::query_as(select_nodes!(
+                        "WHERE n.parent_id = ? AND n.deleted_at_ms IS NULL \
                      AND n.name_key > ? ORDER BY n.name_key LIMIT ?"
-                ))
-                .bind(dir.id)
-                .bind(after.map_or("", ListCursor::as_str))
-                .bind(i64::from(limit) + 1)
-                .fetch_all(&mut *conn)
-                .await?)
+                    ))
+                    .bind(dir.id)
+                    .bind(after.map_or("", ListCursor::as_str))
+                    .bind(i64::from(limit) + 1)
+                    .fetch_all(&mut *conn)
+                    .await?,
+                )
             },
         )
         .await?;
@@ -518,26 +519,13 @@ impl Namespace {
 
     /// Records a new, invisible file version of `size_bytes` logical bytes.
     pub async fn stage_version(&self, size_bytes: u64) -> Result<FileVersion, NamespaceError> {
-        let size =
-            i64::try_from(size_bytes).map_err(|_| NamespaceError::SizeTooLarge(size_bytes))?;
         let now = now_ms()?;
-        let row: VersionRow = in_transaction(
+        in_transaction(
             &self.writer,
             BEGIN_WRITE,
-            async |conn: &mut SqliteConnection| {
-                Ok(sqlx::query_as(
-                    "INSERT INTO file_versions (node_id, state, size_bytes, created_at_ms) \
-                 VALUES (NULL, 'staged', ?, ?) \
-                 RETURNING id, node_id, state, size_bytes, created_at_ms, committed_at_ms",
-                )
-                .bind(size)
-                .bind(now)
-                .fetch_one(&mut *conn)
-                .await?)
-            },
+            async |conn: &mut SqliteConnection| stage_version_in(conn, size_bytes, now).await,
         )
-        .await?;
-        row.into_version()
+        .await
     }
 
     /// Atomically publishes a staged version at `path`: creates the file, or
@@ -549,79 +537,12 @@ impl Namespace {
         path: &NamespacePath,
         precondition: CommitPrecondition,
     ) -> Result<Node, NamespaceError> {
-        let Some((parent_path, name)) = path.split_last() else {
-            return Err(NamespaceError::IsADirectory(NamespacePath::root()));
-        };
         let now = now_ms()?;
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
-                let staged = version_by_id(conn, version).await?.into_version()?;
-                if staged.state != VersionState::Staged {
-                    return Err(NamespaceError::VersionNotStaged {
-                        id: version,
-                        state: staged.state,
-                    });
-                }
-                let parent = resolve_directory(conn, &parent_path).await?;
-                let node_id = match lookup_child(conn, parent.id, &name.key()).await? {
-                    Some(dir) if dir.kind == NodeKind::Directory.as_sql() => {
-                        return Err(NamespaceError::IsADirectory(path.clone()));
-                    }
-                    Some(file) => {
-                        let current = file.current_version_id.map(FileVersionId);
-                        let allowed = match precondition {
-                            CommitPrecondition::Any => true,
-                            CommitPrecondition::MustNotExist => false,
-                            CommitPrecondition::CurrentVersion(expected) => {
-                                current == Some(expected)
-                            }
-                        };
-                        if !allowed {
-                            return Err(NamespaceError::PreconditionFailed {
-                                path: path.clone(),
-                                current,
-                            });
-                        }
-                        mark_committed(conn, version, file.id, now).await?;
-                        sqlx::query(
-                        "UPDATE nodes SET current_version_id = ?, modified_at_ms = ? WHERE id = ?",
-                    )
-                    .bind(version.0)
-                    .bind(now)
-                    .bind(file.id)
-                    .execute(&mut *conn)
-                    .await?;
-                        file.id
-                    }
-                    None => {
-                        if let CommitPrecondition::CurrentVersion(_) = precondition {
-                            return Err(NamespaceError::PreconditionFailed {
-                                path: path.clone(),
-                                current: None,
-                            });
-                        }
-                        let id: i64 = sqlx::query_scalar(
-                        "INSERT INTO nodes (parent_id, name, name_key, kind, current_version_id, \
-                         created_at_ms, modified_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                    )
-                    .bind(parent.id)
-                    .bind(name.as_str())
-                    .bind(name.key())
-                    .bind(NodeKind::File.as_sql())
-                    .bind(version.0)
-                    .bind(now)
-                    .bind(now)
-                    .fetch_one(&mut *conn)
-                    .await
-                    .map_err(|e| map_unique_violation(e, path))?;
-                        mark_committed(conn, version, id, now).await?;
-                        touch(conn, parent.id, now).await?;
-                        id
-                    }
-                };
-                node_by_id(conn, node_id).await?.into_node()
+                commit_version_in(conn, version, path, precondition, now).await
             },
         )
         .await
@@ -632,20 +553,7 @@ impl Namespace {
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
-            async |conn: &mut SqliteConnection| {
-                let row = version_by_id(conn, version).await?.into_version()?;
-                if row.state != VersionState::Staged {
-                    return Err(NamespaceError::VersionNotStaged {
-                        id: version,
-                        state: row.state,
-                    });
-                }
-                sqlx::query("UPDATE file_versions SET state = 'abandoned' WHERE id = ?")
-                    .bind(version.0)
-                    .execute(&mut *conn)
-                    .await?;
-                Ok(())
-            },
+            async |conn: &mut SqliteConnection| abandon_version_in(conn, version).await,
         )
         .await
     }
@@ -664,48 +572,137 @@ impl Namespace {
     }
 }
 
-/// Runs `body` in one transaction and finalizes it explicitly: commit on
-/// success, an awaited rollback on error. Neither depends on `Drop`.
-///
-/// If the future is cancelled mid-transaction, nothing has been committed;
-/// sqlx then rolls back before the connection is reused. Cancellation is
-/// therefore never a commit, but callers must not treat it as a reported
-/// outcome either.
-/// Read transactions see one committed snapshot.
-const BEGIN_READ: &str = "BEGIN";
-
-/// Write transactions take SQLite's write lock at their first statement, so a
-/// transaction never reads a snapshot that another writer then invalidates.
-/// The daemon has one writer connection; this also covers writes from outside
-/// this API (for example the `sqlite3` tool) at no cost.
-const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
-
-async fn in_transaction<T>(
-    pool: &SqlitePool,
-    begin: &'static str,
-    body: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T, NamespaceError>,
-) -> Result<T, NamespaceError> {
-    let mut tx = pool.begin_with(begin).await?;
-    match body(&mut tx).await {
-        Ok(value) => {
-            tx.commit().await?;
-            Ok(value)
+impl TransactionError for NamespaceError {
+    fn rollback_failed(original: Self, rollback: sqlx::Error) -> Self {
+        Self::RollbackFailed {
+            original: Box::new(original),
+            rollback,
         }
-        Err(original) => match tx.rollback().await {
-            Ok(()) => Err(original),
-            Err(rollback) => Err(NamespaceError::RollbackFailed {
-                original: Box::new(original),
-                rollback,
-            }),
-        },
     }
 }
 
+/// [`Namespace::stage_version`] inside the caller's write transaction.
+pub(crate) async fn stage_version_in(
+    conn: &mut SqliteConnection,
+    size_bytes: u64,
+    now: i64,
+) -> Result<FileVersion, NamespaceError> {
+    let size = i64::try_from(size_bytes).map_err(|_| NamespaceError::SizeTooLarge(size_bytes))?;
+    let row: VersionRow = sqlx::query_as(
+        "INSERT INTO file_versions (node_id, state, size_bytes, created_at_ms) \
+         VALUES (NULL, 'staged', ?, ?) \
+         RETURNING id, node_id, state, size_bytes, created_at_ms, committed_at_ms",
+    )
+    .bind(size)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    row.into_version()
+}
+
+/// [`Namespace::commit_version`] inside the caller's write transaction.
+pub(crate) async fn commit_version_in(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    path: &NamespacePath,
+    precondition: CommitPrecondition,
+    now: i64,
+) -> Result<Node, NamespaceError> {
+    let Some((parent_path, name)) = path.split_last() else {
+        return Err(NamespaceError::IsADirectory(NamespacePath::root()));
+    };
+    let staged = version_by_id(conn, version).await?.into_version()?;
+    if staged.state != VersionState::Staged {
+        return Err(NamespaceError::VersionNotStaged {
+            id: version,
+            state: staged.state,
+        });
+    }
+    let parent = resolve_directory(conn, &parent_path).await?;
+    let node_id = match lookup_child(conn, parent.id, &name.key()).await? {
+        Some(dir) if dir.kind == NodeKind::Directory.as_sql() => {
+            return Err(NamespaceError::IsADirectory(path.clone()));
+        }
+        Some(file) => {
+            let current = file.current_version_id.map(FileVersionId);
+            let allowed = match precondition {
+                CommitPrecondition::Any => true,
+                CommitPrecondition::MustNotExist => false,
+                CommitPrecondition::CurrentVersion(expected) => current == Some(expected),
+            };
+            if !allowed {
+                return Err(NamespaceError::PreconditionFailed {
+                    path: path.clone(),
+                    current,
+                });
+            }
+            mark_committed(conn, version, file.id, now).await?;
+            sqlx::query("UPDATE nodes SET current_version_id = ?, modified_at_ms = ? WHERE id = ?")
+                .bind(version.0)
+                .bind(now)
+                .bind(file.id)
+                .execute(&mut *conn)
+                .await?;
+            file.id
+        }
+        None => {
+            if let CommitPrecondition::CurrentVersion(_) = precondition {
+                return Err(NamespaceError::PreconditionFailed {
+                    path: path.clone(),
+                    current: None,
+                });
+            }
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO nodes (parent_id, name, name_key, kind, current_version_id, \
+             created_at_ms, modified_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            )
+            .bind(parent.id)
+            .bind(name.as_str())
+            .bind(name.key())
+            .bind(NodeKind::File.as_sql())
+            .bind(version.0)
+            .bind(now)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| map_unique_violation(e, path))?;
+            mark_committed(conn, version, id, now).await?;
+            touch(conn, parent.id, now).await?;
+            id
+        }
+    };
+    node_by_id(conn, node_id).await?.into_node()
+}
+
+/// [`Namespace::abandon_version`] inside the caller's write transaction.
+pub(crate) async fn abandon_version_in(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+) -> Result<(), NamespaceError> {
+    let row = version_by_id(conn, version).await?.into_version()?;
+    if row.state != VersionState::Staged {
+        return Err(NamespaceError::VersionNotStaged {
+            id: version,
+            state: row.state,
+        });
+    }
+    sqlx::query("UPDATE file_versions SET state = 'abandoned' WHERE id = ?")
+        .bind(version.0)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Metadata of any version, inside the caller's transaction.
+pub(crate) async fn file_version_in(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+) -> Result<FileVersion, NamespaceError> {
+    version_by_id(conn, version).await?.into_version()
+}
+
 fn now_ms() -> Result<i64, NamespaceError> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| NamespaceError::Clock)?;
-    i64::try_from(elapsed.as_millis()).map_err(|_| NamespaceError::Clock)
+    crate::clock::unix_now_ms().ok_or(NamespaceError::Clock)
 }
 
 fn map_unique_violation(error: sqlx::Error, path: &NamespacePath) -> NamespaceError {

@@ -1,7 +1,16 @@
 # Offline-first roadmap
 
 Status: revised plan; M0 and M1a are delivered (M1a evidence in
-[verification](verification.md)). M1b onward is not started. A phase's written test cases are not
+[verification](verification.md)). M1b is in progress: slices M1b-1 (storage
+format, ADR 0004), M1b-2 (accounts and backends, ADR 0005), M1b-3
+(placement and reservations, ADR 0006), M1b-4 (write/read path, ADR 0007),
+and M1b-5 (key storage, backup/restore, ADR 0008) are implemented. M2 is
+implemented: M2-1 (owner, sessions, device credentials, commit fence; ADR
+0009), M2-2 (HTTPS service, authentication boundaries; ADR 0010), and M2-3
+(login rate limits, log check, gate; ADR 0010), with the M2 gate recorded in
+[verification](verification.md) for Linux only. M3 is in progress (ADR
+0011): M3-1 (row-granular streaming reads) is implemented; M3-2 to M3-4 are
+not. A phase's written test cases are not
 execution evidence. Real cloud use is deliberately late.
 
 ## Phase boundary
@@ -27,8 +36,8 @@ Validation evidence is recorded separately in [verification](verification.md).
 
 ## M1 - Rust foundations and durable local filesystem
 
-**M1a: Rust foundation and namespace (delivered 2026-12-07; Linux-verified;
-Windows CI not yet run).** Establish one Cargo package with a library and
+**M1a: Rust foundation and namespace (delivered 2026-12-07; verified on Linux
+only. Windows verification deferred by the owner; it remains an open gate item).** Establish one Cargo package with a library and
 daemon binary, a pinned supported toolchain, generated/committed Cargo.lock,
 validated local configuration, SQLite migrations, and namespace operations.
 Use the actual repository identity, not an invented deployment or clone URL.
@@ -41,7 +50,10 @@ Do not scaffold future modules. No network server or provider is needed here.
 Rust is selected; this is not another language-comparison task. See
 [Rust implementation](rust-implementation.md) for dependency and tooling gates.
 
-**M1b: format and local data plane.** Resolve storage-format details; implement
+**M1b: format and local data plane (in progress; M1b-1 format delivered
+2026-12-07, M1b-2 accounts/backends, M1b-3 placement/reservations, and
+M1b-4 write/read path and M1b-5 keys/backup/restore 2026-12-08, verified on
+Linux x86_64 only).** Resolve storage-format details; implement
 localdisk, faulty-account test wrapper, framed encryption, fixed encoding,
 per-host placement/reservations, staged versions, exact reads/ranges, durable
 commit, idempotent upload intent, and backup/restore. Use two or three local
@@ -56,6 +68,13 @@ working database/keyfile using documented bootstrap material. A plaintext-only
 spike is not completion of the encrypted data-plane gate.
 
 ## M2 - Authentication before network exposure
+
+Slices: M2-1 auth core library and CLI (implemented 2026-12-08, ADR 0009);
+M2-2 HTTP/TLS shell with default-deny routing, session/CSRF/Origin and
+device Basic middleware, PEM or generated self-signed certificates (owner
+choice; implemented 2026-12-08, ADR 0010); M2-3 login rate limits,
+secret-free logging check, and the gate (implemented 2026-12-08, ADR 0010
+sections 8-9).
 
 Implement local owner bootstrap/reset, password hashing, browser sessions, CSRF,
 rate limits, logout/revocation, and scoped per-device mount credentials. Keep
@@ -75,23 +94,47 @@ PUT, MKCOL, PROPFIND, MOVE, COPY, DELETE, supported properties, and LOCK/UNLOCK
 semantics. Authenticate even discovery/listing methods and both MOVE/COPY paths.
 Handle ETags/conditional writes and the lock behavior shared with browser actions.
 
+Slices (ADR 0011): M3-1 row-granular streaming reads (implemented
+2026-12-08); M3-2 namespace operations and persistent locks; M3-3 the own
+WebDAV handler (owner decision: not dav-server); M3-4 rclone mounts and the
+gate.
+
+Before wiring DAV GET, replace whole-stripe reads with row-granular streaming
+reads (ADR 0007 section 5; done in M3-1). The M1b-4 read path downloads k whole shard objects
+per touched stripe (about 96 MiB at the default 3+2 geometry) into staging
+before the first byte and does not overlap stripes. Instead:
+- fetch each shard's header and only the 64 KiB rows covering the requested
+  range, using ranged backend gets;
+- hold rows in a bounded memory buffer, not staging files;
+- read ahead a bounded number of rows/stripes so hoster downloads overlap
+  sending to the client;
+- keep frame authentication before any plaintext is sent and the existing
+  shard attribution and replacement.
+
+Data still flows hoster -> server -> client: keys and decoding stay on the
+server, and devices get neither keys nor provider credentials.
+
 Test rclone mounts on Linux and Windows with local simulated hosts and a trusted
 local test TLS certificate. Test nested/empty directories, edit/save via temporary
 files and rename, concurrent clients, Unicode/name rules, large files, cancellation,
 reconnect, credential revocation, and read-only access. Specify restart lock
 semantics and verify explicit async finalization/commit error propagation.
 
-Gate: supported OS/client matrix has actual evidence. Distinguish application
+Gate: supported OS/client matrix has actual evidence. A small range read
+transfers about k rows plus headers, not whole stripes; time to first byte does
+not grow with stripe size; read-ahead and buffers stay within configured
+bounds; a large sequential read overlaps download and send; and every M1b-4
+read test still passes. Distinguish application
 close/client write-back from server commit. Cached plaintext and pending writes
 survive or fail according to documented client behavior, not an assumed fsync
 contract. No real provider is needed for these tests.
 
-Rust DAV integration must pass DAV-1 through DAV-6 in
+Rust DAV integration must pass DAV-1 through DAV-5 in
 [Rust implementation](rust-implementation.md): explicit verified upload
 finalization, no fabricated zero-fill on short reads, atomic overwrite-MOVE,
-real locks shared with the admin, correct availability errors, and a reviewed
-patched dependency. Test against the selected release, not its development
-branch. A necessary narrow patch must be documented and regression-tested.
+real locks shared with the admin, and correct availability errors. DAV-6 (a
+reviewed patched dav-server release) no longer applies: the owner chose an
+own handler (ADR 0011).
 
 ## M4 - Authenticated admin directory browser and visibility
 
@@ -101,10 +144,18 @@ placements, shard indexes, verified bytes, missing/unavailable status, backlogs,
 last verification times, and protection level. Directory summaries aggregate
 children and distinguish empty namespaces from file-content coverage.
 
+Add the backup settings page over the M1b-5 service (ADR 0008): backups off,
+a local directory, chosen hosts/accounts, or both; retention; "back up now";
+the last checkpoints with per-destination status and failures; and a
+schedule run by the daemon. Show the recovery-point age, and keep restore an
+offline CLI operation into an empty state directory.
+
 Gate: browser and mount observe the same tree; safe pagination and escaped file
 names; counters handle partial/degraded/blocked mirrors; no full-tree unbounded
 responses; owner login required; mount credentials cannot use admin actions.
 The UI may show pending controls before M5 but must not claim they work.
+Backup settings changed in the page are what the next checkpoint uses; a
+scheduled run that cannot reach a destination is reported, not silent.
 
 ## M5 - Mirror policies and safe admin actions
 

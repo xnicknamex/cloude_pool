@@ -19,10 +19,37 @@ working storage service.** One Cargo package (library plus `cloude_pool`
 binary) provides validated local configuration, a SQLite metadata store with
 migrations and snapshots, and a persistent namespace: real and empty
 directories, create/list/stat/move/rename/delete, file metadata, and staged or
-committed file versions. File content storage, login, the HTTP/WebDAV server,
-admin UI, mirroring, and cloud adapters are not implemented. Planned filenames
-and API routes are not existing code. See
-[ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions.
+committed file versions. M1b is in progress: its first slice, the storage
+format (encrypted frames, erasure-coded shard objects, byte-exact fixtures), is
+implemented as a library module, and so is the second: a host/account
+registry, the storage-account contract, local-disk accounts, and a fault
+wrapper for tests ([ADR 0005](docs/decisions/0005-accounts-and-backends.md)),
+the third: per-host shard placement with durable capacity reservations
+([ADR 0006](docs/decisions/0006-placement-and-reservations.md)), and the
+fourth: the content write/read path as a library service, which stores
+encrypted, erasure-coded files on local accounts, commits once one host is
+complete, and reads exact byte ranges
+([ADR 0007](docs/decisions/0007-write-read-path.md)), and the fifth: a data
+key in a key file with an offline recovery key, encrypted metadata
+checkpoints to a local directory and/or chosen accounts, and restore into an
+empty state directory with only the recovery key
+([ADR 0008](docs/decisions/0008-keys-and-backups.md)). M2 is implemented (Linux
+only): owner login with Argon2id, browser sessions, revocable per-device mount
+credentials, and a check that a revoked credential cannot commit a write
+([ADR 0009](docs/decisions/0009-owner-auth-and-devices.md)), and an HTTPS
+server (`serve`) with default-deny routing, session/CSRF/Origin checks,
+device Basic authentication on `/dav` (which answers 501 until WebDAV
+exists), a minimal page to create and revoke device credentials and end
+sessions, and the owner's PEM certificate or a generated self-signed one
+([ADR 0010](docs/decisions/0010-https-service.md)). The binary has `serve`,
+`init-keys`, `restore`, `init-owner`, and `reset-password` commands; backups
+are configured and started through the library API until the admin UI
+exists. Logins are rate-limited per client address and overall, without
+permanent lockout. M3 has begun: file reads now fetch only the rows a
+range needs, with bounded read-ahead ([ADR 0011](docs/decisions/0011-webdav-and-mounts.md)). Scheduled backups, WebDAV, the full admin UI,
+mirroring, and cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
+[ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
+[ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 
 The earlier Python adapter prototype has been removed at the owner's request
 (its directory was already empty when inspected). CI runs Rust checks only.
@@ -53,6 +80,8 @@ existing 3+2 / small-file 1+2 intent remains a proposed fixed-layout default.
 - [Proposed storage contract](docs/decisions/0001-storage-contract.md)
 - [Accepted language decision](docs/decisions/0002-language.md)
 - [M1a namespace foundation decisions](docs/decisions/0003-namespace-foundation.md)
+- [Storage format v1](docs/decisions/0004-storage-format.md)
+- [Accounts and backends](docs/decisions/0005-accounts-and-backends.md)
 - [Late-stage provider probe](docs/provider-probe.md)
 - [Claude Code setup](docs/claude-code.md)
 - [Change record](docs/review.md), [sources](docs/sources.md), and

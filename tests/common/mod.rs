@@ -207,3 +207,16 @@ pub async fn integrity_check(pool: &sqlx::SqlitePool) -> String {
         .await
         .expect("integrity_check")
 }
+
+/// Deterministic, incompressible test data.
+pub fn data(len: u64, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .collect()
+}

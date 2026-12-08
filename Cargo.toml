@@ -3,16 +3,38 @@ name = "cloude_pool"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Single-owner pooled cloud filesystem daemon (M1a: persistent namespace only)"
+description = "Single-owner pooled cloud filesystem daemon (M1a namespace; M1b local data plane; M2 auth and HTTPS)"
 publish = false
 
 [dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form"] }
+base64 = "0.23.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["server", "http1", "tokio", "service"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+reed-solomon-simd = "3.1.0"
+rpassword = "7.5.5"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_urlencoded = "0.7.1"
+sha2 = { version = "0.11.3", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 unicode-normalization = "0.1.26"
+zeroize = "1.9.2"
 
 [dev-dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
 tempfile = "3.27.0"
 
 [lints.rust]
@@ -21,3 +43,8 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Optimize dependencies (AES-GCM, Reed-Solomon, SQLite) in dev and test
+# builds; this crate's own code stays unoptimized for debugging.
+[profile.dev.package."*"]
+opt-level = 2
