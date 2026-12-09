@@ -1430,7 +1430,8 @@ async fn copy_replaces_only_when_allowed_and_never_into_itself() {
     // Refused before any transfer: no version is even staged.
     for (from, to, mode, expected) in [
         ("/t", "/u", MoveMode::NoReplace, "exists"),
-        ("/t", "/U", MoveMode::NoReplace, "exists"),
+        ("/t", "/U", MoveMode::NoReplace, "spelling"),
+        ("/t", "/U", MoveMode::Replace, "spelling"),
         ("/t/f", "/u", MoveMode::ReplaceFile, "exists"),
         ("/t", "/t", MoveMode::NoReplace, "exists"),
         ("/t", "/t", MoveMode::Replace, "contains"),
@@ -1456,6 +1457,11 @@ async fn copy_replaces_only_when_allowed_and_never_into_itself() {
             ) | (
                 Err(PoolError::Namespace(NamespaceError::NotFound(_))),
                 "missing"
+            ) | (
+                Err(PoolError::Namespace(
+                    NamespaceError::SpellingConflict { .. }
+                )),
+                "spelling"
             )
         );
         assert!(ok, "{from} -> {to} {mode:?}: {result:?}");

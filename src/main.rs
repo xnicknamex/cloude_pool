@@ -5,6 +5,7 @@
 //! lock, opens the metadata store (applying migrations), reports its state,
 //! and exits.
 //! `init-keys` creates the pool's data key and prints the recovery key once;
+//! `add-local-account` adds a local folder as a simulated storage account;
 //! `restore` rebuilds an empty state directory from backups, reading the
 //! recovery key from standard input.
 
@@ -39,6 +40,13 @@ usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]
        cloude_pool reset-password --state-dir <ABSOLUTE_DIR>
            (passwords are read without echo from the terminal, or as two
            lines from standard input; reset ends every session and device)
+       cloude_pool add-local-account --state-dir <ABSOLUTE_DIR> --host <LABEL>
+                 --account <LABEL> --root <ABSOLUTE_DIR> --quota-bytes <N>
+                 [--max-objects <N>] [--max-object-bytes <N>]
+           (a local folder as a simulated account with these limits;
+           defaults 1000000 objects of at most 1073741824 bytes. The host is
+           created on first use; it stores files once it has 5 accounts,
+           small files from 3. Stop `serve` first; it reads accounts at start)
        cloude_pool restore --state-dir <ABSOLUTE_DIR> --from <DIR> [--from <DIR>]...
            (each DIR is a backup directory or the root of a localdisk account
            that receives backups; the recovery key is read from standard input)";
@@ -66,7 +74,22 @@ enum Command {
         state_dir: String,
         sources: Vec<String>,
     },
+    AddLocalAccount(AccountArgs),
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct AccountArgs {
+    state_dir: String,
+    host: String,
+    account: String,
+    root: PathBuf,
+    quota_bytes: u64,
+    max_objects: u64,
+    max_object_bytes: u64,
+}
+
+const DEFAULT_MAX_OBJECTS: u64 = 1_000_000;
+const DEFAULT_MAX_OBJECT_BYTES: u64 = 1 << 30;
 
 #[derive(Debug, PartialEq, Eq)]
 struct ServeArgs {
@@ -77,6 +100,12 @@ struct ServeArgs {
 }
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
+
+fn number(flag: &str, value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} expects a number, got {value:?}"))
+}
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     if let [flag] = args {
@@ -98,6 +127,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut tls_cert = None;
     let mut tls_key = None;
     let mut tls_names = Vec::new();
+    let mut host = None;
+    let mut account = None;
+    let mut root = None;
+    let mut quota_bytes = None;
+    let mut max_objects = None;
+    let mut max_object_bytes = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest
@@ -129,6 +164,22 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             (Some("serve"), "--tls-name") => tls_names.push(value.clone()),
             (Some("init-owner"), "--username") if username.is_none() => {
                 username = Some(value.clone());
+            }
+            (Some("add-local-account"), "--host") if host.is_none() => host = Some(value.clone()),
+            (Some("add-local-account"), "--account") if account.is_none() => {
+                account = Some(value.clone());
+            }
+            (Some("add-local-account"), "--root") if root.is_none() => {
+                root = Some(PathBuf::from(value));
+            }
+            (Some("add-local-account"), "--quota-bytes") if quota_bytes.is_none() => {
+                quota_bytes = Some(number(flag, value)?);
+            }
+            (Some("add-local-account"), "--max-objects") if max_objects.is_none() => {
+                max_objects = Some(number(flag, value)?);
+            }
+            (Some("add-local-account"), "--max-object-bytes") if max_object_bytes.is_none() => {
+                max_object_bytes = Some(number(flag, value)?);
             }
             _ => return Err(format!("unexpected argument {flag:?}")),
         }
@@ -176,6 +227,15 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("reset-password") => Ok(Command::ResetPassword { state_dir }),
         Some("restore") if sources.is_empty() => Err("restore needs at least one --from".into()),
         Some("restore") => Ok(Command::Restore { state_dir, sources }),
+        Some("add-local-account") => Ok(Command::AddLocalAccount(AccountArgs {
+            state_dir,
+            host: host.ok_or("add-local-account needs --host")?,
+            account: account.ok_or("add-local-account needs --account")?,
+            root: root.ok_or("add-local-account needs --root")?,
+            quota_bytes: quota_bytes.ok_or("add-local-account needs --quota-bytes")?,
+            max_objects: max_objects.unwrap_or(DEFAULT_MAX_OBJECTS),
+            max_object_bytes: max_object_bytes.unwrap_or(DEFAULT_MAX_OBJECT_BYTES),
+        })),
         Some(other) => Err(format!("unknown command {other:?}")),
     }
 }
@@ -208,6 +268,7 @@ async fn main() -> ExitCode {
         } => init_owner(state_dir, username).await,
         Command::ResetPassword { state_dir } => reset_password(state_dir).await,
         Command::Restore { state_dir, sources } => restore_from(state_dir, sources).await,
+        Command::AddLocalAccount(args) => add_local_account(args).await,
         Command::Help | Command::Version => Ok(()),
     };
     match result {
@@ -238,6 +299,54 @@ async fn run(state_dir: String, read: u32) -> Result<(), Box<dyn std::error::Err
     .await;
     store.close().await;
     Ok(report?)
+}
+
+/// Adds a local folder as an account of a host, creating the host on first
+/// use, and records its capacity for placement.
+async fn add_local_account(args: AccountArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use cloude_pool::hosts::{LocalDiskConfig, Registry};
+    use cloude_pool::storage::placement::CapacityLedger;
+    let config = Config::new(args.state_dir)?;
+    let lock = StateLock::acquire(&config)?;
+    let store = MetadataStore::open(lock, config.read_connections()).await?;
+    let result = async {
+        let registry = Registry::new(&store);
+        let existing = registry
+            .hosts()
+            .await?
+            .into_iter()
+            .find(|h| h.label == args.host);
+        let (host, created) = match existing {
+            Some(host) => (host, false),
+            None => (registry.create_host(&args.host, &args.host).await?, true),
+        };
+        let mut disk_config = LocalDiskConfig::new(&args.root);
+        disk_config.quota_bytes = Some(args.quota_bytes);
+        disk_config.max_objects = Some(args.max_objects);
+        disk_config.max_object_bytes = Some(args.max_object_bytes);
+        let account = registry
+            .add_localdisk_account(host.id, &args.account, disk_config)
+            .await?;
+        let disk = registry.open_localdisk(&account).await?;
+        CapacityLedger::new(&store)
+            .record(account.id, &disk.quota().await?, &disk.capabilities())
+            .await?;
+        let count = registry.accounts(host.id).await?.len();
+        println!(
+            "host {:?} ({}): added account {:?}; the host has {count} account{}",
+            host.label,
+            if created { "new" } else { "existing" },
+            account.label,
+            if count == 1 { "" } else { "s" },
+        );
+        if count < 5 {
+            println!("a host stores files once it has 5 accounts, small files from 3");
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    store.close().await;
+    result
 }
 
 async fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -517,6 +626,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_add_local_account() {
+        let base = [
+            "add-local-account",
+            "--state-dir",
+            "/s",
+            "--host",
+            "home",
+            "--account",
+            "a1",
+            "--root",
+            "/r/a1",
+            "--quota-bytes",
+            "5000",
+        ];
+        let expected = |max_objects, max_object_bytes| {
+            Ok(Command::AddLocalAccount(AccountArgs {
+                state_dir: "/s".into(),
+                host: "home".into(),
+                account: "a1".into(),
+                root: PathBuf::from("/r/a1"),
+                quota_bytes: 5000,
+                max_objects,
+                max_object_bytes,
+            }))
+        };
+        assert_eq!(parse_args(&args(&base)), expected(1_000_000, 1_073_741_824));
+        let mut limited = base.to_vec();
+        limited.extend(["--max-object-bytes", "64", "--max-objects", "7"]);
+        assert_eq!(parse_args(&args(&limited)), expected(7, 64));
+        for missing in ["--host", "--account", "--root", "--quota-bytes"] {
+            let i = base.iter().position(|a| *a == missing).unwrap();
+            let mut partial = base.to_vec();
+            partial.drain(i..i + 2);
+            assert!(parse_args(&args(&partial)).is_err(), "without {missing}");
+        }
+    }
+
+    #[test]
     fn parses_owner_commands() {
         assert_eq!(
             parse_args(&args(&[
@@ -608,6 +755,21 @@ mod tests {
             &["init-keys"][..],
             &["init-keys", "--state-dir", "/s", "--read-connections", "2"][..],
             &["init-keys", "--state-dir", "/s", "--from", "/b"][..],
+            &["init-keys", "--state-dir", "/s", "--host", "h"][..],
+            &["serve", "--state-dir", "/s", "--root", "/r"][..],
+            &[
+                "add-local-account",
+                "--state-dir",
+                "/s",
+                "--host",
+                "h",
+                "--account",
+                "a",
+                "--root",
+                "/r",
+                "--quota-bytes",
+                "lots",
+            ][..],
             &["restore", "--state-dir", "/s"][..],
             &["restore", "--from", "/b"][..],
             &["restore", "--state-dir", "/s", "--from"][..],

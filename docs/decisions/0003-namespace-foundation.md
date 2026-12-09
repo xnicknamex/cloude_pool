@@ -42,6 +42,13 @@ normalization-insensitive. This matches what Windows clients can show and
 stops two visually identical names from coexisting. A case-only rename is
 allowed.
 
+Amended 2026-12-09 (owner decision, ADR 0011 section 4): a change (write,
+create, delete, move) must name existing entries with their stored spelling,
+equal up to Unicode normalization but not up to case, or it is refused.
+Reads still find entries case-insensitively. A case-sensitive client
+(a Linux mount) otherwise replaced or deleted another file than the one it
+named.
+
 Rejected names: empty, `.`, `..`, over 255 UTF-8 bytes, control characters,
 `/ \ < > : " | ? *`, a trailing space or `.`, and Windows device names
 (`CON PRN AUX NUL COM1-9 LPT1-9`, including superscript-digit variants and

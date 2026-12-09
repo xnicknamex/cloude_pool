@@ -5,6 +5,7 @@
 
 mod common;
 
+use cloude_pool::namespace::CommitPrecondition;
 use cloude_pool::namespace::{
     DeleteSummary, ListCursor, MAX_LIST_LIMIT, MoveMode, NamespaceError, NamespacePath, NodeId,
     NodeKind, PathError, VersionState,
@@ -290,7 +291,7 @@ async fn moving_a_directory_into_itself_or_a_descendant_is_rejected() {
     t.ns.create_dir(&p("/a")).await.unwrap();
     t.ns.create_dir(&p("/a/b")).await.unwrap();
     t.ns.create_dir(&p("/a/b/c")).await.unwrap();
-    for target in ["/a/a", "/a/b/a", "/a/b/c/a", "/A/B/x"] {
+    for target in ["/a/a", "/a/b/a", "/a/b/c/a"] {
         assert!(
             matches!(
                 t.ns.move_node(&p("/a"), &p(target), MoveMode::NoReplace)
@@ -321,7 +322,6 @@ async fn move_to_existing_destination_conflicts_without_replace() {
     put_file(&t.ns, "/f2", 2).await;
     let cases = [
         ("/d1", "/d2", MoveMode::NoReplace),
-        ("/d1", "/D2", MoveMode::NoReplace),
         ("/d1", "/f1", MoveMode::NoReplace),
         ("/f1", "/d1", MoveMode::NoReplace),
         ("/f1", "/f2", MoveMode::NoReplace),
@@ -441,7 +441,7 @@ async fn delete_of_a_non_empty_directory_removes_its_whole_subtree() {
     let root_before = t.ns.stat(&p("/")).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
-    let summary = t.ns.delete(&p("/D")).await.unwrap();
+    let summary = t.ns.delete(&p("/d")).await.unwrap();
     assert_eq!(
         summary,
         DeleteSummary {
@@ -604,4 +604,88 @@ async fn failed_operations_leave_no_partial_changes() {
     assert_eq!(t.ns.stat(&p("/")).await.unwrap(), before_root);
     assert_eq!(names(&t.ns, "/").await, ["a", "f"]);
     assert_eq!(names(&t.ns, "/a").await, ["b"]);
+}
+
+/// Writes must name existing entries as they are stored, up to Unicode
+/// normalization (ADR 0011, M3-4): a case-sensitive client must not replace
+/// or delete `README.md` by naming `Readme.md`. Reads stay
+/// case-insensitive, and a case-only rename of the same entry is allowed.
+#[tokio::test]
+async fn writes_must_spell_existing_names_as_stored() {
+    let t = TestPool::new().await;
+    let readme = put_file(&t.ns, "/README.md", 5).await;
+    t.ns.create_dir(&p("/Docs")).await.unwrap();
+    put_file(&t.ns, "/other", 3).await;
+    fn spelling<T: std::fmt::Debug>(r: Result<T, NamespaceError>, at: &str, stored: &str) {
+        match r {
+            Err(NamespaceError::SpellingConflict { path, existing }) => {
+                assert_eq!((path.to_string().as_str(), existing.as_str()), (at, stored));
+            }
+            other => panic!("expected a spelling conflict at {at}, got {other:?}"),
+        }
+    }
+
+    // Replacing a file's content.
+    let staged = t.ns.stage_version(9).await.unwrap();
+    spelling(
+        t.ns.commit_version(staged.id, &p("/Readme.md"), CommitPrecondition::Any)
+            .await,
+        "/Readme.md",
+        "README.md",
+    );
+    // Through a differently spelled parent.
+    spelling(
+        t.ns.commit_version(staged.id, &p("/DOCS/new"), CommitPrecondition::Any)
+            .await,
+        "/DOCS",
+        "Docs",
+    );
+    spelling(t.ns.create_dir(&p("/docs/sub")).await, "/docs", "Docs");
+    // Moving onto it, or into a differently spelled parent.
+    for mode in [MoveMode::Replace, MoveMode::ReplaceFile] {
+        spelling(
+            t.ns.move_node(&p("/other"), &p("/readme.MD"), mode).await,
+            "/readme.MD",
+            "README.md",
+        );
+    }
+    spelling(
+        t.ns.move_node(&p("/other"), &p("/DOCS/other"), MoveMode::NoReplace)
+            .await,
+        "/DOCS",
+        "Docs",
+    );
+    let unchanged = t.ns.stat(&p("/README.md")).await.unwrap();
+    assert_eq!(unchanged.current_version, readme.current_version);
+    assert_eq!(names(&t.ns, "/").await, ["Docs", "other", "README.md"]);
+
+    // The stored spelling, or a normalization variant of it, still works.
+    t.ns.commit_version(staged.id, &p("/README.md"), CommitPrecondition::Any)
+        .await
+        .unwrap();
+    put_file(&t.ns, "/Docs/caf\u{e9}", 1).await;
+    let nfd = put_file(&t.ns, "/Docs/cafe\u{301}", 2).await;
+    assert_eq!((nfd.name.as_str(), nfd.size_bytes), ("caf\u{e9}", Some(2)));
+    t.ns.create_dir(&p("/Docs/sub")).await.unwrap();
+    // Deletes and move sources need the stored spelling too.
+    spelling(t.ns.delete(&p("/OTHER")).await, "/OTHER", "other");
+    spelling(t.ns.delete(&p("/docs/sub")).await, "/docs", "Docs");
+    spelling(
+        t.ns.move_node(&p("/readme.md"), &p("/Readme.md"), MoveMode::NoReplace)
+            .await,
+        "/readme.md",
+        "README.md",
+    );
+    // Reads find entries in any case; a case-only rename is allowed.
+    assert_eq!(t.ns.stat(&p("/readme.md")).await.unwrap().id, readme.id);
+    let renamed =
+        t.ns.move_node(&p("/README.md"), &p("/Readme.md"), MoveMode::NoReplace)
+            .await
+            .unwrap();
+    assert_eq!(
+        (renamed.id, renamed.name.as_str()),
+        (readme.id, "Readme.md")
+    );
+    t.ns.delete(&p("/other")).await.unwrap();
+    assert_eq!(names(&t.ns, "/").await, ["Docs", "Readme.md"]);
 }

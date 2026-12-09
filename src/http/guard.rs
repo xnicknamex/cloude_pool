@@ -297,7 +297,10 @@ pub(crate) async fn dav(State(state): State<AppState>, request: Request, next: N
         }
     };
     if !is_dav_read(request.method()) && !grant.can_write() {
-        return plain(StatusCode::FORBIDDEN, "this device credential is read-only");
+        // Authenticated: the refused body is read first (linger.rs).
+        let (parts, body) = request.into_parts();
+        let refused = plain(StatusCode::FORBIDDEN, "this device credential is read-only");
+        return super::linger::refuse(&parts.headers, body, refused).await;
     }
     let mut request = request;
     request.extensions_mut().insert(DavGrant(grant));

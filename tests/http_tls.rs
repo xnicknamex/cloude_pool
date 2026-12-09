@@ -926,8 +926,10 @@ async fn the_server_log_contains_no_secrets() {
     log.push_str(&reader.join().unwrap());
     // Only now, with the server gone, report a failed scenario.
     let mut secrets = scenario.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+    // Only SIGTERM (Unix) shuts down gracefully; Windows kills the process,
+    // which then prints nothing more.
     assert!(
-        log.contains("listening on https://") && log.contains("stopped"),
+        log.contains("listening on https://") && (!cfg!(unix) || log.contains("stopped")),
         "{log}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

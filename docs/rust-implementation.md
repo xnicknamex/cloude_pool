@@ -1,6 +1,6 @@
 # Rust implementation plan and integration gates
 
-Language status: **Rust accepted by the owner; M1a, M1b, M2, and M3-1 to M3-3 implemented**
+Language status: **Rust accepted by the owner; M1a, M1b, M2, and M3-1 to M3-4 implemented (full checks on Linux; the test suite also on Windows)**
 (selected toolchain and crates are recorded in ADR 0003 and ADR 0004).
 Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
 the v2 plan, and the explicit Rust selection. This document turns that assessment

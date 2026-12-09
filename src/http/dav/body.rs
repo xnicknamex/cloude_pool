@@ -31,6 +31,8 @@ const PIPE_BYTES: usize = 64 * 1024;
 pub struct BodyReader {
     stream: BodyDataStream,
     chunk: Bytes,
+    polled: bool,
+    ended: bool,
 }
 
 impl BodyReader {
@@ -38,7 +40,24 @@ impl BodyReader {
         Self {
             stream: body.into_data_stream(),
             chunk: Bytes::new(),
+            polled: false,
+            ended: false,
         }
+    }
+
+    /// Whether data was asked for; hyper has then sent `100 Continue`.
+    pub fn polled(&self) -> bool {
+        self.polled
+    }
+
+    /// Whether the body ended (or failed); it must not be polled again.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// What is left of the body (a partly read chunk is dropped).
+    pub fn into_stream(self) -> BodyDataStream {
+        self.stream
     }
 }
 
@@ -55,10 +74,17 @@ impl AsyncRead for BodyReader {
                 out.put_slice(&this.chunk.split_to(n));
                 return Poll::Ready(Ok(()));
             }
+            this.polled = true;
             match ready!(this.stream.poll_next_unpin(cx)) {
                 Some(Ok(bytes)) => this.chunk = bytes,
-                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
-                None => return Poll::Ready(Ok(())),
+                Some(Err(e)) => {
+                    this.ended = true;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+                None => {
+                    this.ended = true;
+                    return Poll::Ready(Ok(()));
+                }
             }
         }
     }

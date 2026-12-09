@@ -60,13 +60,29 @@ async fn replacing_a_file_keeps_identity_and_retains_previous_version() {
 }
 
 #[tokio::test]
-async fn commit_through_case_variant_replaces_existing_file_and_keeps_its_name() {
+async fn commit_through_case_variant_is_refused_and_a_normalization_variant_keeps_the_name() {
     let t = TestPool::new().await;
-    let original = put_file(&t.ns, "/Notes.txt", 1).await;
-    let replaced = put_file(&t.ns, "/NOTES.TXT", 9).await;
+    let original = put_file(&t.ns, "/Notes caf\u{e9}.txt", 1).await;
+    // Another case is another name for a case-sensitive client: refused,
+    // the file keeps its version (owner decision, ADR 0011 M3-4).
+    let staged = t.ns.stage_version(9).await.unwrap();
+    assert!(matches!(
+        t.ns.commit_version(
+            staged.id,
+            &p("/NOTES CAF\u{c9}.TXT"),
+            CommitPrecondition::Any
+        )
+        .await,
+        Err(NamespaceError::SpellingConflict { .. })
+    ));
+    let kept = t.ns.stat(&p("/Notes caf\u{e9}.txt")).await.unwrap();
+    assert_eq!(kept.current_version, original.current_version);
+    // The same name in another Unicode normalization replaces the content
+    // and keeps the stored spelling.
+    let replaced = put_file(&t.ns, "/Notes cafe\u{301}.txt", 9).await;
     assert_eq!(replaced.id, original.id);
-    assert_eq!(replaced.name, "Notes.txt");
-    assert_eq!(names(&t.ns, "/").await, ["Notes.txt"]);
+    assert_eq!(replaced.name, "Notes caf\u{e9}.txt");
+    assert_eq!(names(&t.ns, "/").await, ["Notes caf\u{e9}.txt"]);
 }
 
 #[tokio::test]

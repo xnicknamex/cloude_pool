@@ -326,6 +326,8 @@ fn remove_if_present(path: &Path) -> Result<(), TlsError> {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), TlsError> {
+    // Only Unix sets a mode; elsewhere the builder is used as created.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

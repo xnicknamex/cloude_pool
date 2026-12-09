@@ -92,6 +92,16 @@ impl Name {
         &self.0
     }
 
+    /// Whether `stored`, an existing entry's name with the same key, is
+    /// spelled like this name: equal up to Unicode normalization, but not
+    /// up to case. Changes (writes, deletes, moves) must name existing
+    /// entries this way (ADR 0011, M3-4), so a client that tells
+    /// `Readme.md` and `README.md` apart cannot replace or delete one by
+    /// naming the other.
+    pub fn spelled_as(&self, stored: &str) -> bool {
+        self.0.nfc().eq(stored.nfc())
+    }
+
     /// The comparison key used for sibling uniqueness and lookup.
     pub fn key(&self) -> String {
         let lowered = self.0.nfc().collect::<String>().to_lowercase();

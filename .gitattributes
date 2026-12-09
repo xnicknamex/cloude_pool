@@ -1,2 +1,7 @@
+# Text files are LF on every platform. sqlx records a checksum of each
+# migration in the database, so a CRLF checkout (Windows default) would make
+# a database created by a Linux build unreadable by a Windows build.
+* text=auto eol=lf
+
 # Byte-exact storage format fixtures: never convert line endings or diff as text.
 tests/fixtures/** binary

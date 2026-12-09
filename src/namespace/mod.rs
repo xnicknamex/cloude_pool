@@ -269,6 +269,15 @@ pub enum NamespaceError {
         from: NamespacePath,
         to: NamespacePath,
     },
+    /// A change named an existing entry with another case than its stored
+    /// name. Reads still find entries case-insensitively.
+    #[error("{path}: the existing entry is named {existing:?}; a write must use that spelling")]
+    SpellingConflict {
+        /// The requested path up to the differently spelled component.
+        path: NamespacePath,
+        /// That component's stored name.
+        existing: String,
+    },
     #[error("{path} is locked")]
     Locked {
         /// The root of the lock that refused the change.
@@ -456,6 +465,33 @@ impl Namespace {
         .await
     }
 
+    /// Checks, before a write's expensive part (an upload), that `path`
+    /// names its existing components as stored. Advisory: the write's own
+    /// transaction checks again, and only that check decides.
+    pub async fn check_write_spelling(&self, path: &NamespacePath) -> Result<(), NamespaceError> {
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let mut current = node_by_id(conn, NodeId::ROOT.0).await?;
+                for (index, name) in path.components().iter().enumerate() {
+                    if current.kind != NodeKind::Directory.as_sql() {
+                        return Ok(());
+                    }
+                    match lookup_child(conn, current.id, &name.key()).await? {
+                        Some(child) => {
+                            check_spelling(&child, name, &path.prefix(index + 1))?;
+                            current = child;
+                        }
+                        None => return Ok(()),
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
     /// Lists up to `limit` live children of the directory at `path`, starting
     /// after `after`, ordered by comparison key. Both reads happen in one
     /// read transaction, so a page reflects a single committed state.
@@ -569,8 +605,8 @@ impl Namespace {
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
                 actor.check_fence(conn).await?;
-                let source = resolve(conn, from).await?;
-                let dest_parent = resolve_directory(conn, &to_parent_path).await?;
+                let source = resolve_spelled(conn, from).await?;
+                let dest_parent = resolve_directory_spelled(conn, &to_parent_path).await?;
 
                 if source.kind == NodeKind::Directory.as_sql()
                     && is_ancestor_or_self(conn, source.id, dest_parent.id).await?
@@ -592,6 +628,7 @@ impl Namespace {
                             return source.into_node();
                         }
                     } else {
+                        check_spelling(&existing, to_name, to)?;
                         check_replaceable(conn, mode, source.id, &source.kind, &existing, from, to)
                             .await?;
                         replaced = Some(existing.id);
@@ -660,7 +697,7 @@ impl Namespace {
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
                 actor.check_fence(conn).await?;
-                let node = resolve(conn, path).await?;
+                let node = resolve_spelled(conn, path).await?;
                 let parent = node.parent_id.ok_or_else(|| {
                     NamespaceError::Corrupt(format!("non-root node {} has no parent", node.id))
                 })?;
@@ -789,12 +826,13 @@ pub(crate) async fn commit_version_in(
             state: staged.state,
         });
     }
-    let parent = resolve_directory(conn, &parent_path).await?;
+    let parent = resolve_directory_spelled(conn, &parent_path).await?;
     let node_id = match lookup_child(conn, parent.id, &name.key()).await? {
         Some(dir) if dir.kind == NodeKind::Directory.as_sql() => {
             return Err(NamespaceError::IsADirectory(path.clone()));
         }
         Some(file) => {
+            check_spelling(&file, name, path)?;
             let current = file.current_version_id.map(FileVersionId);
             let allowed = match precondition {
                 CommitPrecondition::Any | CommitPrecondition::MustExist => true,
@@ -902,7 +940,7 @@ pub(crate) async fn create_dir_in(
     let Some((parent_path, name)) = path.split_last() else {
         return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
     };
-    let parent = resolve_directory(conn, &parent_path).await?;
+    let parent = resolve_directory_spelled(conn, &parent_path).await?;
     if lookup_child(conn, parent.id, &name.key()).await?.is_some() {
         return Err(NamespaceError::AlreadyExists(path.clone()));
     }
@@ -1025,7 +1063,7 @@ pub(crate) async fn prepare_copy_destination_in(
     let Some((parent_path, name)) = to.split_last() else {
         return Err(NamespaceError::AlreadyExists(NamespacePath::root()));
     };
-    let dest_parent = resolve_directory(conn, &parent_path).await?;
+    let dest_parent = resolve_directory_spelled(conn, &parent_path).await?;
     if source.kind == NodeKind::Directory
         && is_ancestor_or_self(conn, source.id, dest_parent.id).await?
     {
@@ -1037,6 +1075,7 @@ pub(crate) async fn prepare_copy_destination_in(
     let mut scopes = vec![Scope::Node(dest_parent.id)];
     let existing = lookup_child(conn, dest_parent.id, &name.key()).await?;
     if let Some(existing) = &existing {
+        check_spelling(existing, name, to)?;
         check_replaceable(
             conn,
             mode,
@@ -1145,6 +1184,55 @@ async fn resolve_directory(
         return Err(NamespaceError::NotADirectory(path.clone()));
     }
     Ok(node)
+}
+
+/// [`resolve`] for what a change acts on (a write's target parent, a
+/// deleted or moved node): every component must be spelled as stored
+/// ([`Name::spelled_as`]).
+async fn resolve_spelled(
+    conn: &mut SqliteConnection,
+    path: &NamespacePath,
+) -> Result<NodeRow, NamespaceError> {
+    let mut current = node_by_id(conn, NodeId::ROOT.0).await?;
+    for (index, name) in path.components().iter().enumerate() {
+        if current.kind != NodeKind::Directory.as_sql() {
+            return Err(NamespaceError::NotADirectory(path.prefix(index)));
+        }
+        current = lookup_child(conn, current.id, &name.key())
+            .await?
+            .ok_or_else(|| NamespaceError::NotFound(path.prefix(index + 1)))?;
+        check_spelling(&current, name, &path.prefix(index + 1))?;
+    }
+    Ok(current)
+}
+
+/// [`resolve_spelled`] for a directory.
+async fn resolve_directory_spelled(
+    conn: &mut SqliteConnection,
+    path: &NamespacePath,
+) -> Result<NodeRow, NamespaceError> {
+    let current = resolve_spelled(conn, path).await?;
+    if current.kind != NodeKind::Directory.as_sql() {
+        return Err(NamespaceError::NotADirectory(path.clone()));
+    }
+    Ok(current)
+}
+
+/// Refuses a change naming `existing` (found by `name`'s key) with another
+/// case than it is stored with.
+fn check_spelling(
+    existing: &NodeRow,
+    name: &Name,
+    path: &NamespacePath,
+) -> Result<(), NamespaceError> {
+    if name.spelled_as(&existing.name) {
+        Ok(())
+    } else {
+        Err(NamespaceError::SpellingConflict {
+            path: path.clone(),
+            existing: existing.name.clone(),
+        })
+    }
 }
 
 /// True when `ancestor` is `node` or one of its ancestors. `UNION` (not

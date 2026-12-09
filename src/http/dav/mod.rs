@@ -9,6 +9,7 @@
 //! version current (DAV-1). Class 1 and 2: exclusive write locks only.
 
 mod body;
+mod failed;
 mod href;
 mod ifheader;
 mod xml;
@@ -25,17 +26,19 @@ use futures_util::stream;
 use tokio::sync::Semaphore;
 
 use self::body::{BodyReader, ReadStream};
+pub use self::failed::{FAILED_UPLOAD_WINDOW, MAX_FAILED_UPLOADS};
+use self::failed::{FailedUploads, PutAttempt};
 use self::href::{HrefError, href};
 use self::ifheader::{ConditionKind, List};
 use self::xml::{Multistatus, PropFind, PropName, XmlError};
-use super::{internal_error, plain};
+use super::{internal_error, linger, plain};
 use crate::auth::Grant;
 use crate::clock::WallClock;
 use crate::hosts::{HostId, Registry};
 use crate::metadata::{FenceRejected, MetadataStore};
 use crate::namespace::{
-    Actor, CommitPrecondition, ETag, LockDepth, LockInfo, LockRequest, LockToken, MoveMode,
-    Namespace, NamespaceError, NamespacePath, Node, NodeKind,
+    Actor, CommitPrecondition, ETag, LockDepth, LockHolder, LockInfo, LockRequest, LockToken,
+    MoveMode, Namespace, NamespaceError, NamespacePath, Node, NodeKind,
 };
 use crate::storage::pool::{CopyDepth, Pool, PoolError};
 
@@ -76,6 +79,7 @@ pub struct Dav {
     registry: Registry,
     clock: Arc<dyn WallClock>,
     reads: Arc<Semaphore>,
+    failed: Arc<FailedUploads>,
 }
 
 impl std::fmt::Debug for Dav {
@@ -98,6 +102,7 @@ impl Dav {
             registry: Registry::new(store),
             clock,
             reads: Arc::new(Semaphore::new(options.max_concurrent_reads.max(1))),
+            failed: Arc::new(FailedUploads::default()),
         }
     }
 
@@ -132,6 +137,7 @@ impl Dav {
             dav: &self,
             path,
             actor: &actor,
+            holder: grant.lock_holder(),
         };
         match method.as_str() {
             "OPTIONS" => options(),
@@ -223,6 +229,8 @@ struct Ctx<'a> {
     dav: &'a Arc<Dav>,
     path: NamespacePath,
     actor: &'a Actor<'a>,
+    /// The request's credential, as the owner of its locks.
+    holder: LockHolder,
 }
 
 impl Ctx<'_> {
@@ -341,10 +349,25 @@ impl Ctx<'_> {
     // ------------------------------------------------------------ PUT
 
     async fn put(&self, request: Request) -> Response {
+        let (parts, body) = request.into_parts();
+        let mut body = BodyReader::new(body);
+        let response = self.put_from(&parts.headers, &mut body).await;
+        // A refused upload: what the client still sends is read and
+        // discarded first, so that it receives the answer (linger.rs);
+        // not when it still waits for `100 Continue`.
+        if !response.status().is_success()
+            && !body.ended()
+            && (body.polled() || !linger::expects_continue(&parts.headers))
+        {
+            linger::discard(body.into_stream()).await;
+        }
+        response
+    }
+
+    async fn put_from(&self, headers: &HeaderMap, body: &mut BodyReader) -> Response {
         if self.path.is_root() {
             return status(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let headers = request.headers();
         if headers.contains_key(header::CONTENT_RANGE) {
             return plain(StatusCode::BAD_REQUEST, "partial PUT is not supported");
         }
@@ -354,6 +377,12 @@ impl Ctx<'_> {
                 "PUT needs a Content-Length (chunked uploads are not accepted)",
             );
         };
+        // Before the upload, not only at its commit: a refused name would
+        // otherwise be staged, encoded, and uploaded to the accounts on
+        // every client retry.
+        if let Err(e) = self.dav.ns.check_write_spelling(&self.path).await {
+            return namespace_error(e, &self.path);
+        }
         let current = match self.stat(&self.path).await {
             Ok(node) => node,
             Err(response) => return response,
@@ -364,6 +393,15 @@ impl Ctx<'_> {
         {
             return status(StatusCode::METHOD_NOT_ALLOWED);
         }
+        // From here on, a failure (or this handler being dropped with its
+        // connection) protects the current version from the client's
+        // cleanup DELETE (failed.rs).
+        let attempt = PutAttempt::new(
+            Arc::clone(&self.dav.failed),
+            Arc::clone(&self.dav.clock),
+            FailedUploads::key(self.holder, &self.path),
+            current.as_ref().and_then(|n| n.current_version),
+        );
         let current_etag = current.as_ref().and_then(|n| n.etag);
         let precondition = match put_precondition(headers, current_etag) {
             Ok(precondition) => precondition,
@@ -376,8 +414,7 @@ impl Ctx<'_> {
             Ok(hosts) => hosts,
             Err(response) => return response,
         };
-        let mut body = BodyReader::new(request.into_body());
-        let staged = match self.dav.pool.write(&hosts, len, &mut body).await {
+        let staged = match self.dav.pool.write(&hosts, len, body).await {
             Ok(staged) => staged,
             Err(e) => return pool_error(e, &self.path),
         };
@@ -388,6 +425,7 @@ impl Ctx<'_> {
             .await
         {
             Ok(node) => {
+                attempt.succeeded();
                 let mut response = status(if current.is_some() {
                     StatusCode::NO_CONTENT
                 } else {
@@ -421,6 +459,20 @@ impl Ctx<'_> {
             };
             if !etag_list_matches(header_value, etag) {
                 return status(StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        let key = FailedUploads::key(self.holder, &self.path);
+        if let Some(replaced) = self.dav.failed.protected(&key, self.dav.now_ms()) {
+            let current = match self.stat(&self.path).await {
+                Ok(node) => node.and_then(|n| n.current_version),
+                Err(response) => return response,
+            };
+            if current == Some(replaced) {
+                return plain(
+                    StatusCode::CONFLICT,
+                    "this device's last upload to this path failed and its committed \
+                     version was kept; repeat the delete later to remove it",
+                );
             }
         }
         match self.dav.ns.delete_as(&self.path, self.actor).await {
@@ -1112,6 +1164,10 @@ fn namespace_error(error: NamespaceError, target: &NamespacePath) -> Response {
             status(StatusCode::PRECONDITION_FAILED)
         }
         NamespaceError::IsADirectory(_) => status(StatusCode::METHOD_NOT_ALLOWED),
+        NamespaceError::SpellingConflict { .. } => plain(
+            StatusCode::CONFLICT,
+            "an existing entry has this name in another case; use its exact name",
+        ),
         NamespaceError::RootImmutable(_)
         | NamespaceError::MoveIntoSelf { .. }
         | NamespaceError::DestinationContainsSource { .. }

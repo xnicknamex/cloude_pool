@@ -51,13 +51,17 @@ with every write path, atomic replacement of directories, server-side copy,
 ETags and preconditions). `serve` now answers WebDAV on `/dav` with its
 own handler: listing, reading with ranges, uploading (committed only after
 the whole body arrived), folders, copy, move, delete, and persistent locks
-([ADR 0011](docs/decisions/0011-webdav-and-mounts.md)). It has been tested
-through the application and over loopback TLS, not yet with rclone or any
-other real client; until `init-keys` has run, `/dav` answers 501. Mounts,
-scheduled backups, the full admin UI, mirroring, and cloud adapters are not
-implemented. There is no command or page to add accounts yet (only the
-library API), so a `serve` on a fresh state directory has no hosts to store
-file content on. Planned filenames and API routes are not existing code. See
+([ADR 0011](docs/decisions/0011-webdav-and-mounts.md)); until `init-keys`
+has run, `/dav` answers 501. rclone v1.76.0 mounts were tested on Linux,
+and on Windows 11 with WinFsp against the server in WSL2, with local test
+accounts over loopback (M3-4; the setup and the Windows limits are in
+[access and mounting](docs/access-and-mounting.md) section 6). The server's
+test suite also passes on Windows; no mount has been made against a server
+running on Windows yet. `add-local-account` adds a
+local folder as a simulated account of a host (5 per host for files, 3 for
+small ones). Names are case-insensitive, and a change that names an
+existing entry in another case is refused. Scheduled backups, the full admin
+UI, mirroring, and cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 

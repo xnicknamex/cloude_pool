@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cloude_pool::hosts::{
     Account, AccountBackend, AccountId, Backend, Host, HostId, Lifecycle, Limit, LocalDiskConfig,
@@ -348,4 +348,93 @@ async fn registered_localdisk_accounts_open_with_their_limits() {
             .await,
         Err(RegistryError::InvalidLimit(_))
     ));
+}
+
+// ------------------------------------------------- add-local-account (CLI)
+
+fn add_account(state: &Path, host: &str, account: &str, root: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+        .arg("add-local-account")
+        .arg("--state-dir")
+        .arg(state)
+        .args(["--host", host, "--account", account, "--root"])
+        .arg(root)
+        .args(["--quota-bytes", "1073741824"])
+        .output()
+        .unwrap()
+}
+
+/// The command a person uses to try the server with local folders: it
+/// creates the host on first use, adds accounts that placement can use, and
+/// refuses what the registry refuses.
+#[tokio::test]
+async fn add_local_account_sets_up_hosts_that_store_files() {
+    let state = tempfile::tempdir().unwrap();
+    let roots = tempfile::tempdir().unwrap();
+    for i in 0..5 {
+        let root = roots.path().join(format!("a{i}"));
+        std::fs::create_dir(&root).unwrap();
+        let out = add_account(state.path(), "home", &format!("a{i}"), &root);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let first = if i == 0 { "new" } else { "existing" };
+        assert!(
+            text.starts_with(&format!("host \"home\" ({first}): added account \"a{i}\"")),
+            "{text}"
+        );
+        assert_eq!(text.contains("stores files once"), i < 4, "{text}");
+    }
+    // Refused: the same label again, a root inside the state directory, a
+    // missing root. Nothing is added.
+    let again = add_account(state.path(), "home", "a0", &roots.path().join("a0"));
+    let inside = state.path().join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let overlapping = add_account(state.path(), "home", "x", &inside);
+    let missing = add_account(state.path(), "home", "y", &roots.path().join("none"));
+    for out in [again, overlapping, missing] {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+    }
+
+    // The accounts are what `serve` opens, and a file can be stored on them.
+    let (store, ns) = common::open_at(state.path()).await;
+    let registry = Registry::new(&store);
+    let hosts = registry.hosts().await.unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(registry.accounts(hosts[0].id).await.unwrap().len(), 5);
+    let backends = cloude_pool::storage::pool::BackendSet::open_localdisk(&registry)
+        .await
+        .unwrap();
+    let keys = cloude_pool::storage::pool::PoolKeys::new(
+        cloude_pool::storage::format::KeyId::new(1),
+        cloude_pool::storage::format::DataKey::from_bytes([3; 32]),
+    );
+    let (pool, _) = cloude_pool::storage::pool::Pool::open(
+        &store,
+        keys,
+        backends,
+        cloude_pool::storage::pool::PoolOptions::default(),
+    )
+    .await
+    .unwrap();
+    let data = vec![9u8; 300_000];
+    let staged = pool
+        .write(&[hosts[0].id], data.len() as u64, &mut data.as_slice())
+        .await
+        .unwrap();
+    pool.commit(
+        staged.version,
+        &common::p("/f"),
+        cloude_pool::namespace::CommitPrecondition::Any,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ns.stat(&common::p("/f")).await.unwrap().size_bytes,
+        Some(300_000)
+    );
 }

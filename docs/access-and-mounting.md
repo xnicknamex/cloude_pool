@@ -180,19 +180,74 @@ user: OWNER-USERNAME
 password: ONE-DEVICE-APP-PASSWORD
 ```
 
-This is planned setup after M3, NOT a currently available endpoint. Protect the
-rclone config with restrictive permissions and its supported config encryption
-where appropriate. Rclone password obscuring alone is not secure config
-encryption. Do not put credentials into shared example commands.
+Status (M3-4, 2026-12-09): tested with rclone v1.76.0 on Linux, and on
+Windows 11 with WinFsp against the server in WSL2, with local test accounts
+over loopback (ADR 0011 section 4). The server's tests pass on Windows,
+but no mount has been made against a server running on Windows. The server has no account UI yet: `cloude_pool
+add-local-account` adds local folders as simulated accounts for trying it.
+Protect the rclone config with restrictive permissions and its supported
+config encryption where appropriate. Rclone password obscuring alone is not
+secure config encryption. Do not put credentials into shared example
+commands. Keep the config saved: rclone names its cache folder after the
+remote's settings, and a config re-created for every mount hides the
+previous mount's pending uploads.
 
-Example client invocations after the server and credential exist:
+The documented setup (owner decision, M3-4):
 
 ```bash
 # Linux: create/use an empty mount directory; choose your protected cache path.
-rclone mount cloudpool: /mnt/cloudpool --vfs-cache-mode full
+rclone mount cloudpool: /mnt/cloudpool --vfs-cache-mode full \
+  --vfs-case-insensitive \
+  --webdav-encoding "LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,BackSlash,Ctl,RightSpace,RightPeriod,InvalidUtf8,Dot"
 # Windows PowerShell, after installing WinFsp; choose an unused drive letter.
-rclone mount cloudpool: X: --vfs-cache-mode full
+# Windows mounts are case-insensitive already.
+rclone mount cloudpool: X: --vfs-cache-mode full --webdav-encoding "<same list>"
 ```
+
+Why these options, as tested in M3-4:
+- `--vfs-cache-mode full`: editors' save patterns (temporary file and
+  rename, backup copies) and random writes work. Close is acceptance into
+  rclone's cache; the upload follows after the write-back delay.
+- **Keep rclone's default `--vfs-write-back` (5 s).** With 0 s, a rename
+  right after saving a small file was lost by rclone: the new content stayed
+  on the server under the temporary name.
+- `--vfs-case-insensitive`: the server's names are case-insensitive. Without
+  this option a Linux mount lets `Readme.md` and `README.md` coexist
+  locally; the server refuses the second (409), and it stays pending in the
+  client.
+- `--webdav-encoding`: the server refuses `? * : " < > | \` and a trailing
+  dot or space in names. With the encoding they are stored as full-width
+  look-alikes and shown as typed; without it such files stay pending
+  forever. Windows device names (`CON`, `NUL`, ...) cannot be encoded and
+  are always refused.
+- `--dir-cache-time` (default 5 min) is how long a mount takes to see other
+  clients' changes. While the server is unreachable, files can be written
+  only in directories whose listing is still cached; elsewhere creating a
+  file fails at once with an I/O error.
+- `--vfs-cache-mode off` (not recommended): close waits for the server's
+  commit and reports a refused one as an I/O error, but editors' save
+  patterns and random writes fail, and nothing is buffered offline.
+
+On Windows (tested with WinFsp):
+- Close never waits for the server, even with `--vfs-cache-mode off`:
+  Windows cannot report an error at close. A commit the server refuses is
+  not reported to the application, and a refused delete looks done until
+  the file is listed again. Check rclone's log, or the server, for what was
+  committed.
+- A case-only rename (`README.md` to `Readme.md`) is refused by the mount
+  as an existing name; rename through another name.
+- Names typed with full-width look-alikes (`？`) are stored with a `‛`
+  marker. Names a Linux client stored for `?`, `*` and the like show with
+  Private Use Area characters (often drawn as boxes). They are distinct
+  files; use plain names where both systems share folders.
+- After a revocation the mount refuses even cached files, but their
+  plaintext stays in rclone's cache folder.
+
+rclone deletes the target after each failed or cancelled upload, to clean up
+a partial file. The server never publishes partial uploads, so it refuses
+that DELETE (409) for 30 s after the same device's failed upload of that path
+while the previous version is unchanged (ADR 0011 section 4). A real delete
+by that device in that window must be repeated.
 
 Choose explicit cache size/free-space budgets and separate cache directories
 per concurrently mounted instance. Cache quotas are not a hard bound on open
@@ -238,4 +293,18 @@ M2 executed the authentication-boundary part of the rows for missing
 credentials, device tokens on admin routes, browser login/logout/expiry/CSRF,
 HTTPS failure, and an old restored auth DB, on Linux only (see
 [verification](verification.md), M2-3). Those rows still need rerunning
-against real DAV and admin handlers in M3/M4. No other row has been executed.
+against real DAV and admin handlers in M3/M4.
+
+M3-3 and M3-4 executed, on Linux only:
+- the DAV rows through the handler: missing credentials on every method,
+  read-only devices, revocation at commit, interrupted and length-mismatched
+  PUTs, short reads and unavailable content, overwrite-MOVE, and encoded
+  paths and destinations;
+- with real rclone v1.76.0 mounts: read-only devices, cached bytes after
+  revocation, nested and empty directories across a restart, atomic save and
+  concurrent overwrite, an interrupted PUT, and the server failing after a
+  client's close.
+
+The rclone client rows were also run on Windows 11 with WinFsp against the
+server in WSL2. The Windows server, the admin rows (M4), and real browsers
+have not been run.

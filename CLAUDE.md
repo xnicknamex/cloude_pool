@@ -35,9 +35,17 @@ directories (`MoveMode::Replace`), server-side copy by re-encoding
 M3-3 exists: the own WebDAV handler `src/http/dav/` (all methods, `If`
 header, quick-xml, streamed GET bounded to 16 at once, PUT committed only
 after the whole body; 501 without a data key; ADR 0011 section 3), tested
-through the router and loopback TLS (`tests/dav.rs`), not yet with any real
-client. The Python prototype has been removed. Mounts (rclone, M3-4), the
-full admin UI, scheduled backups, mirrors, and providers do not exist. Do not report them as working.
+through the router and loopback TLS (`tests/dav.rs`). M3-4 exists: real
+rclone v1.76.0 mount tests, 15 on Linux (`tests/mount.rs`) and 13 for the
+Windows client with WinFsp against the server in WSL2 (`tests/mount/windows.rs`),
+ignored unless `CLOUDE_POOL_RCLONE` / `CLOUDE_POOL_RCLONE_WINDOWS` are set;
+changes refused when they name an entry in another case, a guard against
+rclone's cleanup DELETE (`src/http/dav/failed.rs`), a lingering close for
+refused uploads (`src/http/linger.rs`), and `add-local-account` (ADR 0011
+section 4). The server's tests pass on Windows (owner run, 2026-12-09); no
+mount against a server running on Windows yet. The M3 gate awaits the owner. The Python prototype has
+been removed. The full admin UI, scheduled backups, mirrors, and providers
+do not exist. Do not report them as working.
 
 ## Checks
 
@@ -56,8 +64,9 @@ The first build needs network access for crates and a C compiler for the
 bundled SQLite and aws-lc-sys (TLS). Tests use temporary local folders only. CI
 (`.github/workflows/rust.yml`) targets Linux and Windows; it first ran when the
 repository was pushed to its private GitHub remote (2026-12-08). Check the
-Actions results before relying on them. All verification so far is Linux only; Windows is
-deferred by owner decision and remains an open M1a gate item.
+Actions results before relying on them. The full test suite passed natively on
+Windows once (owner run, M3-4, `docs/verification.md`); fmt, clippy, deny, and
+audit have only run on Linux.
 
 ## Requirements and implementation order
 
@@ -79,7 +88,8 @@ or co-locate different indexes to conceal insufficient accounts.
 
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
-questions), the verification practice, and the next step (M3-4).
+questions), the verification practice, and the next step (the owner's M3
+gate decision, then M4).
 
 ## Read on demand
 

@@ -1,6 +1,6 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-08, after M3-3. This is for an agent (Claude Code or a
+Updated 2026-12-09, after M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
 person) who starts on another machine with only this repository. Read it
 after `CLAUDE.md`. Everything here is either recorded elsewhere in the
 repository (with a pointer) or was agreed with the owner in conversation and
@@ -22,25 +22,29 @@ is written down here for the first time.
 | M2-3 rate limits, log check, M2 gate | Implemented; M2 gate passed on Linux | ADR 0010 sections 8-9 | same |
 | M3-1 row-granular streaming reads | Implemented | ADR 0011 section 1 | same |
 | M3-2 namespace operations, persistent locks | Implemented | ADR 0011 section 2 | same |
-| M3-3 WebDAV handler | Implemented; no real client run yet | ADR 0011 section 3 | same |
-| M3-4 rclone mounts, M3 gate | Not started | ADR 0011 | - |
+| M3-3 WebDAV handler | Implemented | ADR 0011 section 3 | same |
+| M3-4 rclone mounts, M3 gate | Implemented: 15 Linux and 13 Windows client gate tests; server tests pass on Windows; the M3 gate awaits the owner | ADR 0011 section 4 | same |
 | M4-M8 | Not started | - | `docs/roadmap.md` |
 
-State after M3-3: `cargo test --locked --all-targets` gives 313 passed,
-0 failed, 4 ignored; fmt and clippy are clean; `cargo deny --locked check`
-and `cargo audit` pass (installed on the Arch Linux machine for M3-3).
-Everything was verified on Linux x86_64 only (WSL2 through M3-1, Arch
-Linux for M3-2 and M3-3). Windows, aarch64, real browsers, real WebDAV
-clients, rclone, and real providers have never been run; each milestone's
-"Not run" list in `docs/verification.md` is authoritative.
+State after M3-4: `cargo test --locked --all-targets` gives 325
+passed, 0 failed, 32 ignored (28 of them are the rclone mount tests, run
+with `CLOUDE_POOL_RCLONE` and `CLOUDE_POOL_RCLONE_WINDOWS`: 28 passed); fmt
+and clippy are clean; `cargo deny --locked check` and `cargo audit` pass.
+The full checks ran on Linux x86_64 (WSL2 through M3-1 and again for
+M3-4, Arch Linux for M3-2 and M3-3). The test suite also passed natively
+on Windows 11 x86_64 (owner run, 325 passed). Real clients: rclone v1.76.0
+on Linux, and on Windows 11 with WinFsp against the server in WSL2. A mount
+against a server running on Windows, aarch64, real browsers, other WebDAV
+clients, and real providers have never been run; each milestone's "Not run" list in
+`docs/verification.md` is authoritative.
 
 What exists for a user: the `cloude_pool` binary with `init-owner`,
 `reset-password`, `init-keys`, `restore`, and `serve`. The latter serves
 HTTPS with login, a device/session page, and WebDAV on `/dav` (501 until
-`init-keys` has run). No command or page adds accounts yet, so a fresh
-state directory has no hosts to store content on; tests add local accounts
-through the library. There are no mounts tested, no admin directory UI, no
-mirroring, and no scheduled backup yet. `CLAUDE.md` lists what must not be reported as
+`init-keys` has run). `add-local-account` adds local folders as simulated
+accounts (5 per host for files, 3 for small ones). rclone mounts work on
+Linux with the documented setup (`docs/access-and-mounting.md` section 6).
+There is no admin directory UI, no mirroring, and no scheduled backup yet. `CLAUDE.md` lists what must not be reported as
 working.
 
 ## 2. Owner decisions
@@ -58,8 +62,8 @@ Recorded in the ADRs (each ADR's status block lists them):
 - Sessions: 7 days idle, 30 days at most (ADR 0009).
 - TLS: the owner's PEM files when given, otherwise a generated self-signed
   certificate (ADR 0010).
-- M1a is "verified on Linux only"; Windows testing is deferred
-  (`docs/verification.md`, M1a).
+- M1a was "verified on Linux only" with Windows deferred; the whole test
+  suite has since passed on Windows once (owner run, M3-4).
 - WebDAV: an own handler on axum, not dav-server; locks persistent in SQLite
   and shared with browser/admin writes (ADR 0011).
 - Overwrite onto directories: a MOVE or COPY with `Overwrite: T` replaces
@@ -71,11 +75,21 @@ Recorded in the ADRs (each ADR's status block lists them):
   host until mirror policy (M5); a PUT without `Content-Length` or
   `X-Expected-Entity-Length` gets 411; cargo-deny and cargo-audit installed
   (ADR 0011).
+- M3-4 (ADR 0011, 2026-12-09):
+  - a change (write, delete, move) naming an existing entry in another case
+    is refused with 409; reads stay case-insensitive;
+  - rclone's cleanup DELETE after a failed upload is refused for 30 s while
+    the previous version is current;
+  - the documented rclone setup is `full` cache, default write-back,
+    `--vfs-case-insensitive`, and `--webdav-encoding`;
+  - `add-local-account` now, before the M4 UI;
+  - Windows client tests on this machine's Windows host (WinFsp installed
+    by the owner, 2026-12-09).
 - rclone for the M3 mount tests may be downloaded from the official release
   (rclone.org or its GitHub releases) into a user-local folder, after
   verifying the published SHA-256, and used only against loopback with local
-  test accounts (ADR 0011). This is the only standing download
-  authorization.
+  test accounts (ADR 0011). This covers rclone for Windows too (owner,
+  2026-12-09). It is the only standing download authorization.
 
 Standing constraints from `CLAUDE.md` apply in full: no live secrets, no
 provider traffic or real provider code before M8, no third-party skills, no
@@ -136,6 +150,12 @@ cargo audit          # check its own exit status, not a pipe's
   `FaultyBackend`. `Faults` can make an account unavailable, corrupt its
   reads, lose put replies, hide objects, and record gets.
 - Binary tests run `CARGO_BIN_EXE_cloude_pool`.
+- `tests/mount.rs` drives real rclone mounts. Run it with
+  `CLOUDE_POOL_RCLONE=<rclone> cargo test --test mount -- --ignored
+  --test-threads 2`; add `CLOUDE_POOL_MOUNT_DEBUG=1` to log rclone's
+  requests. At `-v`, rclone logs its internal retries only at debug level,
+  so assert on server state rather than on log lines. Check `close()`
+  errors with `cp`, not `std::fs::write`.
 - `tests/log_sites.rs` fails when library code gains a print site; review
   the site, then list it.
 
@@ -151,20 +171,27 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   0.22.3 and cargo-audit 0.23.0, installed with `cargo install --locked`.
 - The first build needs network access for crates and a C compiler, for the
   bundled SQLite and for aws-lc-sys (TLS). CMake is not needed on Linux.
-- M3-2 and M3-3 were built on Arch Linux x86_64 (system rustc 1.100.1,
-  matching the pin), with `/dev/fuse` and fusermount3 present. cargo-deny
-  and cargo-audit were installed there for M3-3; rclone is not installed.
-- The development machine through M3-1 was Linux x86_64 under WSL2, with `/dev/fuse` and
-  fusermount3 present (needed for rclone mounts) and rclone not installed.
-- `.github/workflows/rust.yml` targets Linux and Windows and runs on every
-  push and pull request. Its first run was triggered by the first push to
-  GitHub (2026-12-08); check its result in the repository's Actions tab
-  before relying on it. Until a run has passed, Windows remains untested.
+- M3-4 ran on the WSL2 machine (Ubuntu 24.04.5, kernel
+  5.15.167.4-microsoft-standard-WSL2, `/dev/fuse` and fusermount3), with
+  Windows 11 Pro as its host. rclone v1.76.0 is at
+  `~/.local/opt/rclone-v1.76.0/rclone`, and the Windows build at
+  `%LOCALAPPDATA%\cloude_pool-test\rclone-v1.76.0\rclone.exe`, both SHA-256
+  checked against rclone.org and the GitHub release. WinFsp is installed
+  on the Windows host. Windows reaches a server in WSL on `127.0.0.1` (WSL
+  NAT localhost forwarding); WSL cannot open a WinFsp mount point, so the
+  Windows tests drive files through `powershell.exe`. The test mounts' files
+  go to `%LOCALAPPDATA%\cloude_pool-test\mounts`. On this machine `/` is a
+  private mount (no propagation).
+- M3-2 and M3-3 were built on Arch Linux x86_64 (no rclone there).
+- `.github/workflows/rust.yml` targets Linux and Windows on every push. The
+  push of `8f6ff9a` failed on Windows at an `unused_mut` in
+  `src/http/tls.rs` (the first Windows build ever). The fix and two more
+  Windows fixes are in the M3-4 commit (verification, M3-4). With them, the
+  owner ran the test suite natively on Windows: 325 passed. Check that
+  commit's Actions run before relying on clippy on Windows.
 - Git: `main` holds everything (`59e19a6` M1a, `e178679` M1b through M3-1,
-  then one commit for M3-2 and M3-3). The remote `origin` is a private
-  GitHub repository; clone it to continue. `gh` is not installed on the
-  Arch Linux machine, so CI results of the M3-2/M3-3 push were not checked
-  there.
+  `8f6ff9a` M3-2 and M3-3, then the M3-4 commit). The remote `origin` is a
+  private GitHub repository.
 
 ### Continuing on another machine
 
@@ -182,7 +209,8 @@ data. What a new machine needs:
 3. **A C compiler** (gcc or clang) and the usual build tools, for the
    bundled SQLite and aws-lc-sys (TLS); for example `build-essential` on
    Debian/Ubuntu, `base-devel` on Arch. CMake is not needed on Linux.
-   Windows builds have never been run (ADR 0010 notes aws-lc-sys there).
+   Windows: the MSVC build (with aws-lc-sys and SQLite) worked on the
+   owner's Windows 11 host, started from the WSL checkout.
 4. **Network access** for the first build (crates.io) and for `cargo audit`
    (it fetches the RustSec database).
 5. **The audit tools:**
@@ -190,10 +218,14 @@ data. What a new machine needs:
 6. **For M3-4 (rclone mounts):** FUSE (`/dev/fuse` and `fusermount3`, the
    `fuse3` package), and rclone, downloaded only as authorized in section 2
    (official release, SHA-256 checked, user-local folder, loopback only).
-   rclone has not been downloaded on any machine yet.
-7. **Check the machine** with the full gate from section 4. Expected at
-   M3-3: fmt and clippy clean, 313 passed, 0 failed, 4 ignored; deny and
-   audit pass. A different count means something differs; find out what
+   It is on the WSL2 machine only (section 5); set `CLOUDE_POOL_RCLONE` to
+   it to run `tests/mount.rs`. The Windows client tests also need WinFsp on
+   the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
+   its WSL path.
+7. **Check the machine** with the full gate from section 4. Expected after
+   M3-4: fmt and clippy clean, 325 passed, 0 failed, 32 ignored;
+   deny and audit pass; with rclone, the 28 mount tests pass (15 without
+   the Windows ones). A different count means something differs; find out what
    before building on it.
 8. **Claude Code:** start it in the repository root. `CLAUDE.md`, this
    handoff, `.claude/rules/`, and the `/pool-change` skill are in the
@@ -204,37 +236,27 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: M3-4, rclone mounts and the M3 gate
+## 6. Next step: the owner's M3 gate decision, then M4
 
-M3-3 left the WebDAV handler (ADR 0011 section 3) tested through the router
-and over loopback TLS with a hyper client (`tests/dav.rs`). No real WebDAV
-client has talked to it. M3-4 is the first one:
-- **Get rclone** as authorized (section 2): the official release, SHA-256
-  checked, into a user-local folder, used only against loopback with local
-  test accounts.
-- **Harness.** A test (or script) that sets up local accounts through the
-  library (no CLI adds accounts yet), runs `serve` or the router behind
-  `http::server::serve` on loopback TLS with the generated certificate, and
-  creates a device credential. Then `rclone mount` with `--vfs-cache-mode`
-  as chosen, pointing at `https://127.0.0.1:<port>/dav/` and trusting the
-  generated certificate (`--ca-cert`).
-- **The M3 gate** in `docs/roadmap.md`: nested and empty directories,
-  edit/save via temporary file and rename, concurrent clients, Unicode and
-  name rules, large files, cancellation and reconnect, credential
-  revocation, read-only access; restart lock semantics; the difference
-  between rclone's cache acceptance and a server commit.
-- **Watch for what clients do that the tests did not:** no `Depth` header
-  on PROPFIND (we answer 403), PROPPATCH of file times (we answer 403 per
-  property), LOCK before PUT, `Overwrite` defaults, chunked PUTs (411), and
-  hrefs with unusual encodings.
-- **Decide with the owner:** whether to add an account command before M4
-  (setting up accounts by library call is enough for tests), rclone's VFS
-  cache mode for the documented setup, and whether Windows mounts stay
-  deferred.
+M3-4 is implemented (ADR 0011 section 4): Linux and Windows clients pass
+their gate tests, and the server's tests pass on Windows. Remaining:
+- **The M3 gate** in `docs/roadmap.md` needs the owner's acceptance of the
+  client results and their documented limits (`docs/access-and-mounting.md`
+  section 6). Not yet tested: a mount against a server running on Windows.
+- **CI:** commit and push when the owner asks, and read the result (clippy
+  on Windows has not run). `tests/mount.rs` is Linux-only and needs rclone,
+  so CI does not run its tests.
+- Then M4 (admin UI), per `docs/roadmap.md`.
 
-Open points from M3-3 that M3-4 may surface (ADR 0011 section 3):
+Open points (ADR 0011 sections 3-4):
 - no body or idle timeout on `/dav`;
-- `If-Match` on DELETE/MOVE/COPY is checked just before the operation, not
+- `If-Match` on DELETE/MOVE/COPY is checked before the operation, not
   inside its transaction;
-- staged uploads are reconciled only at the next start when a handler
-  future is dropped rather than seeing a body error.
+- staged uploads of dropped handlers are reconciled only at the next start;
+- pending uploads that the server refuses (reserved names, read-only or
+  revoked devices) stay pending in rclone forever, visible only in its log;
+- Windows applications are not told about refused commits (without a cache)
+  or refused deletes;
+- the cleanup guard is built on rclone's behavior; other clients unknown;
+- a rare rclone hang after an unmount on Linux (two of fifteen parallel
+  full runs), possibly a copy of the mount in another mount namespace.

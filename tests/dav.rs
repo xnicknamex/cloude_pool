@@ -684,6 +684,293 @@ async fn paths_and_destinations_are_checked() {
     }
 }
 
+/// A case-sensitive client (a Linux mount) may hold `Readme.md` and
+/// `README.md` apart; the server refuses a change naming an existing entry
+/// in another case (409) instead of replacing or deleting it (ADR 0011,
+/// M3-4).
+#[tokio::test]
+async fn changes_naming_an_entry_in_another_case_are_refused() {
+    let app = App::new().await;
+    assert_eq!(
+        app.put("/dav/README.md", b"original").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(app.mkcol("/dav/Docs").await.status, StatusCode::CREATED);
+    app.put("/dav/other", b"other").await;
+    let conflict = |reply: Reply, what: &str| {
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "{what}: {}",
+            reply.text()
+        );
+    };
+    conflict(app.put("/dav/Readme.md", b"replaced?").await, "PUT");
+    // Refused before the upload: a body that would fail is never read.
+    let failing = futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::other("unread"))]);
+    let early = app
+        .send(
+            app.req("PUT", "/dav/README.MD")
+                .header(header::CONTENT_LENGTH, 1 << 20)
+                .body(Body::from_stream(failing))
+                .unwrap(),
+        )
+        .await;
+    conflict(early, "PUT before its body");
+    conflict(app.put("/dav/DOCS/new", b"x").await, "PUT into a parent");
+    conflict(app.mkcol("/dav/docs/sub").await, "MKCOL into a parent");
+    for method in ["MOVE", "COPY"] {
+        for overwrite in [None, Some("T")] {
+            conflict(
+                app.transfer(method, "/dav/other", "/dav/readme.MD", overwrite)
+                    .await,
+                method,
+            );
+        }
+        conflict(
+            app.transfer(method, "/dav/other", "/dav/DOCS/other", None)
+                .await,
+            method,
+        );
+    }
+    // Nothing changed, and the refused upload left no staged version.
+    assert_eq!(app.get("/dav/README.md").await.body, b"original");
+    assert_eq!(app.versions_in("staged").await, 0);
+    assert_eq!(app.versions_in("committed").await, 2);
+
+    // Deletes and move sources need the stored spelling too: rclone sends
+    // a DELETE of the refused name after a failed upload.
+    conflict(app.simple("DELETE", "/dav/Readme.md").await, "DELETE");
+    conflict(
+        app.simple("DELETE", "/dav/docs").await,
+        "DELETE a directory",
+    );
+    conflict(
+        app.transfer("MOVE", "/dav/readme.md", "/dav/new-name", None)
+            .await,
+        "MOVE source",
+    );
+    assert_eq!(app.get("/dav/README.md").await.body, b"original");
+
+    // Reads still find it in any case; the stored spelling writes; a
+    // case-only rename of the entry itself is a MOVE.
+    assert_eq!(app.get("/dav/readme.md").await.body, b"original");
+    assert_eq!(
+        app.put("/dav/README.md", b"second").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.put("/dav/Docs/new", b"x").await.status,
+        StatusCode::CREATED
+    );
+    let renamed = app
+        .transfer("MOVE", "/dav/README.md", "/dav/Readme.md", None)
+        .await;
+    assert_eq!(renamed.status, StatusCode::CREATED);
+    assert_eq!(app.get("/dav/Readme.md").await.body, b"second");
+}
+
+/// A body of `chunks` KiB that counts what the server read of it.
+fn counted_body(chunks: usize) -> (Body, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let read = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&read);
+    let stream = futures_util::stream::iter(0..chunks).map(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(Bytes::from_static(&[0; KIB]))
+    });
+    (Body::from_stream(stream), read)
+}
+
+/// A refused upload is answered after the rest of its body was read, so
+/// that the client receives the answer instead of a reset connection
+/// (lingering close, ADR 0011 section 4). Not for a client still waiting
+/// for `100 Continue`, and not before authentication.
+#[tokio::test]
+async fn refused_uploads_read_the_rest_of_the_body_before_answering() {
+    use std::sync::atomic::Ordering;
+    let app = App::new().await;
+    app.put("/dav/README.md", b"original").await;
+    let ro = app.device(Capability::ReadOnly).await;
+    let chunks = 512;
+    let put = |path: &str, credentials: Option<&str>, expect: bool, len: u64| {
+        let (body, read) = counted_body(chunks);
+        let mut builder = request("PUT", path).header(header::CONTENT_LENGTH, len);
+        if let Some(credentials) = credentials {
+            builder = builder.header(header::AUTHORIZATION, credentials);
+        }
+        if expect {
+            builder = builder.header(header::EXPECT, "100-continue");
+        }
+        (builder.body(body).unwrap(), read)
+    };
+    let len = (chunks * KIB) as u64;
+    let cases = [
+        // (path, credentials, Expect, declared length, status, chunks read)
+        (
+            "/dav/Readme.md",
+            Some(app.rw.as_str()),
+            false,
+            len,
+            StatusCode::CONFLICT,
+            chunks,
+        ),
+        (
+            "/dav/x",
+            Some(ro.as_str()),
+            false,
+            len,
+            StatusCode::FORBIDDEN,
+            chunks,
+        ),
+        // Declared larger than the accounts hold: refused before reading.
+        (
+            "/dav/big",
+            Some(app.rw.as_str()),
+            false,
+            64 << 30,
+            StatusCode::INSUFFICIENT_STORAGE,
+            chunks,
+        ),
+        (
+            "/dav/Readme.md",
+            Some(app.rw.as_str()),
+            true,
+            len,
+            StatusCode::CONFLICT,
+            0,
+        ),
+        (
+            "/dav/x",
+            Some(ro.as_str()),
+            true,
+            len,
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        ("/dav/x", None, false, len, StatusCode::UNAUTHORIZED, 0),
+        // Refused after reading began (more body than declared): the rest
+        // is read even though the client sent Expect, since hyper has
+        // already sent it `100 Continue`.
+        (
+            "/dav/over",
+            Some(app.rw.as_str()),
+            true,
+            64 * KIB as u64,
+            StatusCode::BAD_REQUEST,
+            chunks,
+        ),
+    ];
+    for (path, credentials, expect, declared, status, expected) in cases {
+        let (request, read) = put(path, credentials, expect, declared);
+        let reply = app.send(request).await;
+        let what = format!(
+            "{path} expect={expect} credentials={}",
+            credentials.is_some()
+        );
+        assert_eq!(reply.status, status, "{what}: {}", reply.text());
+        assert_eq!(read.load(Ordering::SeqCst), expected, "{what}");
+    }
+    assert_eq!(app.get("/dav/README.md").await.body, b"original");
+    assert_eq!(app.versions_in("staged").await, 0);
+}
+
+/// rclone deletes the target after a failed or cancelled upload. The
+/// server keeps the version the failed PUT tried to replace, so that
+/// cleanup DELETE from the same device is refused for a while (owner
+/// decision, ADR 0011 M3-4).
+#[tokio::test]
+async fn a_failed_upload_keeps_its_version_from_the_cleanup_delete() {
+    let app = App::new().await;
+    let other = app.device(Capability::ReadWrite).await;
+    for path in ["/dav/a", "/dav/b", "/dav/c", "/dav/d", "/dav/e"] {
+        assert_eq!(app.put(path, b"v1").await.status, StatusCode::CREATED);
+    }
+    let fail = |path: &'static str| {
+        // Shorter than declared: the upload fails, nothing is committed.
+        app.send(
+            app.req("PUT", path)
+                .header(header::CONTENT_LENGTH, 100)
+                .body(Body::from(&b"short"[..]))
+                .unwrap(),
+        )
+    };
+    let delete_as = |path: &str, credentials: &str| {
+        app.send(
+            request("DELETE", path)
+                .header(header::AUTHORIZATION, credentials)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for path in ["/dav/a", "/dav/b", "/dav/c", "/dav/d"] {
+        assert!(fail(path).await.status.is_client_error(), "{path}");
+    }
+    // A cancelled upload: the client goes away mid-body and the handler is
+    // dropped without answering.
+    let endless = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        app.send(
+            app.req("PUT", "/dav/e")
+                .header(header::CONTENT_LENGTH, 1 << 20)
+                .body(Body::from_stream(endless))
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the upload never finishes");
+
+    // The cleanup DELETE is refused and the old version stays.
+    for path in ["/dav/a", "/dav/e"] {
+        let refused = app.simple("DELETE", path).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(app.get(path).await.body, b"v1", "{path}");
+    }
+    // Not after a later successful upload by the same device ...
+    assert_eq!(
+        app.put("/dav/b", b"v2").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.simple("DELETE", "/dav/b").await.status,
+        StatusCode::NO_CONTENT
+    );
+    // ... nor once another credential has committed a newer version ...
+    let newer = app
+        .send(
+            request("PUT", "/dav/c")
+                .header(header::AUTHORIZATION, &other)
+                .header(header::CONTENT_LENGTH, 2)
+                .body(Body::from(&b"v2"[..]))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(newer.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.simple("DELETE", "/dav/c").await.status,
+        StatusCode::NO_CONTENT
+    );
+    // ... nor for another credential ...
+    assert_eq!(
+        delete_as("/dav/d", &other).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // ... nor after the window.
+    app.clock
+        .advance(cloude_pool::http::dav::FAILED_UPLOAD_WINDOW);
+    assert_eq!(
+        app.simple("DELETE", "/dav/a").await.status,
+        StatusCode::NO_CONTENT
+    );
+    // A failed upload of a new file protects nothing.
+    assert!(fail("/dav/new").await.status.is_client_error());
+    assert_eq!(
+        app.simple("DELETE", "/dav/new").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn copy_re_encodes_and_move_renames() {
     let app = App::new().await;

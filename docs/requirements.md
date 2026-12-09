@@ -73,8 +73,9 @@ nothing behind it serves files or pool data yet. M3-2 adds, as a library,
 persistent locks shared by every write path, revocation checked at every
 namespace change, atomic directory replacement, server-side copy, and ETags
 (ADR 0011 section 2). M3-3 puts the WebDAV handler on them (ADR 0011
-section 3): U4's mount path now serves files over `/dav`, tested through the
-application and loopback TLS but with no real mount client yet (M3-4). U2,
+section 3): U4's mount path now serves files over `/dav`. M3-4 tested it
+with real rclone mounts on Linux and Windows (ADR 0011 section 4); the
+server's tests pass on Windows. U2,
 U5, U7, and U8 are not
 implemented, and
 U3/U9 behavior beyond that is not either. See

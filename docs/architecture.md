@@ -55,7 +55,7 @@ cloude_pool/
   rust-toolchain.toml            # EXISTS: Rust 1.100.1
   .github/workflows/rust.yml     # EXISTS: fmt/Clippy/locked tests, Linux + Windows
   src/
-    main.rs                      # EXISTS: open/migrate/report; init-keys; restore; init-owner; reset-password
+    main.rs                      # EXISTS: open/migrate/report; serve; init-keys; restore; init-owner; reset-password; add-local-account (M3-4)
     lib.rs                       # EXISTS: testable application wiring
     config.rs                    # EXISTS: validated local settings, connection limits
     clock.rs                     # EXISTS (M1b-2): system and fake clocks
@@ -78,15 +78,19 @@ cloude_pool/
       mod.rs                     # EXISTS: default-deny routing, security headers
       guard.rs                   # EXISTS: owner session/CSRF/Origin, device Basic, capability
       limit.rs                   # EXISTS (M2-3): login rate limits per source and global
+      linger.rs                  # EXISTS (M3-4): lingering close for refused uploads (ADR 0011 section 4)
       server.rs                  # EXISTS: bounded TLS accept loop, deadlines, drain
       tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
       admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
       html.rs                    # EXISTS: escaping, page shell
       dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
+        failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
     probe/                       # FUTURE M8: owned, bounded runs on backend trait
   web/                           # FUTURE: embedded templates/static assets
   migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql
   tests/                         # EXISTS: namespace/version/persistence/format tests
+    mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
+    mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set
     fixtures/                    # EXISTS: format-v1 shard objects; scenario fixtures FUTURE
   benches/                       # FUTURE: measured workloads, not correctness gates
 ```

@@ -2,8 +2,12 @@
 
 Status: **in progress.** M3-1 (row-granular streaming reads), M3-2
 (namespace operations and persistent locks), and M3-3 (the WebDAV handler)
-are implemented (2026-12-08). The rclone mount tests (M3-4) are not, and no
-real WebDAV client has been run against the handler yet. These are implementation
+are implemented (2026-12-08). M3-4 is implemented (2026-12-09): rclone
+v1.76.0 mounts over loopback TLS pass 15 gate tests on Linux and 13 on
+Windows 11 with WinFsp, the Windows client reaching the server in WSL2
+(section 4). The server's own test suite passes on Windows (325 tests, run
+by the owner). A mount against a server running on Windows is untested. The
+M3 gate awaits the owner's acceptance. These are implementation
 decisions within `docs/access-and-mounting.md` sections 5-6, ADR 0007 (read
 path), and ADR 0010 (the `/dav` boundary).
 
@@ -41,6 +45,27 @@ Owner decisions (2026-12-08):
   into a user-local folder, after checking the published SHA-256. It is used
   only against loopback with local test accounts.
 
+Owner decisions (2026-12-09, M3-4; section 4):
+- **Case-variant changes are refused (409).** A write, delete, or move that
+  names an existing entry in another case than it is stored with is
+  refused; reads stay case-insensitive. This amends ADR 0003 section 3 for
+  changes. Chosen over Windows semantics (the change goes to the existing
+  entry), which silently replaced or deleted another file for a
+  case-sensitive Linux mount.
+- **rclone's cleanup DELETE is refused for 30 s.** After a PUT by a
+  credential fails or is cut off, a DELETE of the same path by the same
+  credential is refused (409) while the version that PUT tried to replace
+  is still current. Chosen over accepting the loss until a trash exists.
+- **Documented setup:** `--vfs-cache-mode full` with rclone's default
+  write-back (5 s), `--vfs-case-insensitive`, and `--webdav-encoding` for
+  the refused characters (`docs/access-and-mounting.md` section 6). Chosen
+  over `full` alone and over `off`.
+- **`add-local-account` command** now, so the owner can try a mount by hand
+  with local folders as accounts. Chosen over waiting for the M4 admin UI.
+- **Windows client tests on this machine's Windows host:** the owner
+  installs WinFsp; rclone for Windows is downloaded as above. Chosen over
+  keeping Windows deferred.
+
 ## Slices
 
 | Slice | Content | State |
@@ -48,7 +73,7 @@ Owner decisions (2026-12-08):
 | M3-1 | Row-granular streaming reads | Implemented (section 1) |
 | M3-2 | Namespace operations for DAV: atomic overwrite-move, copy, ETags and preconditions, persistent lock table shared with the admin | Implemented (section 2) |
 | M3-3 | WebDAV handler: OPTIONS, PROPFIND, GET/HEAD/Range, PUT with explicit finalization, MKCOL, DELETE, MOVE, COPY, PROPPATCH, LOCK/UNLOCK; DAV-1 to DAV-5 regression tests | Implemented (section 3) |
-| M3-4 | rclone mounts on Linux over loopback TLS; the M3 gate | Not started; Windows deferred |
+| M3-4 | rclone mounts over loopback TLS; the M3 gate | Implemented: Linux and Windows clients (section 4); server tests pass on Windows; gate awaits the owner |
 
 ## 1. Row-granular streaming reads (M3-1)
 
@@ -374,9 +399,203 @@ unchanged; the pool tests pass unchanged.
 - **No real client has been run:** dead properties (Windows sends
   PROPPATCH for file times), lock-before-PUT flows (Finder, Office), and
   the 403 on depth-infinity PROPFIND are untested with clients. rclone on
-  Linux is M3-4; Windows waits for the owner.
+  Linux and Windows ran in M3-4 (section 4); neither sends LOCK or
+  PROPPATCH.
 - A GET with no content (directory) is 405 rather than an HTML index; the
   browser UI is the admin pages.
 - GETs waiting for a read permit wait without a deadline. Their number is
   bounded by the connection limit.
+
+## 4. rclone mounts (M3-4)
+
+The first real client. `tests/mount.rs` runs the server in the test
+process: local accounts, loopback TLS with the generated certificate, and a
+device credential. A real `rclone mount` (FUSE) runs against `/dav/`, the
+tests use the mount with ordinary file operations, and they check what the
+server committed through its own namespace. The tests are `#[ignore]`d.
+They need `/dev/fuse`, `fusermount3`, and `CLOUDE_POOL_RCLONE` naming an
+rclone binary; without the variable they fail instead of passing.
+`CLOUDE_POOL_MOUNT_DEBUG` logs rclone's requests. rclone v1.76.0
+(linux-amd64, official release, SHA-256 checked against rclone.org and the
+GitHub release) passes all 15 on WSL2 Ubuntu 24.04.
+
+**What rclone does that the earlier tests did not:**
+- **Upload length:** each upload is one PUT with `Content-Length`, from the
+  cache or, with `--vfs-cache-mode off`, streamed during the writes. No
+  chunked PUT (411) occurred.
+- **Directory requests:** `PROPFIND` always carries `Depth: 0` or `1`.
+  rclone sends `MKCOL` for a directory that already exists; the 405 that
+  answers it is what RFC 4918 prescribes, and rclone carries on. No LOCK
+  and no PROPPATCH were sent.
+- **Cleanup DELETE.** After any failed or cancelled PUT, rclone's WebDAV
+  backend waits about 1 s and deletes the target path, to remove a partial
+  upload, and ignores the answer. This server never publishes a partial
+  upload, so that DELETE removed the version the PUT tried to replace.
+  Tested: an overwrite refused with 507 (accounts too small) deleted the
+  old file, and rclone repeated PUT and DELETE every few seconds. It also
+  happens when rclone cancels its own upload, for example when the file is
+  saved again. Fixed by the owner's decision above:
+  `src/http/dav/failed.rs` remembers the version a failed PUT tried to
+  replace, keyed by credential and path. The record is in memory, bounded
+  to 4096 entries, and lasts 30 s. A drop guard records it, so a handler
+  dropped with its connection counts as a failure. A matching DELETE gets
+  409, and a successful PUT clears the record.
+- **Case-sensitive names.** A default Linux mount lets a user create
+  `Readme.md` beside `README.md`. The server resolved the PUT to
+  `README.md` and replaced it, and rclone's cleanup DELETE of `Readme.md`
+  then deleted `README.md`. Fixed by the owner's decision above:
+  `Name::spelled_as` (equal up to Unicode normalization, not up to case) is
+  checked in the write transactions:
+  - commit, create-directory parent, MOVE source and destination, COPY
+    destination, and DELETE (`resolve_spelled`);
+  - before a PUT's upload as well (`Namespace::check_write_spelling`), so a
+    refused name does not cost the whole body on every retry.
+
+  A case-only rename of the same entry stays allowed. With
+  `--vfs-case-insensitive` the mount itself treats case variants as one
+  file and sends the stored name, so the refusal never shows.
+- **Refused characters.** `? * : " < > | \` and a trailing dot or space are
+  refused (400). rclone accepts them locally and retries the upload
+  forever. With `--webdav-encoding` they are stored as full-width
+  look-alikes (`a？b.txt`) and shown as typed. Windows device names
+  (`CON.txt`) have no encoding and stay pending in the client.
+- **Write-back races.** With `--vfs-write-back 0s`, renaming a small file
+  in the instant its upload finished left the new content under the
+  temporary name on the server (3 of 3 runs). rclone did not send the
+  MOVE. With the default 5 s, the rename came first (3 of 3). A rename
+  during a long upload cancels it and uploads again under the new name
+  (tested with 96 MiB).
+- **Retries are quiet.** 423 and connection errors are retried inside the
+  backend about 10 times, at debug log level only, before the VFS logs a
+  failed try. A held lock therefore delays an upload instead of failing it.
+- **Cache identity.** rclone names its cache folder after the remote's
+  settings, including the obscured password, which is randomized. A config
+  re-created for each mount hides the previous mount's pending uploads; a
+  saved config keeps them.
+- **No cache:** with `--vfs-cache-mode off`, `close()` returns after the
+  server's answer: committed, or EIO for a refused commit (about 11 s,
+  after rclone's internal retries). `std::fs::write` drops that error,
+  because Rust ignores `close()` errors; the test uses coreutils `cp`.
+
+- **Refused uploads were answered with a reset.** The server refuses a PUT
+  that cannot be placed (507), a read-only device (403), or a refused name
+  (409) before reading its body, and hyper then closed the connection with
+  the body unread. Closing with unread data is a TCP reset, which can
+  discard the answer before the client reads it. curl on Linux loopback saw
+  "Broken pipe" instead of the 507 in one of two tries. rclone.exe on
+  Windows, through WSL2's localhost forwarding, never saw an answer and
+  hung for minutes (3 of 3 runs). The fix is `src/http/linger.rs`, a
+  lingering close as in nginx and Apache: after an authenticated refusal of
+  an upload, the server reads and discards the rest of the body, at most
+  30 s in total and 5 s without data, then answers. It does not do this when
+  the client waits for `100 Continue` and nothing was read yet, or for
+  unauthenticated requests. Implementation decision (not asked): the bounds
+  are nginx's defaults.
+
+**Windows client** (`tests/mount/windows.rs`): rclone.exe (v1.76.0
+windows-amd64, SHA-256 checked as above) with WinFsp on the Windows 11 host
+of the WSL2 machine. It reaches the in-process server in WSL2 over loopback
+TLS through WSL2's localhost forwarding; nothing leaves the machine. WSL
+cannot open a WinFsp mount point, so every file operation runs in Windows
+PowerShell 5.1 with Windows' file semantics. rclone.exe is started with
+its credentials in `WSLENV`, not on its command line, and stopped through
+its authenticated remote control (`core/quit`, loopback). What differs from
+Linux:
+- **Close is never a commit, even without a cache.** With
+  `--vfs-cache-mode off`, close returned before the commit. A commit
+  refused by another client's lock was not reported to the application:
+  the write returned success after 0.6 s while the server kept the old
+  version. WinFsp's cleanup and close cannot return errors.
+- **Deletes cannot fail visibly.** WinFsp deletes when the last handle
+  closes. A read-only device's delete looked successful in PowerShell, the
+  server refused it (403), and the file was listed again once the
+  directory cache expired. mkdir and rename were refused visibly.
+- **No case-only rename.** rclone's case-insensitive Windows mount refuses
+  `README.md` to `Readme.md` as an existing name (`ren`, as Explorer
+  calls it; .NET's `File.Move` refuses it before asking). Two renames
+  through another name work, and the server follows them.
+- **Case variants** are the same file, as on the server: writing
+  `readme.MD` replaced `README.md`'s content and kept its stored name.
+- **Encoded names.** A full-width `？` typed on Windows is stored as
+  `a‛？b‛＊c.txt` (rclone escapes a replacement character that was typed as
+  such). The name a Linux client stores for `a?b*c.txt` (`a？b＊c.txt`)
+  shows on Windows with Private Use Area characters (`a\u{f03f}b...`,
+  usually drawn as boxes). The names stay distinct and reversible, but not
+  equal across systems.
+- **Revocation:** rclone.exe asks the server before serving a cached file,
+  so the revoked mount refused it (I/O error). The plaintext stays in its
+  cache folder on disk.
+- **Save patterns** all end with the new version under the original name:
+  Word's (temporary file, original renamed to a backup, temporary renamed,
+  backup deleted), `ReplaceFile` (`[IO.File]::Replace`), and
+  `Move-Item -Force` over an existing file.
+- **Throughput** through the forwarding: 200 MiB copied in and committed in
+  about 20 s; copied back out and checked in about 22 s.
+
+**Gate tests** (`tests/mount.rs`, Linux):
+- Directories: nested and empty directories survive a server restart.
+- Cache and commit:
+  - close is not a commit; a pending upload survives unmount and remount
+    with the same cache;
+  - without a cache, close waits for the commit and reports its failure.
+- Edits and renames:
+  - saving through a temporary file and rename (editor and backup-file
+    patterns) replaces the file;
+  - a rename during an upload restarts it and commits nothing early.
+- Names: Unicode, encoded and case-variant names follow the server rules
+  with the documented options; without the case option, a case variant
+  never replaces or deletes the file.
+- Large files: 200 MiB plus 12,345 bytes round-trips; reads at stripe
+  boundaries through a mount without a cache match.
+- Two clients: each sees the other after its directory cache expires;
+  concurrent writes of one file leave one whole version.
+- Locks: another credential's lock holds uploads back, also across a
+  restart, until released.
+- Outages:
+  - writes during a server outage are uploaded after it;
+  - with an expired directory cache, creating a file fails at once with
+    EIO.
+- Failures:
+  - an overwrite refused for space keeps the previous version through
+    rclone's ten cleanup DELETEs;
+  - a client killed mid-upload leaves the old version, and its partial
+    upload is abandoned.
+- Credentials:
+  - a revoked device reads nothing new and changes nothing; its cached
+    bytes stay readable on that machine;
+  - a read-only device changes nothing on the server.
+
+**Gate tests** (`tests/mount/windows.rs`, Windows client, 13): the Linux
+gate's scenarios with Windows operations, except the case-sensitivity
+test. Two differ: the no-cache test asserts that a refused commit is not
+reported, and the read-only test asserts that a refused delete comes back.
+One more runs a Windows and a Linux client side by side.
+
+**Open points:**
+- **Windows server:** its test suite passes on Windows (owner run,
+  2026-12-09), but no mount has been made against a server running on
+  Windows; the Windows client tests used the server in WSL2.
+- **Windows tells applications less:** without a cache, refused commits
+  are not reported, and refused deletes look done. Only the server's state
+  and rclone's log show them.
+- **Rare hang after an unmount on Linux:** rclone did not exit within 30 s
+  of `fusermount3 -u` in two of fifteen parallel full runs (once with two
+  mounts at the same moment). Its goroutine dump shows the FUSE loop still
+  waiting in `read()` on `/dev/fuse`, so the kernel had not ended the FUSE
+  connection: something else still referred to the unmounted file system.
+  On this WSL2 machine `/` is a private mount (no propagation), so a mount
+  namespace that a service creates while a test mount exists would keep
+  its own copy after the unmount. That fits, but is not confirmed. The
+  harness now lists the processes still referring to the mount if it
+  happens again. Server state was correct in every case.
+- **Pending uploads die silently:** a refused name (`CON.txt`), or a
+  read-only or revoked device, leaves the file pending in the client
+  forever. Only rclone's log says so; nothing reaches the application,
+  whose close succeeded.
+- **The cleanup guard is a heuristic for one client's behavior.** A real
+  delete by the same device within 30 s of its failed upload of that file
+  is refused once and must be repeated. Other clients' cleanup behavior is
+  unknown.
+- **Revocation:** cached content stays readable on the revoked machine.
+  This is rclone's cache, not a server failure.
 

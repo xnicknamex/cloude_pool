@@ -1,5 +1,265 @@
 # Verification record
 
+## M3-4 - the server's tests on Windows (2026-12-09)
+
+Run by the owner on the Windows 11 Pro host of the WSL2 machine,
+natively: `cargo test --target x86_64-pc-windows-msvc --target-dir <a
+folder on C:>`, started in PowerShell in the WSL checkout
+(`\\wsl.localhost\Ubuntu\...`). It ran the working tree of the M3-4 records
+below, with toolchain 1.100.1 from `rust-toolchain.toml`. The build took
+5 min 1 s, including aws-lc-sys and the bundled SQLite with MSVC. The
+lockfile was unchanged, although the run did not pass `--locked`.
+
+| Check | Result |
+|---|---|
+| `cargo test` (lib, bin, every test target, doc tests) | **325 passed, 0 failed**; 4 ignored (the helper processes of the crash, delete, and state-lock tests) |
+| Compiler warnings for `cloude_pool` | none shown (the `unused_mut` that failed CI on `8f6ff9a` is gone) |
+| `tests/mount.rs` | 0 tests: Linux-only by `cfg` |
+
+These ran on Windows for the first time:
+- process kills (`tests/pool_crash.rs`, `tests/delete_failures.rs`);
+- the state lock held by a second process;
+- the binary serving HTTPS (`tests/http_tls.rs`; on Windows without
+  SIGTERM);
+- SQLite and the local accounts on NTFS.
+
+**Not run on Windows:**
+- `cargo fmt`, `cargo clippy -D warnings`, deny, and audit (CI runs
+  clippy);
+- a checkout made on Windows. This run used the WSL checkout's LF files,
+  so the `.gitattributes` rule for migration checksums is untested;
+- a mount against a server running on Windows. The Windows client tests
+  used the server in WSL2.
+
+## M3-4 - Windows client and lingering close (2026-12-09)
+
+Change:
+- `tests/mount/windows.rs` (new, a module of `tests/mount.rs`): 13 gate
+  tests with rclone.exe and WinFsp on the Windows host, driven from WSL2
+  through `powershell.exe`, against the in-process server in WSL2. They are
+  ignored unless `CLOUDE_POOL_RCLONE_WINDOWS` names rclone.exe.
+  - Credentials reach rclone.exe through `WSLENV`.
+  - It is stopped through its authenticated remote control (`core/quit`,
+    a random password from `/dev/urandom`, loopback).
+- `src/http/linger.rs` (new): a lingering close after an authenticated
+  refusal of an upload, bounded at 30 s in total and 5 s without data. The
+  PUT handler (`put` now wraps `put_from`) and the guard's read-only
+  refusal use it. Not used when the client still waits for `100 Continue`,
+  or for unauthenticated requests. `BodyReader` records whether it was
+  polled and whether the body ended.
+- `tests/mount.rs`: when rclone does not exit after an unmount, the report
+  lists the processes still referring to the mount.
+- Docs: ADR 0011 (status, section 4 Windows client and lingering close),
+  access-and-mounting section 6 (Windows notes), handoff, CLAUDE.md,
+  README, roadmap, requirements, architecture, rust-implementation.
+
+Platform: the server on Linux x86_64, WSL2 (Ubuntu 24.04.5, kernel
+5.15.167.4-microsoft-standard-WSL2), rustc 1.100.1. The client on the host,
+Windows 11 Pro (10.0.26300), with WinFsp (installed by the owner) and
+rclone v1.76.0 windows-amd64. rclone came from downloads.rclone.org into
+`%LOCALAPPDATA%\cloude_pool-test\rclone-v1.76.0\`; its SHA-256
+(`8b4fd273...4f21a1dc`) matched both rclone.org's and the GitHub release's
+`SHA256SUMS`. The connection goes through WSL2's localhost forwarding. No
+schema change.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| `cargo test --locked --all-targets` | **325 passed, 0 failed**; 32 ignored (4 earlier, 28 mount tests) |
+| Windows client tests alone, one at a time | **13 passed** (about 270 s) |
+| All 28 mount tests, two at a time | 28 passed in 4 of 5 runs, the last on the final code; the first lost 2 Linux tests to the unmount hang below |
+| Linux mount tests alone, three at a time | 15 passed in each of 4 runs |
+| `cargo deny --locked check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | No vulnerabilities in 251 crates (exit 0; 1,629 advisories loaded) |
+| Mutation checks (11 deliberate breaks of the lingering close) | 11 caught; each mutant was also checked to compile |
+
+Found by the Windows client:
+- **A server defect, now fixed:** an upload refused before its body was
+  read was answered and the connection closed with the body unread. That
+  is a TCP reset, which can lose the answer.
+  - rclone.exe never saw the 507 and hung (3 of 3 runs before the fix).
+  - curl on Linux loopback, without `Expect`, got "Broken pipe" instead of
+    the 507 in one of two tries.
+  - With the lingering close, the Windows refused-overwrite test passes.
+- **Test mistakes, fixed:**
+  - a remount read the first mount's remote-control port from the reused
+    log;
+  - PowerShell passes `$null` as `""` to `File.Replace`;
+  - the read-only test renamed a file it had just deleted locally;
+  - revoking before rclone's post-upload metadata request made rclone
+    count a committed upload as failed;
+  - .NET's `File.Move` refuses a case-only rename itself.
+- **Behavior recorded in the tests** (ADR 0011 section 4):
+  - without a cache, close does not wait for the commit, and a refused
+    commit is not reported;
+  - a refused delete looks done;
+  - a case-only rename is refused by the mount;
+  - typed full-width names are stored with `‛`, and Linux-encoded names
+    show with Private Use Area characters;
+  - a revoked mount refuses cached files, but their plaintext stays in the
+    cache folder.
+
+The rare Linux unmount hang recurred once, in the first mixed run: two
+Linux mounts hung at the same moment (the lock and read-only tests). The
+goroutine dump shows rclone's FUSE loop still in `read()` on `/dev/fuse`
+after a successful `fusermount3 -u`. `/` is a private mount on this
+machine. Unexplained; see ADR 0011 section 4.
+
+**New tests:**
+- `src/http/linger.rs`, 4 unit tests:
+  - the rest of a body is read to its end;
+  - a stalled body is given up after the idle time;
+  - a slow body is given up after the total time;
+  - `Expect: 100-continue` is respected.
+- `tests/dav.rs`: `refused_uploads_read_the_rest_of_the_body_before_answering`
+  covers these refusals:
+  - 409 spelling, 403 read-only, and 507 too large, each with and without
+    `Expect`;
+  - 401, which is not read;
+  - 400 for an over-long body, read on even with `Expect` since reading had
+    begun.
+- `tests/mount/windows.rs`, 13 Windows client gate tests (ADR 0011
+  section 4).
+
+**Mutations (11):**
+- PUT: no drain, `Expect` ignored, "polled" ignored, drain only on success,
+  draining an ended body.
+- Guard: no drain.
+- `refuse`: `Expect` ignored.
+- Bounds: no idle bound, no total bound.
+- `Expect` compared case-sensitively.
+- `BodyReader` never marked as polled.
+
+**Not run:**
+- the server on Windows (CI, once pushed);
+- the Windows client against a server on another machine, and Explorer or
+  Office driving the mount (the tests use PowerShell and .NET calls);
+- Windows' own WebDAV client;
+- aarch64.
+
+## M3-4 - rclone mounts, Linux part (2026-12-09)
+
+Change:
+- `tests/mount.rs` (new): 15 gate tests with real `rclone mount` (FUSE)
+  against the server in the test process over loopback TLS; ignored unless
+  `CLOUDE_POOL_RCLONE` names an rclone binary (ADR 0011 section 4).
+- Names (owner decision): a change that names an existing entry in another
+  case is refused with 409 (`NamespaceError::SpellingConflict`,
+  `Name::spelled_as`, `resolve_spelled`, `Namespace::check_write_spelling`).
+  This covers commit, create-directory, MOVE source and destination, COPY
+  destination, and DELETE, plus an early check before a PUT's upload. It
+  amends ADR 0003 section 3; reads stay case-insensitive.
+- `src/http/dav/failed.rs` (new, owner decision): after a failed or cut-off
+  PUT, the same credential's DELETE of that path is refused (409) for 30 s
+  while the version the PUT tried to replace is current. This guards against
+  rclone's cleanup DELETE. The record is in memory, bounded to 4096 entries.
+- `cloude_pool add-local-account` (owner decision): a local folder as a
+  simulated account of a host (created on first use). `--quota-bytes` is
+  required; object limits default to 1,000,000 objects of at most 1 GiB.
+  Placement refuses accounts with unknown limits, which the first version
+  of the command left unknown; its test found that.
+- Windows CI build fixes (`8f6ff9a` failed on `windows-latest` at
+  `unused_mut`):
+  - `src/http/tls.rs`: `mut` allowed where only Unix sets a mode;
+  - `tests/http_tls.rs`: the log test expects `stopped` only where SIGTERM
+    exists;
+  - `.gitattributes`: `* text=auto eol=lf`, so sqlx migration checksums do
+    not change with a CRLF checkout. All tracked text files were LF
+    already.
+- `Cargo.lock`: serde, serde_core, serde_derive 1.0.229 to 1.0.230
+  (1.0.229 was yanked; `cargo deny` failed on it).
+- Docs: ADR 0011 (status, M3-4 decisions, section 4), ADR 0003 (naming
+  amendment), access-and-mounting sections 6-7 (documented setup, why,
+  matrix status), roadmap, requirements, architecture, README, CLAUDE.md,
+  handoff.
+
+Platform: Linux x86_64, WSL2 (Ubuntu 24.04.5, kernel
+5.15.167.4-microsoft-standard-WSL2), rustc 1.100.1, FUSE via `/dev/fuse` and
+fusermount3. Back on the WSL2 machine after M3-2/M3-3 on Arch Linux. rclone
+v1.76.0 linux-amd64, downloaded from downloads.rclone.org into
+`~/.local/opt/rclone-v1.76.0/`. Its SHA-256 (`b00f00b3...2133e46df7`)
+matched both rclone.org's and the GitHub release's `SHA256SUMS`. No schema
+change.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| `cargo test --locked --all-targets` | **320 passed, 0 failed**; 19 ignored (the 4 earlier ones and the 15 mount tests) |
+| `CLOUDE_POOL_RCLONE=... cargo test --test mount -- --ignored --test-threads 2` | **15 passed** in each of the last three full runs (about 80 s each), the last on the final code |
+| `cargo deny --locked check` | advisories, bans, licenses, sources ok after the serde update; duplicate warnings unchanged |
+| `cargo audit` | No vulnerabilities in 251 crates (exit 0; 1,629 advisories loaded) |
+| Mutation checks (24 deliberate breaks) | 24 caught; each mutant was also checked to compile, so none counted as caught for a build error |
+
+Earlier full mount runs failed on test mistakes, which were fixed:
+- a filter that dropped the `--dir-cache-time` value;
+- `std::fs::write` ignoring `close()` errors;
+- log lines that exist only at debug level;
+- a fresh obscured password per mount, which changed rclone's cache folder.
+
+They also failed on the two server problems now fixed: the case-variant
+replace and delete, and the cleanup DELETE.
+
+One run showed rclone not exiting within 30 s of an unmount, in the lock
+test, after its upload had succeeded. That was one of five parallel full
+runs. It did not recur in the two full runs after it or in four single
+runs of that test. The harness now records a goroutine dump if it happens
+again. Unexplained.
+
+**New tests (7, plus the 15 mount tests):**
+- `tests/namespace.rs`: `writes_must_spell_existing_names_as_stored`
+  (commit, parents, create-directory, move destination and source, delete;
+  NFD variant accepted; case-only rename).
+- `tests/dav.rs`:
+  - `changes_naming_an_entry_in_another_case_are_refused`, including a PUT
+    refused before its failing body is read;
+  - `a_failed_upload_keeps_its_version_from_the_cleanup_delete`, with five
+    cases: refused, cleared by success, version changed, other credential,
+    handler dropped mid-body; also the window and new files.
+- `src/http/dav/failed.rs`, 2 unit tests: the window edge, keys, clearing;
+  the bound, oldest first, expired entries first.
+- `src/main.rs`: `parses_add_local_account`.
+- `tests/hosts.rs`: `add_local_account_sets_up_hosts_that_store_files` (the
+  binary: new and existing host, refusals, then a file stored through
+  `BackendSet::open_localdisk` as `serve` does).
+
+Changed tests:
+- These used case variants for changes on purpose and now expect the
+  refusal or use the stored spelling:
+  - `tests/versions.rs`: renamed to
+    `commit_through_case_variant_is_refused_and_a_normalization_variant_keeps_the_name`;
+  - `tests/namespace.rs`: two move cases and a subtree delete;
+  - `tests/pool.rs`: two copy cases.
+- `tests/http_tls.rs`: see the Windows fix above.
+
+**Mount gate tests (15, `tests/mount.rs`):** listed in ADR 0011 section 4.
+The default setup is the documented one, with write-back and directory
+cache shortened to 1 s where a test does not depend on them.
+
+**Mutations (24):**
+- Spelling (12): no check, no normalization, and each check site removed
+  in turn (commit name and parent, move destination and source, copy
+  destination, delete, create-directory parent, the early PUT check and
+  its components, `resolve_spelled`).
+- Cleanup guard (9): recorded after success, not cleared, version ignored,
+  window edge, newest evicted, credential ignored, nothing protected, no
+  expiry before eviction, DELETE ignores the record.
+- Command (3): no capacity recorded, hint threshold, limits not applied.
+
+All 24 were caught.
+
+**Not run:**
+- the Windows client (rclone with WinFsp): WinFsp is not installed on this
+  machine's Windows host. rclone v1.76.0 for Windows (SHA-256 checked
+  against both sources) is in `%LOCALAPPDATA%\cloude_pool-test\`, and
+  Windows `curl.exe` reached a WSL `serve` over loopback TLS (401);
+- the Windows server build and tests: the fixes above wait for a CI run;
+- other WebDAV clients (Windows' own WebDAV client, davfs2, Finder, Office);
+- locks taken by a client through a mount (rclone sends no LOCK);
+- PROPPATCH from a client;
+- the cleanup guard with clients other than rclone;
+- a real browser;
+- aarch64.
+
 ## M3-3 - the WebDAV handler (2026-12-08)
 
 Change:
