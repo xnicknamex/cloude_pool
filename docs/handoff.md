@@ -187,8 +187,9 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   push of `8f6ff9a` failed on Windows at an `unused_mut` in
   `src/http/tls.rs` (the first Windows build ever). The fix and two more
   Windows fixes are in the M3-4 commit (verification, M3-4). With them, the
-  owner ran the test suite natively on Windows: 325 passed. Check that
-  commit's Actions run before relying on clippy on Windows.
+  owner ran the test suite natively on Windows: 325 passed. The Actions
+  run of `e5ce75f` passed every job on Linux and Windows (about 17 min;
+  owner report).
 - Git: `main` holds everything (`59e19a6` M1a, `e178679` M1b through M3-1,
   `8f6ff9a` M3-2 and M3-3, then the M3-4 commit). The remote `origin` is a
   private GitHub repository.
@@ -243,9 +244,10 @@ their gate tests, and the server's tests pass on Windows. Remaining:
 - **The M3 gate** in `docs/roadmap.md` needs the owner's acceptance of the
   client results and their documented limits (`docs/access-and-mounting.md`
   section 6). Not yet tested: a mount against a server running on Windows.
-- **CI:** commit and push when the owner asks, and read the result (clippy
-  on Windows has not run). `tests/mount.rs` is Linux-only and needs rclone,
-  so CI does not run its tests.
+- **CI:** green for `e5ce75f` on Linux and Windows. Commit and push when
+  the owner asks and have the owner check the result (`gh` is not
+  installed here). `tests/mount.rs` needs rclone, so CI does not run its
+  mount tests.
 - Then M4 (admin UI), per `docs/roadmap.md`.
 
 Open points (ADR 0011 sections 3-4):

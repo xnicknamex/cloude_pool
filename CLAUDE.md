@@ -64,9 +64,10 @@ The first build needs network access for crates and a C compiler for the
 bundled SQLite and aws-lc-sys (TLS). Tests use temporary local folders only. CI
 (`.github/workflows/rust.yml`) targets Linux and Windows; it first ran when the
 repository was pushed to its private GitHub remote (2026-12-08). Check the
-Actions results before relying on them. The full test suite passed natively on
-Windows once (owner run, M3-4, `docs/verification.md`); fmt, clippy, deny, and
-audit have only run on Linux.
+Actions results before relying on them. The run of `e5ce75f` (M3-4) passed on
+both: fmt, clippy `-D warnings`, and the tests on `ubuntu-latest` and
+`windows-latest`, deny on Linux (owner report, 2026-12-09). The full test suite
+also passed natively on the owner's Windows host; audit has only run on Linux.
 
 ## Requirements and implementation order
 

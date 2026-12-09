@@ -1,5 +1,17 @@
 # Verification record
 
+## M3-4 - CI run of `e5ce75f` (2026-12-09)
+
+Reported by the owner from GitHub Actions: the run for `e5ce75f` passed every
+job in about 17 minutes. Per `.github/workflows/rust.yml` that is, on
+`ubuntu-latest` and `windows-latest`, `cargo fmt --all -- --check`,
+`cargo clippy --locked --all-targets -- -D warnings`, and
+`cargo test --locked --all-targets`, plus `cargo deny --locked check` on
+Linux. It is the first clippy run on Windows and the first test run from a
+checkout made on Windows (`actions/checkout`, with `.gitattributes`). The
+agent did not see the job logs (`gh` is not installed); the mount tests
+are ignored there (no rclone). `cargo audit` has still only run on Linux.
+
 ## M3-4 - the server's tests on Windows (2026-12-09)
 
 Run by the owner on the Windows 11 Pro host of the WSL2 machine,
@@ -24,10 +36,10 @@ These ran on Windows for the first time:
 - SQLite and the local accounts on NTFS.
 
 **Not run on Windows:**
-- `cargo fmt`, `cargo clippy -D warnings`, deny, and audit (CI runs
-  clippy);
-- a checkout made on Windows. This run used the WSL checkout's LF files,
-  so the `.gitattributes` rule for migration checksums is untested;
+- `cargo fmt`, `cargo clippy -D warnings`, deny, and audit (CI later ran
+  fmt and clippy on Windows; see the record above);
+- a checkout made on Windows. This run used the WSL checkout's LF files
+  (CI's Windows checkout later passed the tests; see the record above);
 - a mount against a server running on Windows. The Windows client tests
   used the server in WSL2.
 
