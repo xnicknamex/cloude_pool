@@ -65,15 +65,18 @@ UI, mirroring, and cloud adapters are not implemented. Planned filenames and API
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 
-**Hoster plugins (designed, not implemented).** Real cloud hosters will be
-build-time Rust plugins from external repositories:
+**Hoster plugins (the boundary exists, no hoster yet).** Real cloud hosters
+will be build-time Rust plugins from external repositories:
 - the operator selects them individually and compiles them into the server
   with a small deployment crate;
 - adding a hoster changes no core source;
 - the server never downloads or builds plugins.
 
-See [ADR 0012](docs/decisions/0012-hoster-plugins.md). Today localdisk is the
-only backend.
+See [ADR 0012](docs/decisions/0012-hoster-plugins.md). Since M4-0a the
+backend contract is the `cloude_pool_backend` SDK crate (`backend/`, with a
+reusable contract suite), localdisk is the built-in plugin, and the command
+line is `cloude_pool::cli::run(plugins)`. Localdisk is still the only
+backend, and accounts of any other plugin cannot be stored yet (M4-0b).
 
 The earlier Python adapter prototype has been removed at the owner's request
 (its directory was already empty when inspected). CI runs Rust checks only.
@@ -128,8 +131,8 @@ Open this repository root in Claude Code and use:
 Read docs/handoff.md, then: /pool-change plan the next step.
 ```
 
-`docs/handoff.md` names the current state and the next slice (M4-0a, then
-M4-0b and M4).
+`docs/handoff.md` names the current state and the next slice (M4-0b, then
+M4).
 
 The root `CLAUDE.md` is standalone. Scoped rules and the complete project skill
 are under `.claude/`. Detailed designs are read on demand, not imported into
@@ -137,12 +140,14 @@ every session.
 
 ## Verification commands
 
-The toolchain is pinned in `rust-toolchain.toml` and `Cargo.lock` is committed:
+The toolchain is pinned in `rust-toolchain.toml` and `Cargo.lock` is committed.
+The repository is a workspace of the core and the backend SDK, so the checks
+take `--workspace`:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
 cargo run -- --state-dir /absolute/path/to/existing/state-dir \
   [--read-connections 4]
 ```
@@ -151,7 +156,7 @@ Without a subcommand, the binary takes the exclusive state-directory lock (a
 second process on the same directory is refused), opens and migrates the
 metadata database, prints the linked SQLite and schema versions, and exits.
 `serve` runs the HTTPS service; `--help` lists the commands. `cargo deny
---locked check` and `cargo audit` are part of the full gate (`CLAUDE.md`). Results
+--locked --workspace check` and `cargo audit` are part of the full gate (`CLAUDE.md`). Results
 actually obtained are recorded in [verification](docs/verification.md). Never
 claim a mount, authentication, or recovery test passed because its acceptance
 criteria are written down.

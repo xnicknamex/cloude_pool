@@ -13,7 +13,9 @@ implemented: M2-1 (owner, sessions, device credentials, commit fence; ADR
 and persistent locks), and M3-3 (the WebDAV handler) are implemented; M3-4
 (rclone mounts, the gate) is implemented with Linux and Windows clients,
 and the server's tests pass on Windows; M3-5 (atomic preconditions, stall
-limits) is implemented, with its tests passing on Linux and Windows. A phase's written test cases are not
+limits) is implemented, with its tests passing on Linux and Windows. M4-0a
+(backend SDK, plugin set, CLI in the library; ADR 0012) is implemented on
+Linux. A phase's written test cases are not
 execution evidence. Real cloud use is deliberately late.
 
 **Hoster plugins (owner decisions 2026-12-09, [ADR 0012](decisions/0012-hoster-plugins.md)).**
@@ -23,7 +25,8 @@ execution evidence. Real cloud use is deliberately late.
 - Two slices, M4-0a and M4-0b, establish the boundary before the M4 UI.
 - M7 verifies external composition with synthetic plugins; M8 builds real
   plugins outside this repository.
-- None of this is implemented yet.
+- M4-0a (the SDK, the plugin set, the CLI in the library) is implemented;
+  M4-0b and everything after it are not.
 
 ## Phase boundary
 
@@ -169,7 +172,7 @@ real locks shared with the admin, and correct availability errors. DAV-6 (a
 reviewed patched dav-server release) no longer applies: the owner chose an
 own handler (ADR 0011).
 
-## M4-0 - Backend plugin boundary (before the M4 UI; not started)
+## M4-0 - Backend plugin boundary (before the M4 UI; M4-0a implemented 2026-12-10, Linux; M4-0b not started)
 
 See [ADR 0012](decisions/0012-hoster-plugins.md) sections 5-14 and 18
 (revision 2 answers an independent code review).
@@ -201,6 +204,13 @@ Gate:
 - an error after publication is never recorded as absent;
 - duplicate and invalid ids are rejected;
 - the full gate with `--workspace` passes on Linux and Windows CI.
+
+M4-0a result (2026-12-10, `docs/verification.md`): the gate passes on Linux.
+Two existing test files changed beyond imports: `tests/placement.rs`
+builds `Quota` and `Capabilities` with constructors (they are
+`#[non_exhaustive]` now), and `tests/backend.rs`'s contract function became
+the SDK suite, with the localdisk-only checks kept as their own test. CI
+on Linux and Windows: started by the push, result not yet recorded.
 
 **M4-0b: generic registry and availability.**
 - Migration 0008 (ADR 0012 section 11):

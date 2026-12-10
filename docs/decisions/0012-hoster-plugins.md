@@ -1,15 +1,19 @@
 # ADR 0012 - Build-time hoster plugins
 
-Status: **owner decisions accepted (2026-12-09); detailed design proposed,
-not implemented.**
+Status: **owner decisions accepted (2026-12-09); M4-0a implemented
+(2026-12-10, Linux; section 18); the rest proposed, not implemented.**
 - Revision 2 (2026-12-10) answers an independent review of `src/` and
   `migrations/`. It covers the migration procedure, the static backend
   set, consistency semantics, storage identity, the credential lifecycle,
   and startup recovery.
-- Both revisions changed documentation only: no Rust code, migration,
-  storage format, or dependency changed. Their experiments used temporary
-  files outside the repository and one temporary test file that was
-  deleted (`docs/verification.md`).
+- Both revisions changed documentation only. Their experiments used
+  temporary files outside the repository and one temporary test file that
+  was deleted (`docs/verification.md`).
+- M4-0a (2026-12-10) implemented sections 4-6 and 8 as far as section 18
+  assigns them: the `cloude_pool_backend` SDK in `backend/`, `PluginSet`,
+  localdisk as the built-in plugin, and `cloude_pool::cli`. No migration,
+  storage format, or external dependency changed. Where the code differs
+  from the illustrative shapes here, section 18 says so.
 - The decisions in section 2 are the owner's; everything else here is a
   proposal for the slices in section 18.
 - The owner decided D1-D6 on 2026-12-10 (section 20). One part of D2 is
@@ -929,6 +933,46 @@ change for localdisk.
   localdisk as the built-in plugin.
 - The CLI moved into the library.
 - The reusable, capability-aware contract suite.
+
+**M4-0a as implemented (2026-12-10).** Everything listed above exists;
+evidence in `docs/verification.md`. Where the code differs from the
+illustrative shapes in sections 5-8:
+- **Put-error classification lives in the SDK**, not in core wildcard
+  arms: `BackendError::put_needs_reconciliation` (true only for
+  `UnknownOutcome` and `AlreadyExists`) and `is_retryable` are exhaustive
+  `match`es inside the SDK, so a new variant cannot compile without being
+  classified. `put_shard` and the backup envelope use it; `put_shard`
+  retries an unfound ambiguous put only under `settled_put_absence`.
+- **Constructors for the `#[non_exhaustive]` types:** `Capabilities::new`
+  (no guarantee claimed), `Quota::new`, `ListCursor::new`/`as_str`, and
+  `const` builders for `PluginInfo` and `Field`, so plugins can declare
+  them as `static`s.
+- **Configuration types:** `AccountConfig` (entered text by key),
+  `check_fields` (the generic descriptor checks: unknown keys, required
+  fields, integer ranges, bools, choices, absolute paths), `Settings`
+  (canonical `Setting` values), `ValidConfig`, `OpenRequest`, and
+  `OpenError` (`LayoutUnsupported`, `InvalidConfiguration`, `Backend`).
+- **Opening:** `BackendSet::open(registry, plugins)` opens every account
+  through the plugin its stored id names; the registry's localdisk columns
+  map to an `OpenRequest` (`LocalDiskPlugin::stored_parts`). The first
+  failure still fails the set (F5 is M4-0b).
+- **Command line:** `cli::run(plugins)` and `cli::run_args(plugins, args)`;
+  a set with recorded id errors exits with status 2 before parsing
+  arguments or touching state. The "binary startup test" is a library
+  test of `run_args` (`tests/plugins.rs`), because the core binary has no
+  way to register a second plugin.
+- **The contract suite** (`contract::run`) also refuses a non-empty account
+  and one too small for its 1 MiB object, deletes what it created, and
+  waits up to 30 s for objects and listings where G3 or G5 is not claimed.
+  G4 is not checked there: only fault injection produces an ambiguous put.
+  The core shows that the suite catches violations with nine deliberately
+  broken backends (`tests/backend.rs`).
+- **Fault wrapper:** `Faults::set_capabilities` replaces the reported
+  claims for tests; by default the inner backend's claims pass through.
+- **F13** is fixed with a `#[cfg(test)]` hook in `LocalDisk` that fails the
+  directory fsync once.
+- **Not in M4-0a:** a `conflicts` hook (section 10); the registry keeps
+  its localdisk overlap checks, as before.
 
 **M4-0b: generic registry and availability.**
 - Migration 0008 (section 11) and its tests: populated database,

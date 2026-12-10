@@ -1,28 +1,6 @@
-//! The storage-account contract every backend implements: localdisk now,
-//! the deterministic fault wrapper for tests, real providers only at M8.
+//! The storage-account contract every backend implements.
 //!
-//! Contract (tested by `tests/backend.rs` for every implementation):
-//! - **Objects are immutable.** `put` creates a new object or fails with
-//!   [`BackendError::AlreadyExists`]; it never overwrites.
-//! - **Exact lengths.** `put` stores exactly `len` body bytes or nothing: a
-//!   short or long body is an error and publishes no object. `get` writes
-//!   exactly the requested range or fails; a range past the end is
-//!   [`BackendError::RangeNotSatisfiable`], and a short read is
-//!   [`BackendError::Integrity`]. Zero-filled or truncated data is never
-//!   success. On any `get` error the sink holds an unusable partial prefix.
-//! - **Bounded memory.** Bodies stream through fixed-size buffers; no
-//!   operation holds a whole object in memory.
-//! - **Cancellation is not an outcome.** Dropping a `put` future (including a
-//!   caller's timeout) may or may not have published the object; callers
-//!   reconcile with `head` before retrying, as for
-//!   [`BackendError::UnknownOutcome`]. Dropping never publishes a partial
-//!   object.
-//! - **Listings are evidence, not inventory.** Pages may be stale on real
-//!   providers; an object missing from a listing is not proof of deletion.
-//! - **Limits are explicit.** [`Limit::Unknown`] is never treated as
-//!   unlimited; [`Limit::Unlimited`] requires verified evidence.
-//!
-//! Errors are normalized outcomes, not HTTP status codes.
+//! See the crate documentation for the rules and the guarantees G1-G6.
 
 use std::fmt;
 use std::future::Future;
@@ -39,6 +17,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Body<'a> = &'a mut (dyn AsyncRead + Send + Unpin);
 /// Streaming response sink.
 pub type Sink<'a> = &'a mut (dyn AsyncWrite + Send + Unpin);
+
+/// The largest buffer a backend may offer a body read or a sink write.
+pub const STREAM_BUFFER: usize = 64 * 1024;
 
 /// Maximum entries per listing page.
 pub const MAX_LIST_LIMIT: usize = 1000;
@@ -84,17 +65,46 @@ impl Usage {
 
 /// Bytes and object slots of an account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Quota {
     pub bytes: Usage,
     pub objects: Usage,
 }
 
-/// Static properties of a backend.
+impl Quota {
+    pub const fn new(bytes: Usage, objects: Usage) -> Self {
+        Self { bytes, objects }
+    }
+}
+
+/// Properties of one opened account. They may differ between accounts of
+/// one plugin. Every guarantee defaults to "not claimed"; a backend claims
+/// only what it provides on every operation (crate documentation, G3-G5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capabilities {
     pub max_object_bytes: Limit,
-    /// Whether a listing reflects every completed put and delete at once.
+    /// G3: after `put` returns `Ok`, `head` and `get` find the object.
+    pub read_after_write: bool,
+    /// G4: after a put returned [`BackendError::UnknownOutcome`], a following
+    /// `NotFound` from `head` proves that the attempt published nothing and
+    /// never will.
+    pub settled_put_absence: bool,
+    /// G5: a listing reflects every completed put and delete at once. Evidence
+    /// only; no correctness decision depends on it.
     pub consistent_listing: bool,
+}
+
+impl Capabilities {
+    /// The given object size limit and no claimed guarantee.
+    pub const fn new(max_object_bytes: Limit) -> Self {
+        Self {
+            max_object_bytes,
+            read_after_write: false,
+            settled_put_absence: false,
+            consistent_listing: false,
+        }
+    }
 }
 
 /// Name of an object within one account: 1 to 128 bytes of `a-z`, `0-9`,
@@ -143,9 +153,20 @@ pub struct StoredObject {
     pub len: u64,
 }
 
-/// Opaque continuation token of a listing.
+/// Opaque continuation token of a listing, made and read only by the
+/// backend that returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListCursor(pub(crate) String);
+pub struct ListCursor(String);
+
+impl ListCursor {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// One page of a listing, in a backend-defined stable order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,8 +176,10 @@ pub struct ListPage {
     pub next: Option<ListCursor>,
 }
 
-/// Normalized backend outcomes.
+/// Normalized backend outcomes. New variants may be added in a minor
+/// version; their classification lives in the methods below.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BackendError {
     #[error("object not found")]
     NotFound,
@@ -200,10 +223,51 @@ impl BackendError {
     /// Temporary conditions worth retrying later with backoff. Everything
     /// else needs reconciliation, owner action, or a different request.
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Unavailable | Self::RateLimited { .. } | Self::Io(_)
-        )
+        match self {
+            Self::Unavailable | Self::RateLimited { .. } | Self::Io(_) => true,
+            Self::NotFound
+            | Self::AlreadyExists
+            | Self::InvalidName(_)
+            | Self::InvalidRequest(_)
+            | Self::AuthExpired
+            | Self::Blocked
+            | Self::QuotaExceeded
+            | Self::ObjectSlotsExhausted
+            | Self::ObjectTooLarge { .. }
+            | Self::RangeNotSatisfiable { .. }
+            | Self::Integrity(_)
+            | Self::BodyTooShort { .. }
+            | Self::BodyTooLong { .. }
+            | Self::UnknownOutcome
+            | Self::Stream(_) => false,
+        }
+    }
+
+    /// Whether a failed `put` leaves an object under its name possible, so
+    /// the caller must reconcile with `head` before concluding anything:
+    /// [`Self::UnknownOutcome`] (this attempt may have published) and
+    /// [`Self::AlreadyExists`] (an earlier one did). Every other put error
+    /// means this attempt published nothing and never will (G2).
+    pub fn put_needs_reconciliation(&self) -> bool {
+        match self {
+            Self::UnknownOutcome | Self::AlreadyExists => true,
+            Self::NotFound
+            | Self::InvalidName(_)
+            | Self::InvalidRequest(_)
+            | Self::AuthExpired
+            | Self::Blocked
+            | Self::RateLimited { .. }
+            | Self::Unavailable
+            | Self::QuotaExceeded
+            | Self::ObjectSlotsExhausted
+            | Self::ObjectTooLarge { .. }
+            | Self::RangeNotSatisfiable { .. }
+            | Self::Integrity(_)
+            | Self::BodyTooShort { .. }
+            | Self::BodyTooLong { .. }
+            | Self::Stream(_)
+            | Self::Io(_) => false,
+        }
     }
 }
 
@@ -250,8 +314,10 @@ pub trait Backend: Send + Sync {
     fn delete<'a>(&'a self, name: &'a ObjectName) -> BoxFuture<'a, Result<(), BackendError>>;
 }
 
-/// Validates a ranged-read request against an object length.
-pub(crate) fn check_range(range: &Range<u64>, object_len: u64) -> Result<(), BackendError> {
+/// Validates a ranged-read request against an object length: a reversed
+/// range is [`BackendError::InvalidRequest`], one past the end
+/// [`BackendError::RangeNotSatisfiable`].
+pub fn check_range(range: &Range<u64>, object_len: u64) -> Result<(), BackendError> {
     if range.start > range.end {
         return Err(BackendError::InvalidRequest("range start is after its end"));
     }
@@ -261,7 +327,8 @@ pub(crate) fn check_range(range: &Range<u64>, object_len: u64) -> Result<(), Bac
     Ok(())
 }
 
-pub(crate) fn check_list_limit(limit: usize) -> Result<(), BackendError> {
+/// Validates a listing page limit (1 to [`MAX_LIST_LIMIT`]).
+pub fn check_list_limit(limit: usize) -> Result<(), BackendError> {
     if (1..=MAX_LIST_LIMIT).contains(&limit) {
         Ok(())
     } else {
@@ -311,6 +378,75 @@ mod tests {
             limit: Limit::Unknown,
         };
         assert_eq!(unknown.free(), Limit::Unknown);
+    }
+
+    #[test]
+    fn errors_are_classified_for_retry_and_reconciliation() {
+        let io = || io::Error::other("x");
+        let all = [
+            BackendError::NotFound,
+            BackendError::AlreadyExists,
+            BackendError::InvalidName("x".into()),
+            BackendError::InvalidRequest("x"),
+            BackendError::AuthExpired,
+            BackendError::Blocked,
+            BackendError::RateLimited { retry_after: None },
+            BackendError::Unavailable,
+            BackendError::QuotaExceeded,
+            BackendError::ObjectSlotsExhausted,
+            BackendError::ObjectTooLarge { len: 2, limit: 1 },
+            BackendError::RangeNotSatisfiable { object_len: 1 },
+            BackendError::Integrity("x"),
+            BackendError::BodyTooShort {
+                expected: 2,
+                got: 1,
+            },
+            BackendError::BodyTooLong { expected: 1 },
+            BackendError::UnknownOutcome,
+            BackendError::Stream(io()),
+            BackendError::Io(io()),
+        ];
+        let retryable: Vec<String> = all
+            .iter()
+            .filter(|e| e.is_retryable())
+            .map(|e| format!("{e:?}"))
+            .collect();
+        assert_eq!(
+            retryable,
+            [
+                "RateLimited { retry_after: None }",
+                "Unavailable",
+                r#"Io(Custom { kind: Other, error: "x" })"#
+            ]
+        );
+        let reconcile: Vec<String> = all
+            .iter()
+            .filter(|e| e.put_needs_reconciliation())
+            .map(|e| format!("{e:?}"))
+            .collect();
+        assert_eq!(reconcile, ["AlreadyExists", "UnknownOutcome"]);
+    }
+
+    #[test]
+    fn constructors_claim_nothing_and_cursors_round_trip() {
+        let caps = Capabilities::new(Limit::Finite(5));
+        assert_eq!(caps.max_object_bytes, Limit::Finite(5));
+        assert!(!caps.read_after_write && !caps.settled_put_absence && !caps.consistent_listing);
+        let usage = Usage {
+            used: 1,
+            limit: Limit::Unknown,
+        };
+        let quota = Quota::new(usage, Usage { used: 2, ..usage });
+        assert_eq!((quota.bytes.used, quota.objects.used), (1, 2));
+        assert_eq!(ListCursor::new("after-x").as_str(), "after-x");
+        assert_eq!(check_list_limit(1).ok(), Some(()));
+        assert_eq!(check_list_limit(MAX_LIST_LIMIT).ok(), Some(()));
+        for bad in [0, MAX_LIST_LIMIT + 1] {
+            assert!(matches!(
+                check_list_limit(bad),
+                Err(BackendError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[test]

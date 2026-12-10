@@ -1,0 +1,30 @@
+[package]
+name = "cloude_pool_backend"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Storage-account backend contract, plugin descriptor, and contract suite for cloude_pool hoster plugins (ADR 0012)"
+# Publication and license are still open (ADR 0012, decision D2). Through
+# M7 plugins and deployments take this crate by `[patch.crates-io]` from the
+# core repository at the core's revision.
+publish = false
+
+[dependencies]
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util"] }
+
+[features]
+# The reusable contract suite (`cloude_pool_backend::contract`). Plugins
+# enable it in their dev-dependencies only; it waits with tokio's timer
+# while a backend without read-after-write settles.
+contract = ["tokio/time"]
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

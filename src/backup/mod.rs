@@ -841,8 +841,9 @@ async fn put_envelope(
     let mut body = bytes;
     match backend.put(name, bytes.len() as u64, &mut body).await {
         Ok(_) => return Ok(()),
-        Err(BackendError::AlreadyExists | BackendError::UnknownOutcome) => {}
-        Err(e) => return Err(format!("envelope: {e}")),
+        Err(e) if !e.put_needs_reconciliation() => return Err(format!("envelope: {e}")),
+        // Something may be stored under the name: read it back.
+        Err(_) => {}
     }
     let mut existing = Vec::new();
     backend

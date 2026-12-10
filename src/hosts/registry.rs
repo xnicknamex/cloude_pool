@@ -14,8 +14,10 @@ use std::path::{Path, PathBuf};
 use sqlx::{SqliteConnection, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 
+use cloude_pool_backend::{BackendPlugin, OpenError, Settings};
+
 use super::BackendError;
-use super::localdisk::{LocalDisk, LocalDiskConfig};
+use super::localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 
 /// Maximum label length in characters.
@@ -93,6 +95,22 @@ pub enum AccountBackend {
     LocalDisk(LocalDiskConfig),
 }
 
+impl AccountBackend {
+    /// The id of the plugin that opens this account, as stored.
+    pub fn plugin_id(&self) -> &'static str {
+        match self {
+            Self::LocalDisk(_) => LOCALDISK.info().id,
+        }
+    }
+
+    /// What the plugin's `open` gets: storage identity, layout, settings.
+    pub fn stored_parts(&self) -> Result<(String, u32, Settings), RegistryError> {
+        match self {
+            Self::LocalDisk(config) => Ok(LocalDiskPlugin::stored_parts(config)?),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -127,6 +145,14 @@ pub enum RegistryError {
     Clock,
     #[error("account backend: {0}")]
     Backend(#[from] BackendError),
+    #[error("account {account:?} uses plugin {plugin:?}, which this build does not contain")]
+    PluginMissing { account: AccountId, plugin: String },
+    #[error("account {account:?} cannot be opened: {source}")]
+    Open {
+        account: AccountId,
+        #[source]
+        source: OpenError,
+    },
     #[error("metadata database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("metadata is inconsistent: {0}")]

@@ -1,8 +1,10 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-10, after M3-5 (atomic DAV preconditions, `/dav` stall
-limits; server tests pass on Linux and Windows) and ADR 0012 revision 2 with owner decisions D1-D6
-(documentation only). Before that: M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
+Updated 2026-12-10, after M4-0a (backend SDK workspace, plugin set,
+localdisk as the built-in plugin, CLI in the library; Linux only;
+committed and pushed, CI result not yet checked). Before that: M3-5 (atomic DAV preconditions, `/dav` stall
+limits; committed in `20c7586` with ADR 0012 revision 2 and owner decisions
+D1-D6) and M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
 person) who starts on another machine with only this repository. Read it
 after `CLAUDE.md`. Everything here is either recorded elsewhere in the
 repository (with a pointer) or was agreed with the owner in conversation and
@@ -26,12 +28,17 @@ is written down here for the first time.
 | M3-2 namespace operations, persistent locks | Implemented | ADR 0011 section 2 | same |
 | M3-3 WebDAV handler | Implemented | ADR 0011 section 3 | same |
 | M3-4 rclone mounts, M3 gate | Implemented: 15 Linux and 13 Windows client gate tests; server tests pass on Windows; **M3 gate accepted by the owner 2026-12-10** | ADR 0011 section 4 | same |
-| M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; not committed | ADR 0011 section 5 | same |
-| Hoster plugin architecture | Owner decisions accepted; design proposed; no code | ADR 0012 | `docs/verification.md` (concept revision) |
-| M4-0a/M4-0b plugin boundary | Not started; ADR 0012 revision 2 (2026-12-10) answers an independent code review | ADR 0012 section 18 | `docs/verification.md` (migration 0008 experiment) |
+| M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; committed in `20c7586` | ADR 0011 section 5 | same |
+| Hoster plugin architecture | Owner decisions D1-D6 accepted; design in ADR 0012 revision 2 | ADR 0012 | `docs/verification.md` (concept revision) |
+| M4-0a SDK and composition | Implemented 2026-12-10 on Linux (Arch); committed and pushed; check the CI run (Linux and Windows) | ADR 0012 section 18 | `docs/verification.md` |
+| M4-0b generic registry and availability | Not started | ADR 0012 sections 11-14, 18 | `docs/verification.md` (migration 0008 experiment) |
 | M4-M8 | Not started | - | `docs/roadmap.md` |
 
-State after M3-5: `cargo test --locked --all-targets` gives 338
+State after M4-0a: `cargo test --locked --workspace --all-targets` gives
+359 passed, 0 failed, 33 ignored on Linux; fmt, clippy (workspace and the
+SDK alone), deny, and audit pass. Windows and CI have not run M4-0a.
+
+State after M3-5: `cargo test --locked --all-targets` gave 338
 passed, 0 failed, 33 ignored (29 of them are the rclone mount tests: 16
 Linux cases passed with `CLOUDE_POOL_RCLONE`; the 13 Windows cases need
 `CLOUDE_POOL_RCLONE_WINDOWS` and passed one at a time); fmt and clippy are
@@ -47,6 +54,13 @@ on Linux, and on Windows 11 with WinFsp against the server in WSL2. A mount
 against a server running on Windows, aarch64, real browsers, other WebDAV
 clients, and real providers have never been run; each milestone's "Not run" list in
 `docs/verification.md` is authoritative.
+
+What exists for a plugin author (M4-0a): the SDK crate `backend/`
+(`cloude_pool_backend`: the `Backend` contract, the plugin descriptor and
+factory, and `contract::run` behind the `contract` feature). A deployment
+binary is `cloude_pool::cli::run(plugins)` with its plugins added to
+`PluginSet::builtin()`. Accounts of a plugin other than localdisk cannot
+be stored yet (M4-0b).
 
 What exists for a user: the `cloude_pool` binary with `init-owner`,
 `reset-password`, `init-keys`, `restore`, and `serve`. The latter serves
@@ -162,11 +176,15 @@ Every slice runs the full gate from `CLAUDE.md`:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo deny --locked check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
+cargo deny --locked --workspace check
 cargo audit          # check its own exit status, not a pipe's
 ```
+
+Since M4-0a the repository is a workspace (core plus `backend/`); without
+`--workspace` the checks cover only the core package.
 
 **Mutation checks:**
 - Each slice also gets a targeted mutation check. No tool is vendored; a
@@ -195,7 +213,14 @@ cargo audit          # check its own exit status, not a pipe's
   so assert on server state rather than on log lines. Check `close()`
   errors with `cp`, not `std::fs::write`.
 - `tests/log_sites.rs` fails when library code gains a print site; review
-  the site, then list it.
+  the site, then list it. `src/cli.rs` and `src/main.rs` are exempt: their
+  output is checked by running the binary.
+- `tests/backend.rs` runs the SDK's contract suite (`contract::run`) and
+  shows, with deliberately broken backends, that the suite catches each
+  violation; a new suite check gets a matching broken backend.
+  `Faults::set_capabilities` makes an account claim less than localdisk
+  does; `Faults::report_existing_after_store` stores and then replies
+  `AlreadyExists`.
 
 **Records:** each slice adds a section at the top of `docs/verification.md`.
 It lists the changes, a check table, new tests, mutation results, and
@@ -229,8 +254,11 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   run of `e5ce75f` passed every job on Linux and Windows (about 17 min;
   owner report).
 - Git: `main` holds everything (`59e19a6` M1a, `e178679` M1b through M3-1,
-  `8f6ff9a` M3-2 and M3-3, then the M3-4 commit). The remote `origin` is a
-  private GitHub repository.
+  `8f6ff9a` M3-2 and M3-3, `e5ce75f` M3-4, `20c7586` M3-5 and ADR 0012
+  revision 2). then the M4-0a commit. The remote
+  `origin` is a private GitHub repository.
+- M4-0a was built on Arch Linux x86_64 (kernel 7.3.7-arch1-1, rustc
+  1.100.1).
 
 ### Continuing on another machine
 
@@ -262,7 +290,7 @@ data. What a new machine needs:
    the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
    its WSL path.
 7. **Check the machine** with the full gate from section 4. Expected after
-   M3-5: fmt and clippy clean, 338 passed, 0 failed, 33 ignored;
+   M4-0a: fmt and clippy clean, 359 passed, 0 failed, 33 ignored;
    deny and audit pass; with rclone, the 29 mount tests pass (16 without
    the Windows ones, which `--skip windows::` leaves out). A different count means something differs; find out what
    before building on it.
@@ -275,39 +303,35 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: M4-0a, then M4-0b and M4
+## 6. Next step: M4-0b, then M4
 
-M3-4 is implemented (ADR 0011 section 4): Linux and Windows clients pass
-their gate tests, and the server's tests pass on Windows. M3-5 (ADR 0011
-section 5) closed two open points; its server tests pass on Linux and
-natively on Windows, and both mount clients pass.
+M4-0a is implemented (ADR 0012 section 18, "M4-0a as implemented"):
+- the SDK workspace;
+- the outcome guarantees split out of `consistent_listing`;
+- `PluginSet`, localdisk as the built-in plugin, the CLI in the library;
+- the reusable contract suite;
+- the F13 fix.
 
-The owner accepted the M3 gate on 2026-12-10, including the documented
-limits (ADR 0011 sections 3-5, `docs/access-and-mounting.md` section 6).
-Not covered: a mount against a server running on Windows, other WebDAV
-clients, aarch64.
+Its gate passed on Linux. Before relying on it elsewhere:
+- **CI:** M4-0a is pushed. Have the owner check the Actions run: the
+  workflow now runs the checks with `--workspace` and checks the SDK alone
+  (`gh` is not installed here). Record the result in `docs/verification.md`.
+- **Windows:** M4-0a's tests have not run on Windows. The CI run covers
+  that.
 
-Remaining:
-- **CI:** green for `e5ce75f` on Linux and Windows. Commit and push when
-  the owner asks and have the owner check the result (`gh` is not
-  installed here). `tests/mount.rs` needs rclone, so CI does not run its
-  mount tests.
-- **ADR 0012 decisions D1-D6** were decided (section 2 above). Only the
-  SDK publication and license (part of D2) remain, and they are not
-  needed before M7.
-- Then **M4-0a**:
-  - SDK workspace, plugin descriptor and `PluginSet`, CLI in the library,
-    reusable contract suite;
-  - the outcome guarantees split out of `consistent_listing`;
-  - the localdisk error-after-publication fix.
-- Then **M4-0b**:
-  - migration 0008, the tested no-transaction rebuild with the
-    `account_storage` and `account_settings` tables;
-  - per-account availability with reasons;
-  - `--plugins` and `cloude_pool plugins`;
-  - restart-based activation.
-- Then M4 (admin UI, including plugin-aware host and
-  account pages), per `docs/roadmap.md`.
+Then **M4-0b** (ADR 0012 sections 11-14 and 18):
+- migration 0008, the tested no-transaction rebuild with the
+  `account_storage` and `account_settings` tables;
+- per-account availability with reasons, and one failed account no longer
+  aborting startup (F5);
+- `--plugins` and `cloude_pool plugins`;
+- restart-based activation (D5) and provider-account uniqueness (D6);
+- a test-only second plugin in `tests/common`.
+
+Then M4 (admin UI, including plugin-aware host and account pages), per
+`docs/roadmap.md`. The M3 gate was accepted by the owner on 2026-12-10.
+Not covered there: a mount against a server running on Windows, other
+WebDAV clients, aarch64.
 
 Open points (ADR 0011 sections 3-5):
 - a client that sends a little within every idle limit holds a

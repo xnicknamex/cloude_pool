@@ -433,8 +433,9 @@ impl Pool {
             let cause = match backend.put(&upload.name, upload.len, &mut file).await {
                 Ok(stored) if stored.len == upload.len => return Ok(Outcome::Stored),
                 Ok(_) => return Ok(Outcome::Unknown(None)),
-                Err(e @ (BackendError::UnknownOutcome | BackendError::AlreadyExists)) => e,
-                Err(e) => return Ok(Outcome::Absent(Some(e))),
+                // G2: nothing was published and nothing will be.
+                Err(e) if !e.put_needs_reconciliation() => return Ok(Outcome::Absent(Some(e))),
+                Err(e) => e,
             };
             match backend.head(&upload.name).await {
                 Ok(found) if found.len == upload.len => {
@@ -444,9 +445,11 @@ impl Pool {
                         Ok(Outcome::Unknown(Some(cause)))
                     };
                 }
-                // A consistent backend that does not have the object proves
-                // the attempt stored nothing: try again.
-                Err(BackendError::NotFound) if backend.capabilities().consistent_listing => {}
+                // G4: the backend promises that an ambiguous put `head`
+                // cannot find never appears, so the attempt stored nothing
+                // and another is safe. Listing consistency (G5) says nothing
+                // about this.
+                Err(BackendError::NotFound) if backend.capabilities().settled_put_absence => {}
                 _ => return Ok(Outcome::Unknown(Some(cause))),
             }
         }

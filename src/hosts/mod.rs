@@ -1,18 +1,19 @@
-//! Hosts and storage accounts: the persistent registry, the backend
-//! contract, the localdisk backend, and the deterministic fault wrapper.
-//! Real provider adapters arrive only at M8.
+//! Hosts and storage accounts: the persistent registry, the localdisk
+//! backend, and the deterministic fault wrapper. The backend contract lives
+//! in the `cloude_pool_backend` SDK and is re-exported here. Real providers
+//! are external plugins, and none is used before M8.
 
-mod backend;
 mod faulty;
 mod localdisk;
 mod registry;
 
-pub use backend::{
+pub use cloude_pool_backend::{
     Backend, BackendError, Body, BoxFuture, Capabilities, Limit, ListCursor, ListPage,
-    MAX_LIST_LIMIT, MAX_OBJECT_NAME_LEN, ObjectName, Quota, Sink, StoredObject, Usage,
+    MAX_LIST_LIMIT, MAX_OBJECT_NAME_LEN, ObjectName, Quota, STREAM_BUFFER, Sink, StoredObject,
+    Usage, check_list_limit, check_range,
 };
 pub use faulty::{Condition, Faults, FaultyBackend};
-pub use localdisk::{LocalDisk, LocalDiskConfig, STREAM_BUFFER};
+pub use localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 pub use registry::{
     Account, AccountBackend, AccountId, Host, HostId, Lifecycle, MAX_LABEL_CHARS, Registry,
     RegistryError,

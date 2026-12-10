@@ -67,20 +67,17 @@ impl World {
     }
 
     async fn observe(&self, account: AccountId, bytes: u64) {
-        let quota = Quota {
-            bytes: Usage {
+        let quota = Quota::new(
+            Usage {
                 used: 0,
                 limit: Limit::Finite(bytes),
             },
-            objects: Usage {
+            Usage {
                 used: 0,
                 limit: Limit::Unlimited,
             },
-        };
-        let caps = Capabilities {
-            max_object_bytes: Limit::Finite(64 * MIB),
-            consistent_listing: true,
-        };
+        );
+        let caps = Capabilities::new(Limit::Finite(64 * MIB));
         self.ledger.record(account, &quota, &caps).await.unwrap();
     }
 

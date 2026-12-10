@@ -47,6 +47,7 @@ use crate::namespace::{
     self, Actor, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node,
     VersionState,
 };
+use crate::plugins::{OpenError, OpenRequest, PluginSet};
 use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
 use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPolicy};
 
@@ -120,18 +121,43 @@ impl BackendSet {
         self.backends.get(&account)
     }
 
-    /// Opens every account of every host that is not removed.
-    pub async fn open_localdisk(registry: &Registry) -> Result<Self, RegistryError> {
+    /// Opens every account of every host that is not removed, each through
+    /// the plugin its stored id names. The first account that cannot be
+    /// opened fails the whole set (per-account reasons arrive in M4-0b).
+    pub async fn open(registry: &Registry, plugins: &PluginSet) -> Result<Self, RegistryError> {
         let mut set = Self::new();
         for host in registry.hosts().await? {
             for account in registry.accounts(host.id).await? {
-                if account.lifecycle != Lifecycle::Removed {
-                    let disk = registry.open_localdisk(&account).await?;
-                    set.insert(account.id, Arc::new(disk));
+                if account.lifecycle == Lifecycle::Removed {
+                    continue;
                 }
+                let id = account.backend.plugin_id();
+                let plugin = plugins
+                    .get(id)
+                    .ok_or_else(|| RegistryError::PluginMissing {
+                        account: account.id,
+                        plugin: id.to_owned(),
+                    })?;
+                let (identity, layout, settings) = account.backend.stored_parts()?;
+                let backend = plugin
+                    .open(OpenRequest::new(&identity, layout, &settings))
+                    .await
+                    .map_err(|e| match e {
+                        OpenError::Backend(e) => RegistryError::Backend(e),
+                        other => RegistryError::Open {
+                            account: account.id,
+                            source: other,
+                        },
+                    })?;
+                set.insert(account.id, backend);
             }
         }
         Ok(set)
+    }
+
+    /// [`Self::open`] with the built-in plugins only.
+    pub async fn open_localdisk(registry: &Registry) -> Result<Self, RegistryError> {
+        Self::open(registry, &PluginSet::builtin()).await
     }
 }
 

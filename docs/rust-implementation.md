@@ -26,7 +26,7 @@ See [sources](sources.md) for the assessment's primary-source register.
 The language, one daemon, shared services, SQLite, and the provider-independent
 M1-M7 sequence are fixed by the current plan. One Cargo package held through
 M3-4; the owner accepted a two-package workspace (core plus backend SDK, ADR
-0012 decision D1, 2026-12-10; implemented in M4-0a) and external plugin crates combined by a deployment crate. The exact
+0012 decision D1, 2026-12-10; implemented in M4-0a) and external plugin crates combined by a deployment crate (M7). The exact
 crate versions/features and detailed file format are not selected by this ZIP.
 Do not reopen the language comparison as the next task.
 
@@ -187,16 +187,18 @@ Linux/Windows client compatibility or client-cache durability.
 
 ## 8. Commands after code exists
 
-**These commands run against the current package** (release build not yet part of CI).
-Once the workspace exists (ADR 0012, M4-0a), add `--workspace` to `cargo check`,
-`clippy`, and `test`; at the root of a workspace with a root package, they
-otherwise cover only the root package:
+**These commands run against the workspace** (the core and the backend SDK
+since M4-0a, ADR 0012; release build not yet part of CI). At the root of a
+workspace with a root package, commands without `--workspace` cover only
+the root package:
 
 ```bash
 cargo fmt --all -- --check
-cargo check --locked --all-targets
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings   # the SDK without features
+cargo test --locked --workspace --all-targets
+cargo deny --locked --workspace check
 cargo build --locked --release
 ```
 

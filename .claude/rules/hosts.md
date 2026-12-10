@@ -12,9 +12,10 @@ M1-M7 use localdisk, deterministic faults, and synthetic test plugins only. Real
 probes start at M8 after local acceptance. Do not read live credentials or send
 storage-provider traffic without explicit permission even then.
 
-Read the actual Rust backend trait (`src/hosts/backend.rs`; the SDK crate
-of ADR 0012 once it exists). The removed Python shape is a historical
-reference, not the contract.
+Read the actual Rust backend contract: the SDK crate `backend/src/`
+(`cloude_pool_backend`, ADR 0012; re-exported from `cloude_pool::hosts`).
+Its contract suite (feature `contract`) is the check every backend runs.
+The removed Python shape is a historical reference, not the contract.
 
 Hoster plugins (ADR 0012):
 - Real hosters are build-time Rust plugin crates in external repositories.

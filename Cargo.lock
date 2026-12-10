@@ -311,6 +311,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.23.1",
+ "cloude_pool_backend",
  "futures-util",
  "getrandom 0.4.4",
  "hkdf",
@@ -336,6 +337,14 @@ dependencies = [
  "tower",
  "unicode-normalization",
  "zeroize",
+]
+
+[[package]]
+name = "cloude_pool_backend"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

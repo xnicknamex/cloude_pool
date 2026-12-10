@@ -3,10 +3,15 @@ name = "cloude_pool"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Single-owner pooled cloud filesystem daemon (M1a namespace; M1b local data plane; M2 auth and HTTPS; M3 WebDAV)"
+description = "Single-owner pooled cloud filesystem daemon (M1a namespace; M1b local data plane; M2 auth and HTTPS; M3 WebDAV; M4 hoster plugins)"
 publish = false
 
+# The backend SDK for hoster plugins (ADR 0012, decision D1).
+[workspace]
+members = ["backend"]
+
 [dependencies]
+cloude_pool_backend = { path = "backend", version = "0.1.0" }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form"] }
@@ -36,6 +41,7 @@ unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
 
 [dev-dependencies]
+cloude_pool_backend = { path = "backend", version = "0.1.0", features = ["contract"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 tempfile = "3.27.0"

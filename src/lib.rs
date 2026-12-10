@@ -7,15 +7,19 @@
 //! placement and capacity reservations (`storage::placement`; M1b-3), the
 //! content write/read path (`storage::pool`; M1b-4), and data-key storage
 //! with metadata backup and restore (`keys`, `backup`; M1b-5), owner login,
-//! sessions, and device credentials (`auth`; M2-1), and the HTTPS service
-//! with its authentication boundaries and a minimal device/session page
-//! (`http`; M2-2). There is no WebDAV, full admin UI, rate limiting,
-//! scheduling, mirroring, or provider integration yet.
+//! sessions, and device credentials (`auth`; M2-1), the HTTPS service with
+//! its authentication boundaries, a minimal device/session page, and login
+//! rate limits (`http`; M2), the WebDAV handler (`http::dav`; M3), and the
+//! plugin set and reusable command line (`plugins`, `cli`; M4-0a). The
+//! backend contract is the `cloude_pool_backend` SDK, re-exported from
+//! `hosts`. There is no full admin UI, scheduling, mirroring, or provider
+//! plugin yet.
 
 #![forbid(unsafe_code)]
 
 pub mod auth;
 pub mod backup;
+pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod hosts;
@@ -23,5 +27,6 @@ pub mod http;
 pub mod keys;
 pub mod metadata;
 pub mod namespace;
+pub mod plugins;
 pub mod state;
 pub mod storage;

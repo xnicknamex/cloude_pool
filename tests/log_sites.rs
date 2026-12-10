@@ -2,7 +2,7 @@
 //! reviewed here. The server's only log is that output, so a new print site
 //! fails this test until it is checked to carry no secret (no request
 //! headers, cookies, bodies, passwords, tokens, or key material) and added
-//! below. The CLI's own output (`src/main.rs`) is checked by running the
+//! below. The CLI's own output (`src/cli.rs`, `src/main.rs`) is checked by running the
 //! binary in `tests/auth.rs` and `tests/http_tls.rs`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -57,7 +57,7 @@ fn library_code_writes_output_only_at_reviewed_sites() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if relative == "main.rs" {
+        if relative == "main.rs" || relative == "cli.rs" {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();

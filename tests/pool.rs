@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use cloude_pool::clock::{Clock, FakeClock};
 use cloude_pool::hosts::{
-    AccountId, Backend, Condition, Faults, FaultyBackend, Host, HostId, LocalDiskConfig,
-    ObjectName, Registry,
+    AccountId, Backend, BackendError, Capabilities, Condition, Faults, FaultyBackend, Host, HostId,
+    Limit, LocalDiskConfig, ObjectName, Registry,
 };
 use cloude_pool::namespace::{
     Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, NodePin, VersionState,
@@ -831,6 +831,72 @@ async fn an_ambiguous_upload_that_cannot_be_verified_is_not_counted() {
     );
     assert_eq!(cleanup.unwrap().remaining, 0);
     assert_eq!(w.stored_objects(), 0);
+}
+
+/// ADR 0012 G4: retrying after an ambiguous put that `head` cannot find is
+/// safe only if the backend promises settled absence. A consistent listing
+/// (G5) is not that promise.
+#[tokio::test]
+async fn an_unfound_ambiguous_upload_is_retried_only_under_settled_absence() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open_small().await;
+    let account = w.accounts(host)[1];
+    let mut claims = Capabilities::new(Limit::Finite(256 * MIB));
+    claims.read_after_write = true;
+    claims.consistent_listing = true;
+    w.faults[&account].set_capabilities(Some(claims));
+    w.faults[&account].fail_puts_before_store(1);
+    let (cause, cleanup) = aborted_cause(w.write(&[host], &data(MIB, 19)).await.unwrap_err());
+    let PoolError::NoCompleteHost { failures, .. } = cause else {
+        panic!("{cause:?}")
+    };
+    assert!(
+        failures.iter().any(|f| f.account == account
+            && f.state == ShardState::Planned
+            && matches!(f.error, Some(BackendError::UnknownOutcome))),
+        "{failures:?}"
+    );
+    assert_eq!(cleanup.unwrap().remaining, 0);
+
+    // The same fault with the claims localdisk really makes: retried, stored.
+    w.faults[&account].set_capabilities(None);
+    w.faults[&account].fail_puts_before_store(1);
+    let bytes = data(MIB, 20);
+    let mut body = &bytes[..];
+    let staged = w
+        .pool()
+        .write(&[host], bytes.len() as u64, &mut body)
+        .await
+        .unwrap();
+    assert!(staged.failures.is_empty(), "{:?}", staged.failures);
+    assert!(staged.hosts[0].is_complete());
+}
+
+/// G2: `AlreadyExists` is not "nothing stored". A put that stored its
+/// shard and then reports the object as existing is reconciled by `head`,
+/// verified, and counted, not recorded as absent and leaked.
+#[tokio::test]
+async fn an_upload_reported_as_already_existing_is_reconciled() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open_small().await;
+    let accounts = w.accounts(host).to_vec();
+    w.faults[&accounts[2]].report_existing_after_store(1);
+    let bytes = data(MIB, 21);
+    let mut body = &bytes[..];
+    let staged = w
+        .pool()
+        .write(&[host], bytes.len() as u64, &mut body)
+        .await
+        .unwrap();
+    assert!(staged.failures.is_empty(), "{:?}", staged.failures);
+    assert!(staged.hosts[0].is_complete());
+    w.pool()
+        .commit(staged.version, &p("/e"), CommitPrecondition::Any)
+        .await
+        .unwrap();
+    assert_eq!(w.read_path("/e").await, bytes);
 }
 
 #[tokio::test]

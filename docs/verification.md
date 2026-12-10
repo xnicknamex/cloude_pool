@@ -1,5 +1,160 @@
 # Verification record
 
+## M4-0a - backend SDK and composition (2026-12-10)
+
+**Scope.** ADR 0012 section 18, M4-0a, on the owner's "yes" to starting
+it. The design is in ADR 0012; the differences from its illustrative
+shapes are listed there under "M4-0a as implemented". Committed and
+pushed at the owner's request after these checks.
+
+**Environment:** Arch Linux x86_64, kernel 7.3.7-arch1-1, rustc 1.100.1,
+cargo-deny 0.22.3, cargo-audit 0.23.0.
+
+**Code changed:**
+- **Workspace:** `Cargo.toml` gains `[workspace] members = ["backend"]` and
+  depends on the SDK (with `contract` for tests only). `Cargo.lock` gains
+  only the `cloude_pool_backend` package; no external crate was added.
+- **`backend/` (new), the SDK `cloude_pool_backend`:**
+  - `src/backend.rs`, moved from `src/hosts/backend.rs`:
+    - `ListCursor::new`/`as_str` and public `check_range`/`check_list_limit`
+      (F2);
+    - `#[non_exhaustive]` on `BackendError`, `Capabilities`, and `Quota`,
+      with constructors (F3);
+    - `read_after_write` and `settled_put_absence` (G3, G4);
+    - `put_needs_reconciliation`, and `is_retryable` as an exhaustive
+      match;
+    - `STREAM_BUFFER`, moved from localdisk.
+  - `src/plugin.rs`: `PluginInfo`, `Field`, `FieldKind`, `FieldRole`,
+    `AccountConfig`, `check_fields`, `Settings`, `ValidConfig`,
+    `OpenRequest`, `OpenError`, and `BackendPlugin`.
+  - `src/contract.rs` (feature `contract`): `contract::run`.
+  - `src/lib.rs`: the contract text with G1-G6.
+- **`src/plugins.rs` (new):** `PluginSet` and `check_plugin_id`.
+- **`src/cli.rs`:** moved from `src/main.rs`, with `run(plugins)` and
+  `run_args(plugins, args)`. It refuses a set with id errors before
+  anything else, and `serve` opens accounts through the set.
+  `src/main.rs` is now one call.
+- **`src/hosts/localdisk.rs`:**
+  - claims G3-G5;
+  - an error after the hard link is `UnknownOutcome` (F13), with a
+    `#[cfg(test)]` hook;
+  - `LocalDiskPlugin` and `LOCALDISK`, the built-in plugin.
+- **`src/hosts/faulty.rs`:** `Faults::set_capabilities` and
+  `Faults::report_existing_after_store`.
+- **`src/hosts/registry.rs`:**
+  - `AccountBackend::plugin_id` and `stored_parts`;
+  - `RegistryError::PluginMissing` and `Open`.
+- **`src/storage/pool/mod.rs`:** `BackendSet::open(registry, plugins)`;
+  `open_localdisk` calls it with the built-ins.
+- **`src/storage/pool/write.rs`:** `put_shard` classifies put errors with
+  `put_needs_reconciliation`, and retries an unfound ambiguous put only
+  under `settled_put_absence` (F12).
+- **`src/backup/mod.rs`:** `put_envelope` reads back after any error that
+  needs reconciliation.
+- **CI:** `.github/workflows/rust.yml` runs clippy, test, and deny with
+  `--workspace`, plus clippy on the SDK alone.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` (no features) | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets --all-features -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **359 passed, 0 failed, 33 ignored** (M3-5: 338 and 33). The 21 new tests: 5 SDK unit tests, 2 core unit tests, 7 in `tests/plugins.rs`, 5 more in `tests/backend.rs`, 2 in `tests/pool.rs`. One `src/main.rs` unit-test module moved into the library unchanged. |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok (exit 0) |
+| `cargo audit` | exit 0 (1640 advisories, 252 crates) |
+
+**New tests:**
+- **SDK unit tests** (`backend/src/`):
+  - the classification of every `BackendError` for retry and
+    reconciliation;
+  - the constructors claim no guarantee;
+  - the descriptor checks (canonical values, every error by key, the
+    integer grammar);
+  - the `PluginInfo` and `Field` builders.
+- **`tests/backend.rs`:**
+  - the suite on localdisk, on the fault wrapper (claims pass through),
+    and on the wrapper claiming no guarantee;
+  - localdisk's claims;
+  - the localdisk-only checks: exact usage, listing order and page count;
+  - **twelve broken backends**, each caught by the suite with its own
+    message:
+    - a wrong head length or put reply;
+    - overwriting;
+    - a short body reported as `Io`;
+    - oversized read buffers or sink writes;
+    - lazy delete;
+    - absence reported as an outage;
+    - oversized pages;
+    - false read-after-write;
+    - a false consistent listing;
+    - a dropped put that publishes its partial body;
+  - the suite's preconditions: an empty account, and one fitting a 1 MiB
+    object.
+- **`tests/plugins.rs` (new):**
+  - the built-in set and localdisk's descriptor;
+  - invalid and duplicate ids, including an external plugin taking
+    `localdisk`;
+  - `cli::run_args` refusing an invalid set (exit 2) before touching the
+    state directory, for the default command, `--help`, and `serve`;
+  - localdisk validation;
+  - registry configurations match what validation produces;
+  - an account opened by the plugin passes the suite with its settings;
+  - `open` refusals (layout, unknown or invalid setting, size 0, missing
+    root).
+- **`tests/pool.rs`:**
+  - `an_unfound_ambiguous_upload_is_retried_only_under_settled_absence`
+    (ADR 0012 acceptance: G5 without G4 leaves the shard `planned`);
+  - `an_upload_reported_as_already_existing_is_reconciled`, with the new
+    fault `Faults::report_existing_after_store`.
+- **`src/hosts/localdisk.rs`:** `a_failure_after_publication_is_an_unknown_outcome`
+  (F13).
+- **`src/plugins.rs`:** `the_id_grammar_is_enforced`.
+
+**Existing tests that changed beyond imports:**
+- `tests/placement.rs` builds `Quota` and `Capabilities` with
+  constructors;
+- `tests/backend.rs`'s `contract` function became the SDK suite. Its
+  exact-quota and listing-order checks, which are localdisk properties
+  (F7), moved into a localdisk test;
+- `tests/log_sites.rs` exempts `src/cli.rs`, as it exempted `src/main.rs`.
+
+**Mutation check.** 55 mutants, applied one at a time by a throwaway
+script; each ran focused tests, and every file was restored afterwards:
+- **What was mutated:**
+  - the SDK's error classification, constructors, and list limit;
+  - the descriptor checks;
+  - each check of the contract suite;
+  - `put_shard`'s G2 and G4 conditions;
+  - the backup envelope;
+  - the F13 mapping;
+  - localdisk's claims;
+  - the fault wrapper's claims;
+  - the plugin set and id grammar;
+  - the command line's set check;
+  - localdisk's `validate`, `open`, and `stored_parts`.
+- **First run: 48 killed, 7 survived.** Each survivor was a missing test,
+  not an equivalent mutant:
+  - `get_u64` parsing with Rust's `parse`, which accepts `+5`: an SDK unit
+    test;
+  - the sink-write bound, the G5 claim, and the put-reply length in the
+    suite: three more broken backends;
+  - `put_shard` treating `AlreadyExists` as final: the new pool test;
+  - localdisk `open` accepting `root` as a setting: an open-refusal case;
+  - `open` ignoring `max_objects`: the opened-account test sets it.
+- **Rerun of the seven:** all killed. **Result: 55 of 55 killed.**
+
+**Not run:**
+- CI: the push starts it; its result was not available when this was
+  written, so the Linux and Windows jobs are unconfirmed;
+- M4-0a on Windows;
+- the rclone mount tests (no rclone on this machine; the 29 cases are
+  ignored; `serve` now opens accounts through the plugin set, which the
+  DAV, auth, and TLS binary tests exercise);
+- a deployment crate outside this repository (M7).
+
 ## M3 gate - accepted by the owner (2026-12-10)
 
 The owner accepted the M3 gate as is, after an explanation of each

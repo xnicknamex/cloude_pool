@@ -40,15 +40,13 @@ WebDAV is an own handler over the logical filesystem and lock/commit semantics
 Authenticate all DAV methods. Embed a small admin UI rather than add another
 runtime or frontend service.
 
-Packages:
-- **Now:** one Cargo package (library plus daemon binary).
-- **Accepted, not yet implemented** ([ADR 0012](decisions/0012-hoster-plugins.md),
-  decision D1, 2026-12-10; M4-0a):
-  - the core repository becomes a two-package workspace, `cloude_pool`
-    plus the narrow `cloude_pool_backend` SDK;
-  - hoster plugins are separate crates in external repositories;
-  - an operator-owned deployment crate depends on the core and the
-    selected plugins and produces the one server executable.
+Packages ([ADR 0012](decisions/0012-hoster-plugins.md), decision D1,
+2026-12-10):
+- **Now (M4-0a):** a two-package workspace: `cloude_pool` (library plus
+  daemon binary) and the narrow `cloude_pool_backend` SDK in `backend/`.
+- **Later (M7, M8):** hoster plugins are separate crates in external
+  repositories, and an operator-owned deployment crate depends on the core
+  and the selected plugins and produces the one server executable.
 
 Still one process, with no runtime plugin loading. Library/version selection and integration gates are
 in [Rust implementation](rust-implementation.md); availability is not validation.
@@ -66,15 +64,15 @@ cloude_pool/
   .claude/rules/
   .claude/skills/pool-change/
   docs/
-  Cargo.toml                     # EXISTS: one package, lib + daemon bin; FUTURE (M4-0a): also [workspace] members = ["backend"]
-  backend/                       # FUTURE (M4-0a, ADR 0012): cloude_pool_backend SDK: Backend trait and types, outcome guarantees (section 6.2), plugin descriptor/factory, contract suite
+  Cargo.toml                     # EXISTS: the cloude_pool package (lib + daemon bin) and [workspace] members = ["backend"] (M4-0a)
+  backend/                       # EXISTS (M4-0a, ADR 0012): cloude_pool_backend SDK: Backend trait and types, outcome guarantees G1-G6, plugin descriptor/factory, contract suite (feature `contract`)
   Cargo.lock                     # EXISTS: generated and committed
   rust-toolchain.toml            # EXISTS: Rust 1.100.1
-  .github/workflows/rust.yml     # EXISTS: fmt/Clippy/locked tests, Linux + Windows
+  .github/workflows/rust.yml     # EXISTS: fmt/Clippy/locked tests with --workspace, Linux + Windows
   src/
-    main.rs                      # EXISTS: open/migrate/report; serve; init-keys; restore; init-owner; reset-password; add-local-account (M3-4); FUTURE (M4-0a): only cli::run(PluginSet::builtin())
-    cli.rs                       # FUTURE (M4-0a): the CLI moved from main.rs, taking the compiled plugin set
-    plugins.rs                   # FUTURE (M4-0a/b): PluginSet (id grammar, duplicates, runtime allowlist)
+    main.rs                      # EXISTS: only cli::run(PluginSet::builtin()) (M4-0a)
+    cli.rs                       # EXISTS (M4-0a): the command line (open/migrate/report, serve, init-keys, restore, init-owner, reset-password, add-local-account), taking the compiled plugin set
+    plugins.rs                   # EXISTS (M4-0a): PluginSet (id grammar, duplicates); FUTURE (M4-0b): runtime allowlist
     lib.rs                       # EXISTS: testable application wiring
     config.rs                    # EXISTS: validated local settings, connection limits
     clock.rs                     # EXISTS (M1b-2): system and fake clocks
@@ -85,7 +83,7 @@ cloude_pool/
     namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor
     backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore
     auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
-    hosts/                       # EXISTS (M1b-2): registry, backend trait, localdisk, faults; trait moves to the SDK and localdisk becomes the built-in plugin (M4-0a); providers are external plugins (M8), never modules here
+    hosts/                       # EXISTS (M1b-2): registry, localdisk (the built-in plugin since M4-0a), faults; re-exports the SDK contract; providers are external plugins (M8), never modules here
     storage/
       format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
@@ -155,9 +153,11 @@ transactional validation. Keep crypto and coding separately testable within
 
 ## 4. Account/backend contract
 
-The contract exists (`src/hosts/backend.rs`, ADR 0005). With ADR 0012 it
-becomes the public plugin contract in the SDK crate: unchanged data plane,
-plus a static plugin descriptor and an account factory. Define bounded async check/capabilities, quota, put, ranged get, list, and delete
+The contract exists (ADR 0005) and since M4-0a is the public plugin
+contract in the SDK crate (`backend/src/`, ADR 0012): unchanged data plane,
+the outcome guarantees G1-G6 with G3-G5 as per-account capabilities, a
+static plugin descriptor, an account factory, and a reusable contract
+suite. Define bounded async check/capabilities, quota, put, ranged get, list, and delete
 operations. Specify cancellation/deadline behavior and exact resolved Rust APIs
 before implementation. Stream or stage data; do not copy the removed Python
 prototype's whole-object buffered shape. Support known lengths where a backend requires them.
@@ -179,7 +179,7 @@ core services. No live provider SDKs, OAuth, or credentials before M8.
 Acceptance requirements carried forward from the removed Python prototype
 (its source was absent when removed, so only its documented lessons remain; see
 ADR 0003). Each now has a Rust test against localdisk and the fault wrapper
-(`tests/backend.rs`, M1b-2):
+(`tests/backend.rs`, M1b-2; since M4-0a through the SDK's contract suite):
 
 - A ranged get past the end, or a short object, reports a typed range or
   integrity outcome. It never uses a private EOF convention or returns

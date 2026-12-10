@@ -2,8 +2,10 @@
 
 ## Actual state and selected language
 
-Rust is the owner-selected production language (ADR 0002). Start with one Cargo
-package containing a library and daemon binary; no mixed-language sidecar.
+Rust is the owner-selected production language (ADR 0002). Since M4-0a the
+repository is a two-package workspace: the `cloude_pool` package (library
+and daemon binary) and the backend SDK `cloude_pool_backend` in `backend/`
+(ADR 0012 decision D1); no mixed-language sidecar.
 M1a exists: the Cargo package (`src/config.rs`, `src/state.rs`, `src/metadata.rs`,
 `src/namespace/`; one daemon process per state directory, enforced by a lock), the SQLite migrations, and the persistent namespace with a
 file-version model that has no content storage. Decisions: ADR 0003. M1b-1
@@ -50,17 +52,24 @@ and limits for stalled bodies, stalled downloads (`src/http/stall.rs`), and
 the read-slot wait (ADR 0011 section 5). The M3 gate was accepted by the
 owner on 2026-12-10, with the documented limits (ADR 0011 sections 3-5,
 `docs/access-and-mounting.md` section 6).
-Hoster plugins (ADR 0012; owner decisions 2026-12-09, design proposed, NOT
-implemented):
+Hoster plugins (ADR 0012; owner decisions 2026-12-09):
 - real hosters are build-time Rust plugin crates in external repositories;
 - they implement a backend SDK contract and are combined with the core by a
   deployment crate;
 - adding a hoster changes no core source; the server never fetches or
   builds plugins;
-- next: M4-0a (SDK workspace, `PluginSet`, outcome guarantees) and
-  M4-0b (migration 0008 as a tested no-transaction rebuild, plugin account
-  tables, per-account availability reasons, restart-based activation),
-  then the M4 UI;
+- M4-0a exists (2026-12-10, Linux; committed, CI result pending):
+  - the SDK `backend/` holds the contract (outcome guarantees G1-G6, with
+    G3-G5 as capabilities), the plugin descriptor and factory, and the
+    contract suite (feature `contract`);
+  - `src/plugins.rs` holds `PluginSet` (id grammar, duplicates);
+  - localdisk is the built-in plugin;
+  - the CLI is `src/cli.rs` (`cli::run(plugins)`);
+  - put reconciliation uses settled absence (G4);
+  - localdisk's error after publication is an unknown outcome (F13);
+- next: M4-0b (migration 0008 as a tested no-transaction rebuild, plugin
+  account tables, per-account availability reasons, `--plugins`,
+  restart-based activation), then the M4 UI;
 - owner decisions D1-D6 made 2026-12-10:
   - SDK crate and workspace;
   - SDK by git patch through M7, with publication and license still open;
@@ -78,9 +87,10 @@ Toolchain is pinned in `rust-toolchain.toml`; keep Cargo.lock under version cont
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo deny --locked check      # advisories, licenses, sources (deny.toml)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings  # SDK alone
+cargo test --locked --workspace --all-targets
+cargo deny --locked --workspace check   # advisories, licenses, sources (deny.toml)
 cargo audit                    # optional second RustSec check
 ```
 
@@ -123,8 +133,8 @@ crate names.
 
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
-questions), the verification practice, and the next step (M4-0a, then
-M4-0b and M4).
+questions), the verification practice, and the next step (M4-0b, then
+M4).
 
 ## Read on demand
 

@@ -18,10 +18,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncWrite;
 
-use super::BackendError;
-use super::backend::{
-    Backend, Body, BoxFuture, Capabilities, Limit, ListCursor, ListPage, ObjectName, Quota, Sink,
-    StoredObject, Usage,
+use super::{
+    Backend, BackendError, Body, BoxFuture, Capabilities, Limit, ListCursor, ListPage, ObjectName,
+    Quota, Sink, StoredObject, Usage,
 };
 use crate::clock::Clock;
 
@@ -58,12 +57,15 @@ struct FaultState {
     latency: Duration,
     corrupt_reads: bool,
     lose_put_replies: u32,
+    existing_put_replies: u32,
     fail_puts_before_store: u32,
     hidden: HashSet<ObjectName>,
     /// While `Some`, names put since then are omitted from listings.
     stale_listing: Option<HashSet<ObjectName>>,
     /// While `Some`, every get (name and range) is recorded.
     gets: Option<Vec<(ObjectName, Range<u64>)>>,
+    /// While `Some`, reported instead of the inner backend's capabilities.
+    capabilities: Option<Capabilities>,
 }
 
 /// Shared switchboard for one faulty account. Its mutex guards plain
@@ -98,6 +100,13 @@ impl Faults {
             .retain(|(c, _)| c.kind() != condition.kind());
     }
 
+    /// Reports `capabilities` instead of the inner backend's, or the inner
+    /// backend's again with `None`. Only the claims change, not behavior:
+    /// this models a backend that does not promise what localdisk does.
+    pub fn set_capabilities(&self, capabilities: Option<Capabilities>) {
+        self.lock().capabilities = capabilities;
+    }
+
     /// Delays every operation by `latency` on the clock.
     pub fn set_latency(&self, latency: Duration) {
         self.lock().latency = latency;
@@ -125,6 +134,13 @@ impl Faults {
     }
 
     /// The next `n` puts report an unknown outcome without storing.
+    /// The next `n` puts store their object and then report
+    /// [`BackendError::AlreadyExists`], as a provider client does when its
+    /// own retry of a put that had already succeeded meets the object.
+    pub fn report_existing_after_store(&self, n: u32) {
+        self.lock().existing_put_replies = n;
+    }
+
     pub fn fail_puts_before_store(&self, n: u32) {
         self.lock().fail_puts_before_store = n;
     }
@@ -258,6 +274,10 @@ impl<B: Backend> FaultyBackend<B> {
             state.lose_put_replies -= 1;
             return Err(BackendError::UnknownOutcome);
         }
+        if state.existing_put_replies > 0 {
+            state.existing_put_replies -= 1;
+            return Err(BackendError::AlreadyExists);
+        }
         Ok(stored)
     }
 
@@ -328,21 +348,22 @@ impl<B: Backend> FaultyBackend<B> {
             .any(|(c, _)| c.kind() == Condition::QuotaFull.kind());
         if full {
             // Report the account as exactly full at its current usage.
-            return Ok(Quota {
-                bytes: Usage {
-                    used: quota.bytes.used,
-                    limit: Limit::Finite(quota.bytes.used),
-                },
-                ..quota
-            });
+            let mut full = quota;
+            full.bytes = Usage {
+                used: quota.bytes.used,
+                limit: Limit::Finite(quota.bytes.used),
+            };
+            return Ok(full);
         }
         Ok(quota)
     }
 }
 
 impl<B: Backend> Backend for FaultyBackend<B> {
+    /// The inner backend's claims, unless a test replaced them.
     fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        let replaced = self.faults.lock().capabilities;
+        replaced.unwrap_or_else(|| self.inner.capabilities())
     }
 
     fn check(&self) -> BoxFuture<'_, Result<(), BackendError>> {

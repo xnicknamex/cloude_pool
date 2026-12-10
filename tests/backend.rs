@@ -1,4 +1,5 @@
-//! The storage-account contract, run against every backend, plus localdisk
+//! The SDK's contract suite run against localdisk and the fault wrapper,
+//! backends with deliberate violations that the suite must catch, localdisk
 //! limits, durability, and cancellation, and the deterministic fault wrapper.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -12,10 +13,12 @@ use std::time::Duration;
 
 use cloude_pool::clock::{Clock, FakeClock};
 use cloude_pool::hosts::{
-    Backend, BackendError, Condition, FaultyBackend, Limit, LocalDisk, LocalDiskConfig, ObjectName,
-    STREAM_BUFFER,
+    Backend, BackendError, Body, BoxFuture, Capabilities, Condition, FaultyBackend, Limit,
+    ListCursor, ListPage, LocalDisk, LocalDiskConfig, MAX_LIST_LIMIT, ObjectName, Quota,
+    STREAM_BUFFER, Sink, StoredObject,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use cloude_pool_backend::contract;
+use tokio::io::{AsyncRead, ReadBuf};
 
 fn name(s: &str) -> ObjectName {
     ObjectName::new(s).unwrap()
@@ -25,38 +28,6 @@ fn data(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
         .collect()
-}
-
-/// Body that records the largest read buffer it was offered.
-struct TrackingReader {
-    data: Vec<u8>,
-    pos: usize,
-    max_request: usize,
-}
-
-impl TrackingReader {
-    fn new(data: Vec<u8>) -> Self {
-        Self {
-            data,
-            pos: 0,
-            max_request: 0,
-        }
-    }
-}
-
-impl AsyncRead for TrackingReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.max_request = self.max_request.max(buf.remaining());
-        let n = buf.remaining().min(self.data.len() - self.pos);
-        let start = self.pos;
-        buf.put_slice(&self.data[start..start + n]);
-        self.pos += n;
-        Poll::Ready(Ok(()))
-    }
 }
 
 /// Body that yields some bytes and then never completes.
@@ -95,33 +66,6 @@ impl AsyncRead for UntouchableReader {
     }
 }
 
-/// Sink that records the largest single write.
-#[derive(Default)]
-struct TrackingWriter {
-    out: Vec<u8>,
-    max_write: usize,
-}
-
-impl AsyncWrite for TrackingWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.max_write = self.max_write.max(buf.len());
-        self.out.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 async fn put(b: &dyn Backend, n: &str, bytes: &[u8]) -> Result<(), BackendError> {
     let mut body = bytes;
     b.put(&name(n), bytes.len() as u64, &mut body)
@@ -155,134 +99,6 @@ async fn list_all(b: &dyn Backend, prefix: &str, limit: usize) -> (Vec<String>, 
     }
 }
 
-/// The behavior every backend must provide, on an empty account.
-async fn contract(b: &dyn Backend) {
-    // Exact round trips, including an empty and a multi-buffer object.
-    for (n, len) in [
-        ("empty", 0usize),
-        ("one", 1),
-        ("big", 3 * STREAM_BUFFER + 17),
-    ] {
-        let bytes = data(len, 1);
-        put(b, n, &bytes).await.unwrap();
-        assert_eq!(b.head(&name(n)).await.unwrap().len, len as u64);
-        assert_eq!(get_all(b, n).await.unwrap(), bytes, "{n}");
-    }
-
-    // Ranges are exact or refused.
-    let bytes = data(3 * STREAM_BUFFER + 17, 1);
-    let len = bytes.len() as u64;
-    for range in [0..len, len..len, 0..0, 5..6, 100..70_000, len - 1..len] {
-        assert_eq!(
-            get(b, "big", range.clone()).await.unwrap(),
-            &bytes[range.start as usize..range.end as usize],
-            "{range:?}"
-        );
-    }
-    for range in [0..len + 1, len + 1..len + 1, len..len + 5] {
-        assert!(
-            matches!(
-                get(b, "big", range.clone()).await,
-                Err(BackendError::RangeNotSatisfiable { object_len }) if object_len == len
-            ),
-            "{range:?}"
-        );
-    }
-    #[allow(clippy::reversed_empty_ranges)]
-    let backwards = 6..5;
-    assert!(matches!(
-        get(b, "big", backwards).await,
-        Err(BackendError::InvalidRequest(_))
-    ));
-    assert!(matches!(
-        get(b, "absent", 0..0).await,
-        Err(BackendError::NotFound)
-    ));
-    assert!(matches!(
-        b.head(&name("absent")).await,
-        Err(BackendError::NotFound)
-    ));
-
-    // Objects are immutable.
-    assert!(matches!(
-        put(b, "one", &[9, 9]).await,
-        Err(BackendError::AlreadyExists)
-    ));
-    assert_eq!(get_all(b, "one").await.unwrap(), data(1, 1));
-
-    // Wrong body lengths publish nothing.
-    let mut short: &[u8] = &[1, 2, 3];
-    assert!(matches!(
-        b.put(&name("short"), 4, &mut short).await,
-        Err(BackendError::BodyTooShort {
-            expected: 4,
-            got: 3
-        })
-    ));
-    let mut long: &[u8] = &[1, 2, 3, 4, 5];
-    assert!(matches!(
-        b.put(&name("long"), 4, &mut long).await,
-        Err(BackendError::BodyTooLong { expected: 4 })
-    ));
-    for n in ["short", "long"] {
-        assert!(matches!(
-            b.head(&name(n)).await,
-            Err(BackendError::NotFound)
-        ));
-        put(b, n, &[7; 4]).await.unwrap();
-    }
-
-    // Bounded buffers both ways.
-    let mut body = TrackingReader::new(data(1 << 20, 3));
-    b.put(&name("streamed"), 1 << 20, &mut body).await.unwrap();
-    assert!(body.max_request <= STREAM_BUFFER, "{}", body.max_request);
-    let mut sink = TrackingWriter::default();
-    b.get(&name("streamed"), 0..1 << 20, &mut sink)
-        .await
-        .unwrap();
-    assert!(sink.max_write <= STREAM_BUFFER, "{}", sink.max_write);
-    assert_eq!(sink.out, data(1 << 20, 3));
-
-    // Paged listings.
-    for i in 0..7 {
-        put(b, &format!("list-a-{i}"), &[i]).await.unwrap();
-    }
-    put(b, "list-b-0", &[0]).await.unwrap();
-    let (names, pages) = list_all(b, "list-a-", 3).await;
-    assert_eq!(
-        names,
-        (0..7).map(|i| format!("list-a-{i}")).collect::<Vec<_>>()
-    );
-    assert_eq!(pages, 3);
-    assert_eq!(list_all(b, "list-", 1000).await.0.len(), 8);
-    assert_eq!(list_all(b, "list-b", 1).await.0, ["list-b-0"]);
-    assert!(list_all(b, "nothing", 5).await.0.is_empty());
-    for bad in [0, 1001] {
-        assert!(matches!(
-            b.list("", None, bad).await,
-            Err(BackendError::InvalidRequest(_))
-        ));
-    }
-
-    // Usage follows puts and deletes.
-    let before = b.quota().await.unwrap();
-    put(b, "counted", &[0; 1000]).await.unwrap();
-    let after = b.quota().await.unwrap();
-    assert_eq!(after.bytes.used, before.bytes.used + 1000);
-    assert_eq!(after.objects.used, before.objects.used + 1);
-    b.delete(&name("counted")).await.unwrap();
-    assert_eq!(b.quota().await.unwrap(), before);
-    assert!(matches!(
-        b.head(&name("counted")).await,
-        Err(BackendError::NotFound)
-    ));
-    assert!(matches!(
-        b.delete(&name("counted")).await,
-        Err(BackendError::NotFound)
-    ));
-    b.check().await.unwrap();
-}
-
 async fn local(dir: &tempfile::TempDir) -> LocalDisk {
     LocalDisk::open(LocalDiskConfig::new(dir.path()))
         .await
@@ -292,14 +108,301 @@ async fn local(dir: &tempfile::TempDir) -> LocalDisk {
 #[tokio::test]
 async fn localdisk_meets_the_contract() {
     let dir = tempfile::tempdir().unwrap();
-    contract(&local(&dir).await).await;
+    contract::run(&local(&dir).await).await;
 }
 
 #[tokio::test]
 async fn the_fault_wrapper_without_faults_meets_the_contract() {
     let dir = tempfile::tempdir().unwrap();
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(0));
-    contract(&FaultyBackend::new(local(&dir).await, clock)).await;
+    let faulty = FaultyBackend::new(local(&dir).await, clock);
+    assert_eq!(
+        faulty.capabilities(),
+        faulty.inner().capabilities(),
+        "claims pass through"
+    );
+    contract::run(&faulty).await;
+}
+
+/// The suite's paths for a backend that claims none of G3-G5.
+#[tokio::test]
+async fn a_backend_claiming_no_guarantees_meets_the_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(0));
+    let faulty = FaultyBackend::new(local(&dir).await, clock);
+    faulty
+        .faults()
+        .set_capabilities(Some(Capabilities::new(Limit::Unknown)));
+    assert!(!faulty.capabilities().read_after_write);
+    contract::run(&faulty).await;
+    faulty.faults().set_capabilities(None);
+    assert!(faulty.capabilities().settled_put_absence);
+}
+
+#[tokio::test]
+async fn localdisk_claims_read_after_write_settled_absence_and_consistent_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = LocalDiskConfig::new(dir.path());
+    config.max_object_bytes = Some(600);
+    let caps = LocalDisk::open(config).await.unwrap().capabilities();
+    assert_eq!(caps.max_object_bytes, Limit::Finite(600));
+    assert!(caps.read_after_write && caps.settled_put_absence && caps.consistent_listing);
+    assert_eq!(
+        local(&dir).await.capabilities().max_object_bytes,
+        Limit::Unknown
+    );
+}
+
+/// Localdisk properties beyond the contract: exact usage accounting and
+/// listing order and page sizes.
+#[tokio::test]
+async fn localdisk_counts_usage_exactly_and_lists_in_name_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = local(&dir).await;
+    for i in 0..7 {
+        put(&b, &format!("list-a-{i}"), &[i]).await.unwrap();
+    }
+    put(&b, "list-b-0", &[0]).await.unwrap();
+    let (names, pages) = list_all(&b, "list-a-", 3).await;
+    assert_eq!(
+        names,
+        (0..7).map(|i| format!("list-a-{i}")).collect::<Vec<_>>()
+    );
+    assert_eq!(pages, 3);
+
+    let before = b.quota().await.unwrap();
+    put(&b, "counted", &[0; 1000]).await.unwrap();
+    let after = b.quota().await.unwrap();
+    assert_eq!(after.bytes.used, before.bytes.used + 1000);
+    assert_eq!(after.objects.used, before.objects.used + 1);
+    b.delete(&name("counted")).await.unwrap();
+    assert_eq!(b.quota().await.unwrap(), before);
+}
+
+/// One deliberate contract violation of [`Broken`].
+#[derive(Clone, Copy, Debug)]
+enum Violation {
+    /// `head` reports one byte more than stored.
+    WrongHeadLength,
+    /// `put` replaces an existing object.
+    Overwrites,
+    /// A short body is reported as a generic I/O error (G2 variant lost).
+    ShortBodyAsIo,
+    /// `put` reads the body into one large buffer.
+    LargeReadBuffer,
+    /// `delete` reports success and keeps the object (G6).
+    LazyDelete,
+    /// An absent object is reported as an outage (G1).
+    AbsentAsUnavailable,
+    /// Listing pages hold more than the limit.
+    OversizedPages,
+    /// Claims read-after-write but hides each new object from its first head.
+    FalseReadAfterWrite,
+    /// A body that stalls is published as far as it got.
+    PublishesPartialBody,
+    /// `get` writes a whole range to the sink at once.
+    LargeWrites,
+    /// Claims a consistent listing but omits each new object from the
+    /// first listing after its put.
+    StaleListing,
+    /// `put` replies with one byte less than it stored.
+    WrongPutReply,
+}
+
+/// Localdisk with one contract violation, to show the suite catches it.
+struct Broken {
+    inner: LocalDisk,
+    violation: Violation,
+    unseen: std::sync::Mutex<std::collections::HashSet<String>>,
+    unlisted: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Backend for Broken {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.inner.check()
+    }
+
+    fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
+        self.inner.quota()
+    }
+
+    fn put<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        len: u64,
+        body: Body<'a>,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt;
+            self.unseen.lock().unwrap().insert(name.as_str().to_owned());
+            self.unlisted
+                .lock()
+                .unwrap()
+                .insert(name.as_str().to_owned());
+            match self.violation {
+                Violation::WrongPutReply => {
+                    let mut stored = self.inner.put(name, len, body).await?;
+                    stored.len = stored.len.saturating_sub(1);
+                    Ok(stored)
+                }
+                Violation::Overwrites if self.inner.head(name).await.is_ok() => {
+                    self.inner.delete(name).await?;
+                    self.inner.put(name, len, body).await
+                }
+                Violation::ShortBodyAsIo => match self.inner.put(name, len, body).await {
+                    Err(BackendError::BodyTooShort { .. }) => {
+                        Err(BackendError::Io(io::Error::other("short")))
+                    }
+                    other => other,
+                },
+                Violation::LargeReadBuffer => {
+                    let mut all = vec![0u8; len as usize + 1];
+                    let mut got = 0;
+                    loop {
+                        let n = body
+                            .read(&mut all[got..])
+                            .await
+                            .map_err(BackendError::Stream)?;
+                        if n == 0 {
+                            break;
+                        }
+                        got += n;
+                    }
+                    let mut slice = &all[..got];
+                    self.inner.put(name, len, &mut slice).await
+                }
+                Violation::PublishesPartialBody => {
+                    // Publishes what arrived first, as an upload straight
+                    // to the final name would, and replaces it once the body
+                    // ends: only a dropped put leaves the partial object.
+                    let mut buf = vec![0u8; STREAM_BUFFER];
+                    let n = body.read(&mut buf).await.map_err(BackendError::Stream)?;
+                    let mut first = buf[..n].to_vec();
+                    if n == 0 || n as u64 == len {
+                        let mut head = &first[..];
+                        let mut chained = AsyncReadExt::chain(&mut head, body);
+                        return self.inner.put(name, len, &mut chained).await;
+                    }
+                    let mut part = &first[..];
+                    self.inner.put(name, n as u64, &mut part).await?;
+                    loop {
+                        let n = body.read(&mut buf).await.map_err(BackendError::Stream)?;
+                        if n == 0 {
+                            break;
+                        }
+                        first.extend_from_slice(&buf[..n]);
+                    }
+                    self.inner.delete(name).await?;
+                    let mut all = &first[..];
+                    self.inner.put(name, len, &mut all).await
+                }
+                _ => self.inner.put(name, len, body).await,
+            }
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        range: Range<u64>,
+        sink: Sink<'a>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            if let Violation::LargeWrites = self.violation {
+                use tokio::io::AsyncWriteExt;
+                let mut all = Vec::new();
+                self.inner.get(name, range, &mut all).await?;
+                return sink.write_all(&all).await.map_err(BackendError::Stream);
+            }
+            match (self.violation, self.inner.get(name, range, sink).await) {
+                (Violation::AbsentAsUnavailable, Err(BackendError::NotFound)) => {
+                    Err(BackendError::Unavailable)
+                }
+                (_, other) => other,
+            }
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        name: &'a ObjectName,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        Box::pin(async move {
+            let first = self.unseen.lock().unwrap().remove(name.as_str());
+            match (self.violation, self.inner.head(name).await) {
+                (Violation::WrongHeadLength, Ok(mut found)) => {
+                    found.len += 1;
+                    Ok(found)
+                }
+                (Violation::AbsentAsUnavailable, Err(BackendError::NotFound)) => {
+                    Err(BackendError::Unavailable)
+                }
+                (Violation::FalseReadAfterWrite, Ok(_)) if first => Err(BackendError::NotFound),
+                (_, other) => other,
+            }
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a ListCursor>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ListPage, BackendError>> {
+        let limit = match self.violation {
+            Violation::OversizedPages if limit < MAX_LIST_LIMIT => limit + 1,
+            _ => limit,
+        };
+        Box::pin(async move {
+            let mut page = self.inner.list(prefix, cursor, limit).await?;
+            if let Violation::StaleListing = self.violation {
+                let mut unlisted = self.unlisted.lock().unwrap();
+                page.objects.retain(|o| !unlisted.remove(o.name.as_str()));
+            }
+            Ok(page)
+        })
+    }
+
+    fn delete<'a>(&'a self, name: &'a ObjectName) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            match self.violation {
+                Violation::LazyDelete => self.inner.head(name).await.map(|_| ()),
+                _ => self.inner.delete(name).await,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_suite_catches_each_violation() {
+    for (violation, expected) in [
+        (Violation::WrongHeadLength, "head rt-empty: length"),
+        (Violation::Overwrites, "put over an existing object"),
+        (Violation::ShortBodyAsIo, "put of a short body"),
+        (Violation::LargeReadBuffer, "read buffer"),
+        (Violation::LazyDelete, "head after delete"),
+        (Violation::AbsentAsUnavailable, "get of an absent object"),
+        (Violation::OversizedPages, "exceeds the limit 3"),
+        (Violation::FalseReadAfterWrite, "right after its put"),
+        (Violation::PublishesPartialBody, "head after a dropped put"),
+        (Violation::LargeWrites, "get wrote"),
+        (Violation::StaleListing, "(consistent_listing: true)"),
+        (Violation::WrongPutReply, "reported length"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = Arc::new(Broken {
+            inner: local(&dir).await,
+            violation,
+            unseen: Default::default(),
+            unlisted: Default::default(),
+        });
+        let message = suite_panic(broken).await;
+        assert!(message.contains(expected), "{violation:?}: {message}");
+    }
 }
 
 #[tokio::test]
@@ -720,4 +823,38 @@ async fn stale_listings_and_hidden_objects_are_not_deletion_evidence() {
     assert!(f.backend.inner().head(&name("old")).await.is_ok());
     faults.unhide(&name("old"));
     assert_eq!(get_all(b, "old").await.unwrap(), [1]);
+}
+
+async fn suite_panic(backend: Arc<dyn Backend>) -> String {
+    let run = tokio::spawn(async move { contract::run(backend.as_ref()).await });
+    let Err(error) = run.await else {
+        panic!("the suite passed")
+    };
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_suite_runs_only_on_an_empty_account_that_fits_its_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = local(&dir).await;
+    put(&disk, "someone-elses", &[1]).await.unwrap();
+    let message = suite_panic(Arc::new(disk)).await;
+    assert!(message.contains("needs an empty account"), "{message}");
+    // The object it found was left alone.
+    assert_eq!(
+        get_all(&local(&dir).await, "someone-elses").await.unwrap(),
+        [1]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = LocalDiskConfig::new(dir.path());
+    config.max_object_bytes = Some(contract::LARGEST_OBJECT - 1);
+    let message = suite_panic(Arc::new(LocalDisk::open(config).await.unwrap())).await;
+    assert!(message.contains("needs an account accepting"), "{message}");
+    assert!(list_all(&local(&dir).await, "", 10).await.0.is_empty());
 }

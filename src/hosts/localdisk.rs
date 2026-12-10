@@ -5,7 +5,8 @@
 //! Layout: `<root>/objects/<name>` holds published objects and
 //! `<root>/staging/` holds puts in progress. A put writes and fsyncs a staging
 //! file, then hard-links it into `objects/` (which fails if the name exists, so
-//! nothing is overwritten), then fsyncs the directory on Unix. Staging files of
+//! nothing is overwritten), then fsyncs the directory on Unix. A failure after
+//! the link is an unknown outcome, never "not stored". Staging files of
 //! interrupted puts are removed when the account is opened.
 //!
 //! Byte and object-slot limits are simulation settings. Usage counters are an
@@ -23,14 +24,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use super::BackendError;
-use super::backend::{
-    Backend, Body, BoxFuture, Capabilities, Limit, ListCursor, ListPage, ObjectName, Quota, Sink,
-    StoredObject, Usage, check_list_limit, check_range,
+use std::sync::Arc;
+
+use cloude_pool_backend::{
+    AccountConfig, BackendPlugin, Field, FieldError, FieldKind, FieldRole, OpenError, OpenRequest,
+    PluginInfo, Settings, ValidConfig, check_fields,
 };
 
-/// Streaming buffer size for puts and gets.
-pub const STREAM_BUFFER: usize = 64 * 1024;
+use super::{
+    Backend, BackendError, Body, BoxFuture, Capabilities, Limit, ListCursor, ListPage, ObjectName,
+    Quota, STREAM_BUFFER, Sink, StoredObject, Usage, check_list_limit, check_range,
+};
 
 const OBJECTS_DIR: &str = "objects";
 const STAGING_DIR: &str = "staging";
@@ -65,6 +69,9 @@ pub struct LocalDisk {
     used_bytes: AtomicU64,
     used_objects: AtomicU64,
     next_staging_id: AtomicU64,
+    /// Test hook: the next put fails right after publishing its object.
+    #[cfg(test)]
+    fail_after_publish: std::sync::atomic::AtomicBool,
 }
 
 fn limit(value: Option<u64>) -> Limit {
@@ -179,6 +186,8 @@ impl LocalDisk {
             used_bytes: AtomicU64::new(bytes),
             used_objects: AtomicU64::new(count),
             next_staging_id: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_after_publish: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -235,11 +244,24 @@ impl LocalDisk {
         let _ = fs::remove_file(&staged).await;
         published?;
         reservation.commit();
-        sync_dir(&self.objects).await.map_err(BackendError::Io)?;
+        // The object is published: an error from here on cannot mean that
+        // nothing was stored (G2), so it is an unknown outcome.
+        self.sync_published()
+            .await
+            .map_err(|_| BackendError::UnknownOutcome)?;
         Ok(StoredObject {
             name: name.clone(),
             len,
         })
+    }
+
+    /// Makes the link of a published object durable.
+    async fn sync_published(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_after_publish.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected failure after publication"));
+        }
+        sync_dir(&self.objects).await
     }
 
     async fn write_and_link(
@@ -339,7 +361,7 @@ impl LocalDisk {
         limit: usize,
     ) -> Result<ListPage, BackendError> {
         check_list_limit(limit)?;
-        let after = cursor.map(|c| c.0.as_str());
+        let after = cursor.map(ListCursor::as_str);
         let mut names = Vec::new();
         let mut entries = fs::read_dir(&self.objects)
             .await
@@ -368,7 +390,7 @@ impl LocalDisk {
             }
         }
         let next = match (more, objects.last()) {
-            (true, Some(last)) => Some(ListCursor(last.name.as_str().to_owned())),
+            (true, Some(last)) => Some(ListCursor::new(last.name.as_str())),
             _ => None,
         };
         Ok(ListPage { objects, next })
@@ -384,11 +406,15 @@ impl LocalDisk {
 }
 
 impl Backend for LocalDisk {
+    /// G3, G4, and G5: a put is published by one hard link before it
+    /// returns, an ambiguous put has finished when it returns, and listings
+    /// read the directory.
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            max_object_bytes: limit(self.config.max_object_bytes),
-            consistent_listing: true,
-        }
+        let mut caps = Capabilities::new(limit(self.config.max_object_bytes));
+        caps.read_after_write = true;
+        caps.settled_put_absence = true;
+        caps.consistent_listing = true;
+        caps
     }
 
     fn check(&self) -> BoxFuture<'_, Result<(), BackendError>> {
@@ -406,16 +432,16 @@ impl Backend for LocalDisk {
 
     fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
         Box::pin(async move {
-            Ok(Quota {
-                bytes: Usage {
+            Ok(Quota::new(
+                Usage {
                     used: self.used_bytes.load(Ordering::Acquire),
                     limit: limit(self.config.quota_bytes),
                 },
-                objects: Usage {
+                Usage {
                     used: self.used_objects.load(Ordering::Acquire),
                     limit: limit(self.config.max_objects),
                 },
-            })
+            ))
         })
     }
 
@@ -455,5 +481,186 @@ impl Backend for LocalDisk {
 
     fn delete<'a>(&'a self, name: &'a ObjectName) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(self.delete_inner(name))
+    }
+}
+
+/// The built-in plugin `localdisk`: a local directory as a simulated
+/// account. Its root is the storage identity; the registry keeps its own
+/// checks (canonical, non-overlapping roots outside the state directory)
+/// and its `localdisk_*` columns.
+#[derive(Debug)]
+pub struct LocalDiskPlugin;
+
+/// The one instance of the built-in plugin.
+pub static LOCALDISK: LocalDiskPlugin = LocalDiskPlugin;
+
+/// Every value the registry can store (SQLite integers).
+const MAX_SETTING: u64 = i64::MAX as u64;
+
+static LOCALDISK_FIELDS: [Field; 4] = [
+    Field::new("root", "Folder", FieldKind::LocalPath, FieldRole::Location)
+        .required()
+        .with_help(
+            "An existing absolute directory. No other account's folder may equal, \
+             contain, or lie within it, nor may the state directory.",
+        ),
+    Field::new(
+        "quota_bytes",
+        "Byte quota",
+        FieldKind::Integer {
+            min: 0,
+            max: MAX_SETTING,
+        },
+        FieldRole::Setting,
+    )
+    .with_help("Simulated byte quota; unknown when empty."),
+    Field::new(
+        "max_objects",
+        "Object limit",
+        FieldKind::Integer {
+            min: 0,
+            max: MAX_SETTING,
+        },
+        FieldRole::Setting,
+    )
+    .with_help("Simulated object slots; unknown when empty."),
+    Field::new(
+        "max_object_bytes",
+        "Largest object",
+        FieldKind::Integer {
+            min: 1,
+            max: MAX_SETTING,
+        },
+        FieldRole::Setting,
+    )
+    .with_help("Largest object in bytes; unknown when empty."),
+];
+
+static LOCALDISK_INFO: PluginInfo =
+    PluginInfo::new("localdisk", env!("CARGO_PKG_VERSION"), "Local folder")
+        .with_description("A local directory that simulates a storage account (M1-M7).")
+        .with_failure_domain_hint("local")
+        .with_fields(&LOCALDISK_FIELDS)
+        .with_layout(LOCALDISK_LAYOUT);
+
+/// `<root>/objects/<name>`, the only layout localdisk ever issued.
+const LOCALDISK_LAYOUT: u32 = 1;
+
+impl LocalDiskPlugin {
+    /// The plugin's open request parts for a registry configuration: the
+    /// root as storage identity, the layout, and the limits as settings.
+    pub fn stored_parts(config: &LocalDiskConfig) -> Result<(String, u32, Settings), BackendError> {
+        let root = config
+            .root
+            .to_str()
+            .ok_or(BackendError::InvalidRequest("account root is not UTF-8"))?;
+        let mut settings = Settings::new();
+        for (key, value) in [
+            ("quota_bytes", config.quota_bytes),
+            ("max_objects", config.max_objects),
+            ("max_object_bytes", config.max_object_bytes),
+        ] {
+            if let Some(value) = value {
+                settings = settings.with(key, value.to_string());
+            }
+        }
+        Ok((root.to_owned(), LOCALDISK_LAYOUT, settings))
+    }
+}
+
+impl BackendPlugin for LocalDiskPlugin {
+    fn info(&self) -> &'static PluginInfo {
+        &LOCALDISK_INFO
+    }
+
+    /// The descriptor checks, then the root: canonical, an existing
+    /// directory, and UTF-8, as the registry requires.
+    fn validate(&self, config: &AccountConfig) -> Result<ValidConfig, Vec<FieldError>> {
+        let checked = check_fields(&LOCALDISK_FIELDS, config)?;
+        let root = checked.get("root").unwrap_or_default();
+        let canonical = Path::new(root).canonicalize().map_err(|_| {
+            vec![FieldError::new(
+                "root",
+                "does not exist or is not reachable",
+            )]
+        })?;
+        if !canonical.is_dir() {
+            return Err(vec![FieldError::new("root", "is not a directory")]);
+        }
+        let Some(identity) = canonical.to_str() else {
+            return Err(vec![FieldError::new("root", "is not valid UTF-8")]);
+        };
+        Ok(ValidConfig::new(identity, checked.into_settings()))
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: OpenRequest<'a>,
+    ) -> BoxFuture<'a, Result<Arc<dyn Backend>, OpenError>> {
+        Box::pin(async move {
+            if request.layout != LOCALDISK_LAYOUT {
+                return Err(OpenError::LayoutUnsupported(request.layout));
+            }
+            let settings = request.settings;
+            if let Some((key, _)) = settings.iter().find(|(key, _)| {
+                !LOCALDISK_FIELDS
+                    .iter()
+                    .any(|f| f.key == *key && f.role == FieldRole::Setting)
+            }) {
+                return Err(OpenError::InvalidConfiguration(format!(
+                    "unknown setting {key:?}"
+                )));
+            }
+            let config = LocalDiskConfig {
+                root: PathBuf::from(request.storage_identity),
+                quota_bytes: settings.get_u64("quota_bytes")?,
+                max_objects: settings.get_u64("max_objects")?,
+                max_object_bytes: settings.get_u64("max_object_bytes")?,
+            };
+            if config.max_object_bytes == Some(0) {
+                return Err(OpenError::InvalidConfiguration(
+                    "max_object_bytes is 0".into(),
+                ));
+            }
+            let disk: Arc<dyn Backend> = Arc::new(LocalDisk::open(config).await?);
+            Ok(disk)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// F13: an error after the hard link published the object is an
+    /// unknown outcome, and the object is really there.
+    #[tokio::test]
+    async fn a_failure_after_publication_is_an_unknown_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = LocalDisk::open(LocalDiskConfig::new(dir.path()))
+            .await
+            .unwrap();
+        let name = ObjectName::new("published").unwrap();
+        disk.fail_after_publish.store(true, Ordering::Release);
+        let mut body: &[u8] = &[1, 2, 3];
+        let result = disk.put(&name, 3, &mut body).await;
+        assert!(
+            matches!(result, Err(BackendError::UnknownOutcome)),
+            "{result:?}"
+        );
+        assert_eq!(disk.head(&name).await.unwrap().len, 3);
+        let mut out = Vec::new();
+        disk.get(&name, 0..3, &mut out).await.unwrap();
+        assert_eq!(out, [1, 2, 3]);
+        let quota = disk.quota().await.unwrap();
+        assert_eq!((quota.bytes.used, quota.objects.used), (3, 1));
+
+        // The hook fires once; later puts are unaffected.
+        let mut body: &[u8] = &[4];
+        disk.put(&ObjectName::new("next").unwrap(), 1, &mut body)
+            .await
+            .unwrap();
     }
 }

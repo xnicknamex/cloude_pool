@@ -11,9 +11,10 @@ paths:
 # Rust implementation discipline
 
 Read docs/rust-implementation.md and actual locked crate APIs. Rust is selected;
-one package/library/daemon through M3. ADR 0012 proposes exactly one more
-package, the narrow backend SDK, plus external plugin and deployment crates;
-no workspace of empty crates. Create
+since M4-0a a two-package workspace: the core package (library and daemon)
+and the narrow backend SDK in `backend/` (ADR 0012, decision D1). Plugin and
+deployment crates live outside this repository; no workspace of empty
+crates. Checks take `--workspace`. Create
 and commit the real toolchain pin and lockfile with M1a; never fabricate them.
 Candidate crates are not an already tested compatible set.
 
