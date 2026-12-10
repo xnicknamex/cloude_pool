@@ -1,5 +1,313 @@
 # Verification record
 
+## M3 gate - accepted by the owner (2026-12-10)
+
+The owner accepted the M3 gate as is, after an explanation of each
+criterion and its evidence:
+- M3-1: range reads, time to first byte, bounded read-ahead;
+- M3-3: DAV-1 to DAV-5;
+- M3-4 and M3-5:
+  - rclone on Linux (16 cases) and on Windows 11 with WinFsp against the
+    server in WSL2 (13 cases);
+  - the server suite on Linux and natively on Windows (338 passed each).
+
+**Accepted as documented limits:**
+- Windows applications are not told about refused commits or deletes;
+- refused uploads stay pending in rclone;
+- a revoked device's cache stays readable;
+- the cleanup guard is built for rclone;
+- a slow-drip client can hold a connection;
+- staged uploads of dropped requests are cleaned up only at the next
+  start.
+
+**Not covered:**
+- a mount against a server running on Windows;
+- other WebDAV clients;
+- aarch64;
+- real providers (M8).
+
+**Known loose ends:**
+- one unexplained failure of the Linux lock mount test (not seen in four
+  later runs);
+- the rare rclone hang after an unmount (M3-4).
+
+## M3-5 - the server's tests on Windows (2026-12-10)
+
+**The run (owner).** On the Windows host, from PowerShell in the WSL
+checkout:
+
+```
+cargo test --target x86_64-pc-windows-msvc --target-dir <a Windows folder>
+```
+
+The output was pasted into the session.
+
+**Result:** **338 passed, 0 failed, 4 ignored.** The ignored tests are the
+helper processes of the crash and lock tests and the fixture writer. All
+the M3-5 tests passed:
+- the `StallGuard` and `BodyReader` unit tests and the pin combination;
+- `if_header_etag_conditions_hold_at_commit_too`;
+- the four loopback stall tests;
+- `pinned_delete_and_move_fail_if_the_node_changed_in_between`;
+- `a_pinned_copy_fails_early_or_copies_the_pinned_version`.
+
+`tests/mount.rs` compiles to no tests on Windows, so the 29 mount cases do
+not appear.
+
+**How it differed from the Linux checks:**
+- `--locked` and `--all-targets` were not passed;
+- fmt, clippy, and deny did not run on Windows.
+
+**Windows mount client.** Run by the agent afterwards, from WSL2 as in
+M3-4:
+
+```
+CLOUDE_POOL_RCLONE=... CLOUDE_POOL_RCLONE_WINDOWS=... \
+  cargo test --locked --test mount -- --ignored --test-threads 1 windows::
+```
+
+- **Result: 13 passed** (296 s).
+- **rclone.exe:** the M3-4 copy in
+  `%LOCALAPPDATA%\cloude_pool-test\rclone-v1.76.0\`, file date
+  2026-12-09.
+  - The SHA-256 recorded in M3-4 is the release archive's, so the
+    extracted rclone.exe cannot be checked against it. The file has not
+    changed since the download.
+
+**Still not run:**
+- a mount against a server running on Windows;
+- a Windows counterpart of the idle-mount case.
+
+## M3-5 - atomic DAV preconditions and stall limits (2026-12-10)
+
+**Scope.** The owner approved the plan
+(`docs/plans/m3-5-preconditions-and-timeouts.md`) and its defaults. Design
+and results are in ADR 0011 section 5. Nothing is committed.
+
+**Environment:** WSL2 on Windows, kernel 5.15.167.4-microsoft-standard-WSL2,
+Linux x86_64, rustc 1.100.1, rclone v1.76.0 (the M3-4 download, already
+on disk).
+
+**Code changed:**
+- `src/namespace/mod.rs`: `NodePin`, `delete_checked`, `move_node_checked`,
+  and the pin in `copy_snapshot_in`;
+- `src/storage/pool/copy.rs`: `copy_checked`;
+- `src/http/dav/mod.rs`: pins from `If-Match` and `If`, `DavOptions` limits,
+  408 and the busy 503, the XML body idle limit;
+- `src/http/dav/body.rs`: the idle timer in `BodyReader`;
+- `src/http/stall.rs` (new) and `src/http/server.rs`:
+  `Limits::write_stall`;
+- `Cargo.toml`: tokio's `test-util` feature for tests only. `Cargo.lock`
+  is unchanged and no crate was added.
+- Tests in `tests/namespace.rs`, `tests/pool.rs`, `tests/dav.rs`,
+  `tests/mount.rs`, and unit tests.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --all-targets -- -D warnings` | clean |
+| `cargo test --locked --all-targets` | **338 passed, 0 failed, 33 ignored**. M3-4 had 325 and 32; the 13 new tests are 6 unit tests, 5 DAV tests, 1 namespace test, and 1 pool test; the new ignored test is the mount case. |
+| `cargo deny --locked check` | advisories, bans, licenses, sources ok |
+| `CLOUDE_POOL_RCLONE=... cargo test --locked --test mount -- --ignored --test-threads 2 --skip windows::` | **16 passed**, twice (about 99 s each), the second time on the final code |
+| the new mount case alone | passed (43 s: 40 s idle, then a read and an upload) |
+
+**One unexplained mount failure.**
+- **When:** a first full run without `--skip windows::`.
+- **What failed:** the 13 Windows cases (expected: there is no
+  `CLOUDE_POOL_RCLONE_WINDOWS` here), and one Linux case,
+  `a_lock_from_another_client_holds_uploads_back_until_released`.
+- **Its message** was not captured.
+- **Since then:** it passed twice alone and in both full Linux runs.
+- **Cause:** whether it is load from the failing Windows cases, a flake,
+  or related to M3-5 is not known.
+
+**Mutation checks** (each change was made temporarily and then undone):
+- **Pin checks removed** in `delete_checked` and `copy_snapshot_in`: the
+  namespace and pool pin tests fail.
+- **The PUT `If` pin removed:** the DAV test
+  `if_header_etag_conditions_hold_at_commit_too` fails (a PUT conditional
+  on a stale tag was committed).
+- **Write limit set to 1 h:** `on_the_wire_a_download_nobody_reads_frees_its_slot`
+  fails after 22 s (the slot stays held).
+- **Reads timed at the socket as well:** `on_the_wire_a_long_copy_is_not_cut_off`
+  still passed.
+  - A trace showed a read pending for most of the 1.6 s COPY, and hyper
+    did not poll it again when the timer fired.
+  - So that test documents behavior; it does not detect a read timer.
+  - ADR 0011 section 5 and `src/http/stall.rs` state this.
+
+**Verified elsewhere:**
+- **hyper 1.13.1:** `poll_read_head` starts `header_read_timeout` for
+  each request head, including on a kept-alive connection;
+  `poll_read_keep_alive` → `mid_message_detect_eof` reads during a request.
+- **rclone:** `rclone help flags` gives `--timeout` "IO idle timeout
+  (default 5m0s)".
+
+**Not run:**
+- `cargo audit`;
+- the 13 Windows mount cases (run afterwards: see the section above);
+- CI;
+- a mount against a server on Windows;
+- aarch64.
+
+## Hoster plugin concept, ADR 0012 revision 2 (2026-12-10)
+
+This revision answers an independent review of `src/` and `migrations/`.
+It changed documentation only: no Rust code, migration, dependency,
+`Cargo.lock`, CI, or `deny.toml`. The M3 gate is still the owner's.
+
+**Changed:**
+- ADR 0012, rewritten as revision 2:
+  - findings F10-F14;
+  - outcome guarantees G1-G6;
+  - storage and provider identity;
+  - the migration 0008 procedure and evidence;
+  - account backends at runtime;
+  - the credential lifecycle;
+  - startup recovery;
+  - slices, acceptance criteria, and decisions D5-D6.
+- Notes in ADR 0005 and 0008.
+- Updated: `CLAUDE.md`, `docs/handoff.md`, `docs/roadmap.md` (M4-0a/b,
+  M6), `docs/concept.md`, `docs/failure-handling.md`,
+  `docs/requirements.md` (U14), `docs/architecture.md`,
+  `docs/rust-implementation.md`, `docs/namespace-and-mirrors.md`,
+  `.claude/rules/hosts.md`, and `.claude/rules/rust.md`.
+
+**Review points checked against the code:**
+- **Referencing tables (point 1).**
+  - Foreign keys to `accounts`: `account_capacity`,
+    `capacity_reservations`, `shard_objects`, `backup_accounts`, and
+    `checkpoint_copies`.
+  - `shard_objects_insert_rules` is the only trigger elsewhere that
+    queries `accounts`; there are no views.
+  - `MetadataStore::open` runs `MIGRATOR` on the single writer with
+    `foreign_keys(true)` and closes the writer on error.
+  - In SQLx 0.9.1, `-- no-transaction` skips the migration transaction,
+    and the `_sqlx_migrations` row is inserted after the script
+    (`sqlx-sqlite-0.9.1/src/migrate.rs`).
+- **Static backend set (point 2).** `BackendSet` is filled once and moved
+  into `Pool`; `Backups` takes its own copy. Placement reads `lifecycle`
+  from the database at each write; disabled accounts are opened and read.
+- **Consistency (point 3):**
+  - `put_shard` retries after `head` → `NotFound` only if
+    `consistent_listing`;
+  - every other put error becomes `Absent`;
+  - pool cleanup and backup cleanup treat delete → `NotFound` as removed;
+  - no timeout wraps any backend call in `src/storage` or `src/backup`.
+- **New finding F13.** `LocalDisk::put_inner` fsyncs the directory after
+  the hard link and returns `Io` if that fails, for an object that
+  exists.
+
+**Migration 0008 experiment.**
+- **Setup:**
+  - a temporary integration test, `tests/zz_probe_0008.rs`, created and
+    deleted in this session; the tree has no trace of it;
+  - candidate scripts in the session scratch directory;
+  - the locked SQLx 0.9.1 and the bundled **SQLite 3.54.1**;
+  - the runtime `Migrator` with the writer options of `src/metadata.rs`;
+  - a database built through the library and migrations 0001-0007:
+    - 8 accounts on hosts of 5 and 3, with capacity observations;
+    - a committed 1.5 MB file and a staged file;
+    - a backup account and a checkpoint copy;
+    - an AUTOINCREMENT high-water mark of 13 with maximum id 8.
+
+| Candidate | Result |
+|---|---|
+| Transactional, `PRAGMA foreign_keys = OFF` | `FOREIGN KEY constraint failed`; unchanged; version 8 not recorded |
+| `-- no-transaction`, foreign keys off, trigger kept | `error in trigger shard_objects_insert_rules: no such table: main.accounts`; unchanged |
+| `-- no-transaction` with `legacy_alter_table` | Applied; `seq` 13 → 8 (rejected) |
+| Final procedure with a failing statement after the drop | Failed; unchanged after the writer closed; version 8 not recorded |
+| Final procedure with an orphan `backup_accounts` row | Guard failed (`CHECK constraint failed: violations = 0`); rolled back |
+| Final procedure | Applied (details below) |
+
+Details of the successful run:
+- account rows and child counts (8, 3, 8, 1, 1) identical;
+- `seq` 13 kept;
+- `foreign_key_check` empty, `integrity_check` ok, `foreign_keys` back on;
+- every index and trigger text identical;
+- a second run of the script succeeded with no change;
+- the triggers, foreign keys, and new CHECKs refused:
+  - a shard row on another host's account (host rule);
+  - an account delete and a root change;
+  - a missing host;
+  - `Bad Id`, a single-label id, and a plugin account with a root;
+- a new plugin account got id 14.
+
+Deferred foreign keys (`PRAGMA defer_foreign_keys`) in a normal
+transaction failed at COMMIT with "FOREIGN KEY constraint failed". That
+was checked only with Python's SQLite 3.45.1 on a two-table model.
+
+**Not run:**
+- fmt, clippy, the full test suite, deny, and audit (no code changed; the
+  probe compiled and passed against the unchanged library);
+- the migration through `MetadataStore::open` or the binary;
+- restore from a pre-0008 checkpoint;
+- Windows (all left for M4-0b);
+- no plugin, SDK, or deployment code exists, and no provider was
+  contacted.
+
+## Hoster plugin concept revision, ADR 0012 (2026-12-09)
+
+This is a documentation-only revision on top of `46481b1`. It changed no
+Rust code, migration, storage format, dependency, `Cargo.lock`, CI
+workflow, or `deny.toml`. The M3 gate is still the owner's to accept.
+
+**Changed:**
+- New: ADR 0012.
+- Supersession notes in ADR 0002, 0005, and 0008.
+- Updated: `CLAUDE.md`, `README.md`, `docs/concept.md`,
+  `docs/architecture.md`, `docs/requirements.md` (U11-U14),
+  `docs/roadmap.md` (M4-0a/M4-0b, M4-M9 additions),
+  `docs/rust-implementation.md`, `docs/handoff.md`,
+  `docs/failure-handling.md`, `docs/namespace-and-mirrors.md`,
+  `docs/provider-probe.md`, `docs/access-and-mounting.md`, and
+  `docs/claude-code.md`.
+- Updated Claude files: `.claude/rules/hosts.md`, `.claude/rules/rust.md`,
+  and the `pool-change` skill (`SKILL.md`, `references/provider-work.md`,
+  and evals 6 and 8 plus a new eval 13).
+
+**Outdated statements corrected along the way:**
+- `docs/concept.md` claimed only M1a existed.
+- The README said "there is no network service yet" and suggested an M1b
+  start prompt.
+- `docs/architecture.md` gave its status as of M2-2.
+- `docs/rust-implementation.md` called the Windows TLS build untested and
+  the BSD-3-Clause allowance crate-scoped.
+- `docs/claude-code.md` named M3-2 as the next step.
+- The skill's status said "M1a through M3-1".
+
+Left as is: the `src/lib.rs` doc comment ("There is no WebDAV") is code
+and waits for the next code slice.
+
+**Code read for the design (findings in ADR 0012 section 3):**
+`src/hosts/{backend,registry,localdisk,mod}.rs`, migration 0002 and the
+account references in 0003-0005, `src/storage/pool/{mod,write,read}.rs`,
+`src/backup/{mod,restore}.rs`, `src/main.rs` (serve and add-local-account),
+`src/http/tls.rs`, and `tests/backend.rs`.
+
+**Cargo behavior checked with throwaway crates.** The crates were in the
+session scratch directory, outside the repository, with no third-party
+code. They used the system cargo 1.92.0, not the project's pinned 1.100.1,
+and ran offline or with crates.io replaced by an empty local directory
+source.
+
+| Case | Observed |
+|---|---|
+| Plugin requires SDK `^0.2`, deployment supplies 0.1.3 by `[patch.crates-io]` | Resolution error: `failed to select a version for the requirement zz_pool_sdk = "^0.2"`, naming the plugin |
+| Core and plugin get different SDK copies | `E0277 the trait bound P: Plugin is not satisfied` and `note: there are multiple different versions of crate zz_pool_sdk in the dependency graph` |
+| Unpublished SDK name supplied by `[patch.crates-io]` (path) | Builds and runs; one SDK entry in `Cargo.lock` |
+| Core by `git rev = X` (local `file://` repository) and SDK patched from the same repository and rev | Builds and runs; one SDK entry, source `git+file://...?rev=X` |
+| Plugin dependency not registered, with `#![deny(unused_crate_dependencies)]` | `extern crate zz_plug is unused in crate zz_deploy`: build fails |
+
+**Not run:**
+- `cargo fmt`, `clippy`, `test`, `deny`, and `audit`. No code or
+  dependency changed, so the M3-4 results above still describe the code.
+- The cases above on rustc 1.100.1 or on Windows.
+- Any plugin, SDK crate, migration 0008, or deployment crate: none exists.
+- No external plugin code was downloaded, and no provider was contacted.
+
 ## M3-4 - CI run of `e5ce75f` (2026-12-09)
 
 Reported by the owner from GitHub Actions: the run for `e5ce75f` passed every

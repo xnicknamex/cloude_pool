@@ -1,7 +1,10 @@
 # Provider feasibility and probe - late-stage specification
 
 Status: not implemented. Real adapters, live credentials, cloud uploads, and
-provider experiments begin at **M8, after M7 offline acceptance**. The production
+provider experiments begin at **M8, after M7 offline acceptance**. Real adapters
+are build-time plugin crates in external repositories that implement the SDK
+contract ([ADR 0012](decisions/0012-hoster-plugins.md)); the probe is generic
+core code that runs against any compiled plugin. The production
 probe will be Rust and consume the same account interface as the daemon. Do not
 start by implementing a provider probe or extending the Python reference adapter.
 
@@ -69,6 +72,18 @@ selection, report schema, and exact exit codes are M8 implementation tasks.
 Reports should record adapter/tool versions, account tier, observation date,
 redacted configuration, attempts, transferred bytes, latency, failures, and cleanup
 status. Keep raw reports outside Git and summarize findings in reviewed docs.
+
+## Plugins and the probe
+
+- **Contract suite first.** A provider plugin passes the SDK contract suite
+  against offline HTTP fixtures in its own repository before any live run.
+- **Live runs use the generic probe,** never the contract suite's fixed
+  object names in a shared account.
+- **Every report names the build:** plugin id, plugin version, source
+  revision, SDK version, and core version. Reports are for that build
+  only.
+- **Each build's test plugins are explicitly selected,** never fetched
+  automatically.
 
 ## Experiment sequence
 

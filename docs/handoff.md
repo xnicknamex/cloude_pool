@@ -1,6 +1,8 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-09, after M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
+Updated 2026-12-10, after M3-5 (atomic DAV preconditions, `/dav` stall
+limits; server tests pass on Linux and Windows) and ADR 0012 revision 2 with owner decisions D1-D6
+(documentation only). Before that: M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
 person) who starts on another machine with only this repository. Read it
 after `CLAUDE.md`. Everything here is either recorded elsewhere in the
 repository (with a pointer) or was agreed with the owner in conversation and
@@ -23,13 +25,21 @@ is written down here for the first time.
 | M3-1 row-granular streaming reads | Implemented | ADR 0011 section 1 | same |
 | M3-2 namespace operations, persistent locks | Implemented | ADR 0011 section 2 | same |
 | M3-3 WebDAV handler | Implemented | ADR 0011 section 3 | same |
-| M3-4 rclone mounts, M3 gate | Implemented: 15 Linux and 13 Windows client gate tests; server tests pass on Windows; the M3 gate awaits the owner | ADR 0011 section 4 | same |
+| M3-4 rclone mounts, M3 gate | Implemented: 15 Linux and 13 Windows client gate tests; server tests pass on Windows; **M3 gate accepted by the owner 2026-12-10** | ADR 0011 section 4 | same |
+| M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; not committed | ADR 0011 section 5 | same |
+| Hoster plugin architecture | Owner decisions accepted; design proposed; no code | ADR 0012 | `docs/verification.md` (concept revision) |
+| M4-0a/M4-0b plugin boundary | Not started; ADR 0012 revision 2 (2026-12-10) answers an independent code review | ADR 0012 section 18 | `docs/verification.md` (migration 0008 experiment) |
 | M4-M8 | Not started | - | `docs/roadmap.md` |
 
-State after M3-4: `cargo test --locked --all-targets` gives 325
-passed, 0 failed, 32 ignored (28 of them are the rclone mount tests, run
-with `CLOUDE_POOL_RCLONE` and `CLOUDE_POOL_RCLONE_WINDOWS`: 28 passed); fmt
-and clippy are clean; `cargo deny --locked check` and `cargo audit` pass.
+State after M3-5: `cargo test --locked --all-targets` gives 338
+passed, 0 failed, 33 ignored (29 of them are the rclone mount tests: 16
+Linux cases passed with `CLOUDE_POOL_RCLONE`; the 13 Windows cases need
+`CLOUDE_POOL_RCLONE_WINDOWS` and passed one at a time); fmt and clippy are
+clean; `cargo deny --locked check` passes (audit was not rerun for M3-5;
+no dependency changed). After M3-4 it was 325 passed and 32 ignored, with
+all 28 mount tests passing. On Windows (owner run, 2026-12-10) the suite
+gives 338 passed, 0 failed, 4 ignored; `tests/mount.rs` has no tests when
+built for Windows.
 The full checks ran on Linux x86_64 (WSL2 through M3-1 and again for
 M3-4, Arch Linux for M3-2 and M3-3). The test suite also passed natively
 on Windows 11 x86_64 (owner run, 325 passed). Real clients: rclone v1.76.0
@@ -85,6 +95,32 @@ Recorded in the ADRs (each ADR's status block lists them):
   - `add-local-account` now, before the M4 UI;
   - Windows client tests on this machine's Windows host (WinFsp installed
     by the owner, 2026-12-09).
+- Hoster plugins (2026-12-09, ADR 0012):
+  - build-time plugins, explicitly installed and built;
+  - plugins are selected individually, not as repository catalogs, and
+    may come from multiple independent sources;
+  - all plugins are Rust;
+  - real hosters live outside this repository, and a new hoster needs no
+    core change;
+  - the server never fetches or builds plugins and needs no compiler; at
+    runtime it only enables compiled plugins;
+  - no dynamic libraries, WebAssembly, IPC, catalogs, or auto-discovery.
+
+  - Decisions D1-D6 (owner, 2026-12-10; ADR 0012 section 20):
+    - D1: a dedicated SDK crate; two-package workspace (amends ADR 0002).
+    - D2: SDK supplied by git with `[patch.crates-io]` through M7.
+      Publication (crates.io or a public repository) and its license are
+      still open, to decide before the first third-party plugin.
+    - D3: provider secrets encrypted in the metadata database, carried by
+      checkpoints; backup-destination credentials come from the operator
+      at restore.
+    - D4: every compiled plugin enabled by default; `--plugins` restricts.
+    - D5: new accounts and settings take effect at restart **only until
+      M6**. The M6 shared registry applies them, credential changes, and
+      reconnection while running. Changing the compiled plugins (rebuild)
+      or `--plugins` (restart) always needs a restart, by design.
+    - D6: one pool account per provider account, pool-wide; no placement
+      before the provider identity is confirmed.
 - rclone for the M3 mount tests may be downloaded from the official release
   (rclone.org or its GitHub releases) into a user-local folder, after
   verifying the published SHA-256, and used only against loopback with local
@@ -92,7 +128,9 @@ Recorded in the ADRs (each ADR's status block lists them):
   2026-12-09). It is the only standing download authorization.
 
 Standing constraints from `CLAUDE.md` apply in full: no live secrets, no
-provider traffic or real provider code before M8, no third-party skills, no
+provider traffic or real provider code before M8 (and then only in external
+plugin repositories), no downloading of external plugin code without
+authorization, no third-party skills, no
 push, no deletion of remote data, synthetic data and temporary folders only.
 
 ## 3. How the owner works with the agent
@@ -224,9 +262,9 @@ data. What a new machine needs:
    the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
    its WSL path.
 7. **Check the machine** with the full gate from section 4. Expected after
-   M3-4: fmt and clippy clean, 325 passed, 0 failed, 32 ignored;
-   deny and audit pass; with rclone, the 28 mount tests pass (15 without
-   the Windows ones). A different count means something differs; find out what
+   M3-5: fmt and clippy clean, 338 passed, 0 failed, 33 ignored;
+   deny and audit pass; with rclone, the 29 mount tests pass (16 without
+   the Windows ones, which `--skip windows::` leaves out). A different count means something differs; find out what
    before building on it.
 8. **Claude Code:** start it in the repository root. `CLAUDE.md`, this
    handoff, `.claude/rules/`, and the `/pool-change` skill are in the
@@ -237,23 +275,45 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: the owner's M3 gate decision, then M4
+## 6. Next step: M4-0a, then M4-0b and M4
 
 M3-4 is implemented (ADR 0011 section 4): Linux and Windows clients pass
-their gate tests, and the server's tests pass on Windows. Remaining:
-- **The M3 gate** in `docs/roadmap.md` needs the owner's acceptance of the
-  client results and their documented limits (`docs/access-and-mounting.md`
-  section 6). Not yet tested: a mount against a server running on Windows.
+their gate tests, and the server's tests pass on Windows. M3-5 (ADR 0011
+section 5) closed two open points; its server tests pass on Linux and
+natively on Windows, and both mount clients pass.
+
+The owner accepted the M3 gate on 2026-12-10, including the documented
+limits (ADR 0011 sections 3-5, `docs/access-and-mounting.md` section 6).
+Not covered: a mount against a server running on Windows, other WebDAV
+clients, aarch64.
+
+Remaining:
 - **CI:** green for `e5ce75f` on Linux and Windows. Commit and push when
   the owner asks and have the owner check the result (`gh` is not
   installed here). `tests/mount.rs` needs rclone, so CI does not run its
   mount tests.
-- Then M4 (admin UI), per `docs/roadmap.md`.
+- **ADR 0012 decisions D1-D6** were decided (section 2 above). Only the
+  SDK publication and license (part of D2) remain, and they are not
+  needed before M7.
+- Then **M4-0a**:
+  - SDK workspace, plugin descriptor and `PluginSet`, CLI in the library,
+    reusable contract suite;
+  - the outcome guarantees split out of `consistent_listing`;
+  - the localdisk error-after-publication fix.
+- Then **M4-0b**:
+  - migration 0008, the tested no-transaction rebuild with the
+    `account_storage` and `account_settings` tables;
+  - per-account availability with reasons;
+  - `--plugins` and `cloude_pool plugins`;
+  - restart-based activation.
+- Then M4 (admin UI, including plugin-aware host and
+  account pages), per `docs/roadmap.md`.
 
-Open points (ADR 0011 sections 3-4):
-- no body or idle timeout on `/dav`;
-- `If-Match` on DELETE/MOVE/COPY is checked before the operation, not
-  inside its transaction;
+Open points (ADR 0011 sections 3-5):
+- a client that sends a little within every idle limit holds a
+  connection (it needs a device credential);
+- tagged `If` conditions on a resource other than the request URI are
+  checked just before the operation;
 - staged uploads of dropped handlers are reconciled only at the next start;
 - pending uploads that the server refuses (reserved names, read-only or
   revoked devices) stay pending in rclone forever, visible only in its log;

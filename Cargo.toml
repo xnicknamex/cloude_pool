@@ -39,6 +39,8 @@ zeroize = "1.9.2"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 tempfile = "3.27.0"
+# Paused time for timeout tests; the same tokio, no new crate.
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

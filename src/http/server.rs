@@ -1,5 +1,5 @@
-//! The TLS accept loop: bounded connections, handshake and header
-//! deadlines, HTTP/1.1, and a graceful drain on shutdown.
+//! The TLS accept loop: bounded connections, handshake, header, and
+//! stalled-write deadlines, HTTP/1.1, and a graceful drain on shutdown.
 //!
 //! When `max_connections` are open the loop stops accepting, so further
 //! clients wait in the kernel backlog instead of consuming memory. Every
@@ -23,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 use super::ClientAddr;
+use super::stall::StallGuard;
 
 /// Resource bounds of the listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,10 @@ pub struct Limits {
     pub header_timeout: Duration,
     /// Shutdown waits this long for open requests before aborting them.
     pub drain_timeout: Duration,
+    /// A write the client does not read for this long ends the connection
+    /// (stall.rs): a download whose client stopped reading frees its
+    /// connection and its read slot.
+    pub write_stall: Duration,
 }
 
 impl Default for Limits {
@@ -45,6 +50,7 @@ impl Default for Limits {
             handshake_timeout: Duration::from_secs(10),
             header_timeout: Duration::from_secs(30),
             drain_timeout: Duration::from_secs(10),
+            write_stall: Duration::from_secs(120),
         }
     }
 }
@@ -126,6 +132,7 @@ async fn connection(
     _permit: OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
+    let stream = StallGuard::new(stream, limits.write_stall);
     let tls = tokio::select! {
         biased;
         _ = stopped.wait_for(|stop| *stop) => return,

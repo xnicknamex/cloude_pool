@@ -7,8 +7,8 @@ mod common;
 
 use cloude_pool::namespace::CommitPrecondition;
 use cloude_pool::namespace::{
-    DeleteSummary, ListCursor, MAX_LIST_LIMIT, MoveMode, NamespaceError, NamespacePath, NodeId,
-    NodeKind, PathError, VersionState,
+    Actor, DeleteSummary, ListCursor, MAX_LIST_LIMIT, MoveMode, NamespaceError, NamespacePath,
+    NodeId, NodeKind, NodePin, PathError, VersionState,
 };
 use common::{TestPool, names, p, put_file};
 
@@ -688,4 +688,89 @@ async fn writes_must_spell_existing_names_as_stored() {
     );
     t.ns.delete(&p("/other")).await.unwrap();
     assert_eq!(names(&t.ns, "/").await, ["Docs", "Readme.md"]);
+}
+
+// ---------------------------------------------------------------- node pins
+
+/// A pinned delete or move fails, changing nothing, once the node it was
+/// pinned to is no longer at the path with the same current version: a
+/// newer commit, or another node put there. Without a pin, or with a pin
+/// that still holds, it acts as before.
+#[tokio::test]
+async fn pinned_delete_and_move_fail_if_the_node_changed_in_between() {
+    let t = TestPool::new().await;
+    let system = Actor::system();
+    let precondition_failed = |r: Result<(), NamespaceError>, path: &str| match r {
+        Err(NamespaceError::PreconditionFailed { path: at, .. }) => assert_eq!(at, p(path)),
+        other => panic!("expected PreconditionFailed at {path}, got {other:?}"),
+    };
+
+    // A newer version was committed after the pin was taken.
+    let seen = put_file(&t.ns, "/f", 1).await;
+    let pin = NodePin::of(&seen);
+    let newer = put_file(&t.ns, "/f", 2).await;
+    precondition_failed(
+        t.ns.delete_checked(&p("/f"), Some(pin), &system)
+            .await
+            .map(|_| ()),
+        "/f",
+    );
+    precondition_failed(
+        t.ns.move_node_checked(&p("/f"), &p("/g"), MoveMode::NoReplace, Some(pin), &system)
+            .await
+            .map(|_| ()),
+        "/f",
+    );
+    let still = t.ns.stat(&p("/f")).await.unwrap();
+    assert_eq!(
+        (still.id, still.current_version),
+        (newer.id, newer.current_version)
+    );
+    assert!(matches!(
+        t.ns.stat(&p("/g")).await,
+        Err(NamespaceError::NotFound(_))
+    ));
+
+    // Another node was put at the path: a directory, then a new file.
+    let dir = t.ns.create_dir(&p("/d")).await.unwrap();
+    let dir_pin = NodePin::of(&dir);
+    assert_eq!(dir_pin.version, None);
+    t.ns.delete(&p("/d")).await.unwrap();
+    t.ns.create_dir(&p("/d")).await.unwrap();
+    precondition_failed(
+        t.ns.delete_checked(&p("/d"), Some(dir_pin), &system)
+            .await
+            .map(|_| ()),
+        "/d",
+    );
+    let old_file = NodePin::of(&still);
+    t.ns.delete(&p("/f")).await.unwrap();
+    put_file(&t.ns, "/f", 3).await;
+    precondition_failed(
+        t.ns.delete_checked(&p("/f"), Some(old_file), &system)
+            .await
+            .map(|_| ()),
+        "/f",
+    );
+    assert_eq!(names(&t.ns, "/").await, ["d", "f"]);
+
+    // A pin that still holds, and no pin, behave as before.
+    let current = NodePin::of(&t.ns.stat(&p("/f")).await.unwrap());
+    let moved =
+        t.ns.move_node_checked(
+            &p("/f"),
+            &p("/g"),
+            MoveMode::NoReplace,
+            Some(current),
+            &system,
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.id, current.node);
+    let dir_now = NodePin::of(&t.ns.stat(&p("/d")).await.unwrap());
+    t.ns.delete_checked(&p("/d"), Some(dir_now), &system)
+        .await
+        .unwrap();
+    t.ns.delete_checked(&p("/g"), None, &system).await.unwrap();
+    assert!(names(&t.ns, "/").await.is_empty());
 }

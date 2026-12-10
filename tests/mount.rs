@@ -1166,6 +1166,40 @@ async fn two_clients_see_each_other_and_concurrent_writes_keep_one_version() {
     check.unmount().await;
 }
 
+/// The server closes kept-alive connections that stay idle for its header
+/// timeout (30 s). A mount that was idle for longer reconnects: a read of
+/// content it never fetched and a new upload both work (M3-5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs FUSE and CLOUDE_POOL_RCLONE"]
+async fn after_an_idle_period_longer_than_the_header_timeout_the_mount_works() {
+    let server = Server::start().await;
+    let (_, password) = server.device("laptop", Capability::ReadWrite).await;
+    let earlier = "written before the mount";
+    let (status, _, _) = server
+        .request(&password, "PUT", "/dav/earlier.txt", &[], earlier)
+        .await;
+    assert_eq!(status, 201);
+    let mount = Mount::start(&server, &password, &recommended()).await;
+    fs(write(mount.path().join("a.txt"), b"first"))
+        .await
+        .unwrap();
+    committed(&server, "/a.txt", 5, 30).await;
+
+    // Longer than the header timeout: every connection rclone kept is gone.
+    let idle = cloude_pool::http::server::Limits::default().header_timeout;
+    tokio::time::sleep(idle + Duration::from_secs(10)).await;
+
+    assert_eq!(
+        fs(read(mount.path().join("earlier.txt"))).await.unwrap(),
+        earlier.as_bytes()
+    );
+    fs(write(mount.path().join("a.txt"), b"second, longer"))
+        .await
+        .unwrap();
+    committed(&server, "/a.txt", 14, 30).await;
+    mount.unmount().await;
+}
+
 /// Another credential's lock holds rclone's upload back (423) without
 /// touching the file, also across a server restart; once unlocked, rclone's
 /// retry commits it.

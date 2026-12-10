@@ -1,6 +1,9 @@
 # Rust architecture and target layout
 
-Status: target design; M1a, M1b, M2-1, and M2-2 implemented. Rust is accepted in
+Status: target design; M1a, M1b, M2, and M3 (M3-1 to M3-5) implemented; the
+M3 gate was accepted by the owner on 2026-12-10. The hoster plugin architecture of
+[ADR 0012](decisions/0012-hoster-plugins.md) is proposed, not implemented.
+Rust is accepted in
 [ADR 0002](decisions/0002-language.md). The Cargo package, metadata store, and
 namespace exist (see [ADR 0003](decisions/0003-namespace-foundation.md)), as does
 the pure storage format (see [ADR 0004](decisions/0004-storage-format.md)), and
@@ -13,8 +16,9 @@ storage with metadata backup/restore (see
 [ADR 0008](decisions/0008-keys-and-backups.md)), and the auth core (see
 [ADR 0009](decisions/0009-owner-auth-and-devices.md)), and the HTTPS service
 with its authentication boundaries (see
-[ADR 0010](decisions/0010-https-service.md)); everything else below
-is planned. Create modules with their first working behavior and
+[ADR 0010](decisions/0010-https-service.md)), and the WebDAV handler with
+persistent locks (see [ADR 0011](decisions/0011-webdav-and-mounts.md));
+everything else below is planned. Create modules with their first working behavior and
 tests, not as an empty scaffold.
 
 ## Contents
@@ -29,12 +33,24 @@ tests, not as an empty scaffold.
 
 ## 1. One daemon and one state store
 
-Use one Cargo package containing a library and daemon binary, one SQLite database,
+Run one daemon process with one SQLite database,
 a bounded persistent job runner, and one HTTP service on Tokio + Axum/Tower.
 WebDAV is an own handler over the logical filesystem and lock/commit semantics
 (owner decision, ADR 0011; dav-server was evaluated and not chosen).
 Authenticate all DAV methods. Embed a small admin UI rather than add another
-runtime or frontend service. Library/version selection and integration gates are
+runtime or frontend service.
+
+Packages:
+- **Now:** one Cargo package (library plus daemon binary).
+- **Accepted, not yet implemented** ([ADR 0012](decisions/0012-hoster-plugins.md),
+  decision D1, 2026-12-10; M4-0a):
+  - the core repository becomes a two-package workspace, `cloude_pool`
+    plus the narrow `cloude_pool_backend` SDK;
+  - hoster plugins are separate crates in external repositories;
+  - an operator-owned deployment crate depends on the core and the
+    selected plugins and produces the one server executable.
+
+Still one process, with no runtime plugin loading. Library/version selection and integration gates are
 in [Rust implementation](rust-implementation.md); availability is not validation.
 
 ## 2. Target layout
@@ -50,12 +66,15 @@ cloude_pool/
   .claude/rules/
   .claude/skills/pool-change/
   docs/
-  Cargo.toml                     # EXISTS: one package, lib + daemon bin
+  Cargo.toml                     # EXISTS: one package, lib + daemon bin; FUTURE (M4-0a): also [workspace] members = ["backend"]
+  backend/                       # FUTURE (M4-0a, ADR 0012): cloude_pool_backend SDK: Backend trait and types, outcome guarantees (section 6.2), plugin descriptor/factory, contract suite
   Cargo.lock                     # EXISTS: generated and committed
   rust-toolchain.toml            # EXISTS: Rust 1.100.1
   .github/workflows/rust.yml     # EXISTS: fmt/Clippy/locked tests, Linux + Windows
   src/
-    main.rs                      # EXISTS: open/migrate/report; serve; init-keys; restore; init-owner; reset-password; add-local-account (M3-4)
+    main.rs                      # EXISTS: open/migrate/report; serve; init-keys; restore; init-owner; reset-password; add-local-account (M3-4); FUTURE (M4-0a): only cli::run(PluginSet::builtin())
+    cli.rs                       # FUTURE (M4-0a): the CLI moved from main.rs, taking the compiled plugin set
+    plugins.rs                   # FUTURE (M4-0a/b): PluginSet (id grammar, duplicates, runtime allowlist)
     lib.rs                       # EXISTS: testable application wiring
     config.rs                    # EXISTS: validated local settings, connection limits
     clock.rs                     # EXISTS (M1b-2): system and fake clocks
@@ -66,11 +85,11 @@ cloude_pool/
     namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor
     backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore
     auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
-    hosts/                       # EXISTS (M1b-2): registry, backend trait, localdisk, faults; providers M8
+    hosts/                       # EXISTS (M1b-2): registry, backend trait, localdisk, faults; trait moves to the SDK and localdisk becomes the built-in plugin (M4-0a); providers are external plugins (M8), never modules here
     storage/
       format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
-      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); repair M6
+      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); repair M6; BackendSet stays static per run until M6, then a shared account-backend registry (ADR 0012 section 12)
     mirrors/                     # inheritance, desired targets, safe retirement
     jobs/                        # persistent intent, leases, bounded workers
     health/                      # separate account conditions and retry decisions
@@ -85,9 +104,9 @@ cloude_pool/
       html.rs                    # EXISTS: escaping, page shell
       dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
         failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
-    probe/                       # FUTURE M8: owned, bounded runs on backend trait
+    probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
   web/                           # FUTURE: embedded templates/static assets
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql; FUTURE (M4-0b): 0008 accounts rebuild + account_storage/account_settings (ADR 0012 section 11)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set
@@ -110,9 +129,18 @@ mirrors -> metadata + storage::placement + durable job intent
 jobs -> storage::pool + mirrors + metadata
 storage::pool -> format + placement + metadata + hosts trait
 health -> hosts trait + metadata
-host adapter -> domain/backend types + its local I/O or future provider client
+localdisk (built in) -> SDK + its local I/O
 probe -> hosts trait                                  # M8 only
+
+# Proposed with ADR 0012 (not implemented):
+cloude_pool_backend (SDK) -> tokio io-util, thiserror  # nothing of ours
+cloude_pool (core)        -> SDK; re-exports it from hosts
+external plugin crate     -> SDK + its own provider client; never core, never other plugins
+deployment crate          -> core + selected plugins; registers them in main.rs
 ```
+
+No provider names, Cargo features per provider, or matches on plugin ids
+in the core. The registry stores the plugin id as data.
 
 Admin and DAV must call the same rename, commit, file deletion, and mirror
 retirement services. Keep provider names, paths, SQL, and HTTP codes out of the
@@ -127,7 +155,9 @@ transactional validation. Keep crypto and coding separately testable within
 
 ## 4. Account/backend contract
 
-Define bounded async check/capabilities, quota, put, ranged get, list, and delete
+The contract exists (`src/hosts/backend.rs`, ADR 0005). With ADR 0012 it
+becomes the public plugin contract in the SDK crate: unchanged data plane,
+plus a static plugin descriptor and an account factory. Define bounded async check/capabilities, quota, put, ranged get, list, and delete
 operations. Specify cancellation/deadline behavior and exact resolved Rust APIs
 before implementation. Stream or stage data; do not copy the removed Python
 prototype's whole-object buffered shape. Support known lengths where a backend requires them.
@@ -217,6 +247,14 @@ outcomes, and fsync/rename behavior on supported platforms.
 At M1a pin a supported toolchain, create the actual Cargo package and lockfile,
 and check native requirements/target support. A single executable is a deployment
 goal, not a promise of pure-Rust dependencies or universal static linking.
+
+With external plugins:
+- The deployment crate, its `Cargo.lock`, and its `deny.toml` are the
+  release unit. The build runs on a build machine; the server needs no Rust
+  toolchain and never fetches or builds plugins.
+- Reproducibility means locked dependency resolution and archived sources,
+  not bit-identical binaries.
+- See [ADR 0012](decisions/0012-hoster-plugins.md) section 9.
 
 Add formatting, Clippy, locked builds/tests, and Linux/Windows CI with code.
 Review advisories/licenses and the actual dependency APIs. Add format/path

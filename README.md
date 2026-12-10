@@ -65,6 +65,16 @@ UI, mirroring, and cloud adapters are not implemented. Planned filenames and API
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 
+**Hoster plugins (designed, not implemented).** Real cloud hosters will be
+build-time Rust plugins from external repositories:
+- the operator selects them individually and compiles them into the server
+  with a small deployment crate;
+- adding a hoster changes no core source;
+- the server never downloads or builds plugins.
+
+See [ADR 0012](docs/decisions/0012-hoster-plugins.md). Today localdisk is the
+only backend.
+
 The earlier Python adapter prototype has been removed at the owner's request
 (its directory was already empty when inspected). CI runs Rust checks only.
 
@@ -73,8 +83,9 @@ The earlier Python adapter prototype has been removed at the owner's request
 Build and test the whole provider-independent product against local simulated
 hosts first: namespace and durable storage, authentication, browser administration,
 mounting, mirroring, account outages, recovery, and performance/resource limits.
-**Real provider adapters, live credentials, cloud uploads, and live probes start
-only at M8, after the M7 local acceptance gate.** External dependency downloads
+**Real provider plugins, live credentials, cloud uploads, and live probes start
+only at M8, after the M7 local acceptance gate,** and real provider plugins are
+built in separate repositories. External dependency downloads
 are development tooling, not permission to contact storage providers.
 
 Hosts can have different numbers of accounts. Mirror placement is evaluated per
@@ -96,6 +107,14 @@ existing 3+2 / small-file 1+2 intent remains a proposed fixed-layout default.
 - [M1a namespace foundation decisions](docs/decisions/0003-namespace-foundation.md)
 - [Storage format v1](docs/decisions/0004-storage-format.md)
 - [Accounts and backends](docs/decisions/0005-accounts-and-backends.md)
+- [Hoster plugins (proposed design)](docs/decisions/0012-hoster-plugins.md)
+- Later decisions: [placement](docs/decisions/0006-placement-and-reservations.md),
+  [write/read path](docs/decisions/0007-write-read-path.md),
+  [keys and backups](docs/decisions/0008-keys-and-backups.md),
+  [owner auth and devices](docs/decisions/0009-owner-auth-and-devices.md),
+  [HTTPS service](docs/decisions/0010-https-service.md),
+  [WebDAV and mounts](docs/decisions/0011-webdav-and-mounts.md)
+- [Handoff: current state and next step](docs/handoff.md)
 - [Late-stage provider probe](docs/provider-probe.md)
 - [Claude Code setup](docs/claude-code.md)
 - [Change record](docs/review.md), [sources](docs/sources.md), and
@@ -106,14 +125,11 @@ existing 3+2 / small-file 1+2 intent remains a proposed fixed-layout default.
 Open this repository root in Claude Code and use:
 
 ```text
-/pool-change plan M1b: format and local data plane.
-Read docs/requirements.md, the M1b section of docs/roadmap.md, ADR 0001,
-ADR 0003, and docs/rust-implementation.md sections 4-6.
-Build on the existing src/metadata.rs and src/namespace/ (staged/committed
-file versions). Resolve the storage-format decisions before coding.
-Use temporary local data and localdisk accounts only. No real providers.
-State what exists and what this slice would implement before changing code.
+Read docs/handoff.md, then: /pool-change plan the next step.
 ```
+
+`docs/handoff.md` names the current state and the next slice (M4-0a, then
+M4-0b and M4).
 
 The root `CLAUDE.md` is standalone. Scoped rules and the complete project skill
 are under `.claude/`. Detailed designs are read on demand, not imported into
@@ -131,9 +147,11 @@ cargo run -- --state-dir /absolute/path/to/existing/state-dir \
   [--read-connections 4]
 ```
 
-The binary takes the exclusive state-directory lock (a second process on the
-same directory is refused), opens and migrates the metadata database, prints
-the linked SQLite and schema versions, and exits; there is no network service yet. Results
+Without a subcommand, the binary takes the exclusive state-directory lock (a
+second process on the same directory is refused), opens and migrates the
+metadata database, prints the linked SQLite and schema versions, and exits.
+`serve` runs the HTTPS service; `--help` lists the commands. `cargo deny
+--locked check` and `cargo audit` are part of the full gate (`CLAUDE.md`). Results
 actually obtained are recorded in [verification](docs/verification.md). Never
 claim a mount, authentication, or recovery test passed because its acceptance
 criteria are written down.

@@ -25,6 +25,11 @@ Use one owner identity, not multi-user registration or a tenant/ACL platform.
 The owner can have multiple logged-in browser sessions and named mount devices.
 Three credential families are distinct: owner login/session, mount credentials,
 and cloud-provider account credentials. Data encryption keys are separate again.
+Provider credentials belong to accounts of build-time hoster plugins
+([ADR 0012](decisions/0012-hoster-plugins.md)). They are stored encrypted in the
+metadata database under a key derived from the data key (decision D3). The
+plugin gets a handle for its own account only. A plugin receives only its own account's configuration. This is a
+dependency boundary, not process isolation.
 
 | Surface | Required identity | Allowed actions |
 |---|---|---|
@@ -220,6 +225,16 @@ Why these options, as tested in M3-4:
   look-alikes and shown as typed; without it such files stay pending
   forever. Windows device names (`CON`, `NUL`, ...) cannot be encoded and
   are always refused.
+- Server limits a client meets (M3-5, ADR 0011 section 5):
+  - an idle connection is closed after 30 s, and rclone reconnects
+    (tested);
+  - an upload that stops sending for 60 s gets 408 and keeps the old
+    version;
+  - a download the client stops reading for 120 s is cut off;
+  - a GET that waits 30 s for a free download slot gets 503 with
+    `Retry-After`.
+
+  rclone's own idle limit (`--timeout`, 5 min) is longer.
 - `--dir-cache-time` (default 5 min) is how long a mount takes to see other
   clients' changes. While the server is unreachable, files can be written
   only in directories whose listing is still cached; elsewhere creating a

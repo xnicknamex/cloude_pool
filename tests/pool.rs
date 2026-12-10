@@ -17,7 +17,7 @@ use cloude_pool::hosts::{
     ObjectName, Registry,
 };
 use cloude_pool::namespace::{
-    Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, VersionState,
+    Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, NodePin, VersionState,
 };
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
@@ -1411,6 +1411,93 @@ async fn a_directory_copy_appears_complete_with_empty_members() {
         .unwrap();
     assert_eq!((shallow.directories, shallow.files), (1, 0));
     assert!(w.names("/z").await.is_empty());
+}
+
+/// A pinned copy (`If-Match` on COPY) checks its pin in the transaction
+/// that takes the snapshot: a stale pin fails before anything is staged or
+/// uploaded, and a pin that holds copies exactly the pinned version, even
+/// if the source is replaced while the copy transfers.
+#[tokio::test]
+async fn a_pinned_copy_fails_early_or_copies_the_pinned_version() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    w.open_small().await;
+    let first = data(200 * KIB + 3, 51);
+    w.put_file("/src", &[a], &first).await;
+    let seen = NodePin::of(&w.pool.ns.stat(&p("/src")).await.unwrap());
+    let second = data(90 * KIB, 52);
+    w.put_file("/src", &[a], &second).await;
+    let objects = w.stored_objects();
+    let states = w.version_states().await;
+
+    // Stale: the source has a newer version than the one pinned.
+    let stale = w
+        .pool()
+        .copy_checked(
+            &p("/src"),
+            &p("/dst"),
+            MoveMode::NoReplace,
+            CopyDepth::Infinity,
+            Some(seen),
+            &[a],
+            &Actor::system(),
+        )
+        .await;
+    assert!(
+        matches!(
+            stale,
+            Err(PoolError::Namespace(
+                NamespaceError::PreconditionFailed { .. }
+            ))
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(w.stored_objects(), objects, "nothing uploaded");
+    assert_eq!(w.version_states().await, states, "nothing staged");
+    assert!(w.names("/").await == ["src"]);
+
+    // Holds: the source is replaced while the copy waits on the backends.
+    let current = NodePin::of(&w.pool.ns.stat(&p("/src")).await.unwrap());
+    for account in w.accounts(a).to_vec() {
+        w.faults[&account].set_latency(Duration::from_secs(60));
+    }
+    let hosts = [a];
+    let actor = Actor::system();
+    let (from, to) = (p("/src"), p("/dst"));
+    let copy = w.pool().copy_checked(
+        &from,
+        &to,
+        MoveMode::NoReplace,
+        CopyDepth::Infinity,
+        Some(current),
+        &hosts,
+        &actor,
+    );
+    let replace = async {
+        // The copy has taken its snapshot once it staged its version.
+        while w.version_states().await.0 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let version = w.pool.ns.stage_version(1).await.unwrap();
+        w.pool
+            .ns
+            .commit_version(version.id, &p("/src"), CommitPrecondition::Any)
+            .await
+            .unwrap();
+        for account in w.accounts(a).to_vec() {
+            w.faults[&account].set_latency(Duration::ZERO);
+        }
+        w.clock.advance(Duration::from_secs(60));
+    };
+    let (outcome, ()) = tokio::join!(copy, replace);
+    let outcome = outcome.unwrap();
+    assert_ne!(
+        w.pool.ns.stat(&p("/src")).await.unwrap().current_version,
+        current.version,
+        "the source was replaced during the copy"
+    );
+    assert_eq!(outcome.bytes, second.len() as u64);
+    assert_eq!(w.read_path("/dst").await, second);
 }
 
 #[tokio::test]

@@ -14,11 +14,13 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes};
 use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncRead, DuplexStream, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Sleep;
 
 use crate::namespace::FileVersionId;
 use crate::storage::pool::{Pool, PoolError};
@@ -28,21 +30,37 @@ const PIPE_BYTES: usize = 64 * 1024;
 
 /// An upload body as a byte reader. A body error (for example the client
 /// disconnecting) surfaces as a read error, which makes the write abort.
+///
+/// A client that sends nothing for `idle` while the reader waits for data
+/// is a read error of kind `TimedOut` as well. Only waiting counts: while
+/// the write does not ask for data (backpressure), no time is charged.
 pub struct BodyReader {
     stream: BodyDataStream,
     chunk: Bytes,
     polled: bool,
     ended: bool,
+    idle: Duration,
+    /// Armed when a wait for data begins; cleared when data arrives.
+    waiting: Option<Pin<Box<Sleep>>>,
+    timed_out: bool,
 }
 
 impl BodyReader {
-    pub fn new(body: Body) -> Self {
+    pub fn new(body: Body, idle: Duration) -> Self {
         Self {
             stream: body.into_data_stream(),
             chunk: Bytes::new(),
             polled: false,
             ended: false,
+            idle,
+            waiting: None,
+            timed_out: false,
         }
+    }
+
+    /// Whether the client stopped sending for longer than `idle`.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
     }
 
     /// Whether data was asked for; hyper has then sent `100 Continue`.
@@ -75,7 +93,27 @@ impl AsyncRead for BodyReader {
                 return Poll::Ready(Ok(()));
             }
             this.polled = true;
-            match ready!(this.stream.poll_next_unpin(cx)) {
+            let next = match this.stream.poll_next_unpin(cx) {
+                Poll::Ready(next) => {
+                    this.waiting = None;
+                    next
+                }
+                Poll::Pending => {
+                    let idle = this.idle;
+                    let waiting = this
+                        .waiting
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+                    ready!(waiting.as_mut().poll(cx));
+                    this.waiting = None;
+                    this.ended = true;
+                    this.timed_out = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the client stopped sending the body",
+                    )));
+                }
+            };
+            match next {
                 Some(Ok(bytes)) => this.chunk = bytes,
                 Some(Err(e)) => {
                     this.ended = true;
@@ -173,5 +211,57 @@ impl Stream for ReadStream {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    const IDLE: Duration = Duration::from_secs(60);
+
+    /// A body that sends `first` and then nothing, never ending.
+    fn stalling(first: &'static [u8]) -> Body {
+        let once =
+            futures_util::stream::once(async move { Ok::<_, io::Error>(Bytes::from(first)) });
+        Body::from_stream(once.chain(futures_util::stream::pending()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_stops_arriving_times_out() {
+        let mut reader = BodyReader::new(stalling(b"abc"), IDLE);
+        let mut buf = [0; 3];
+        reader.read_exact(&mut buf).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let error = reader.read(&mut buf).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), IDLE);
+        assert!(reader.timed_out() && reader.ended());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_the_reader_is_not_asked_for_data_is_not_charged() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let mut reader = BodyReader::new(body, IDLE);
+        tx.send(Ok(Bytes::from_static(b"a"))).await.unwrap();
+        let mut buf = [0; 1];
+        reader.read_exact(&mut buf).await.unwrap();
+        // The write path is busy elsewhere (backpressure) for much longer
+        // than the limit; then the client goes on, within the limit.
+        tokio::time::sleep(IDLE * 5).await;
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(IDLE / 2).await;
+            tx.send(Ok(Bytes::from_static(b"b"))).await.unwrap();
+        });
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"b");
+        sender.await.unwrap();
+        assert!(!reader.timed_out());
     }
 }

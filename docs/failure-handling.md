@@ -25,6 +25,7 @@ Persist orthogonal dimensions and derive an effective read/write eligibility:
 | Reachability | healthy, suspect, unavailable; last success and next probe |
 | Capacity | known free/reserved bytes and slots, full, unknown |
 | Lifecycle | active, draining, disabled, declared-lost, removed |
+| Backend availability (ADR 0012) | opened; plugin missing from this build; plugin disabled at runtime; open failed; layout unsupported |
 | Per-copy integrity | verified, unverified, corrupt, positively missing, cleanup-pending |
 
 A host's display aggregates its accounts plus host configuration and provider
@@ -50,6 +51,7 @@ interpretation; a single HTTP status alone need not prove a global account loss.
 | Entire host unavailable | Other hosts/mixed verified indexes | Other desired eligible hosts only | Host-level circuit breaker and aggregate alert | Never advertise complete protection on unreachable copies |
 | Fewer than k unique healthy indexes | Cannot serve affected stripe now | Unrelated writes may still work | 503/unavailable; retain all evidence/data | Do not fabricate bytes or mark file absent |
 | Unknown quota/capabilities | Known existing data may read | Only under explicit safe reservations/probe evidence | Show unknown, not unlimited | Do not infer destructive GC from quota differences |
+| Plugin missing from the build, or disabled at runtime | Exclude the account; other copies | Exclude | Report the precise reason per account and host; nothing to retry until a restart | No automatic repair, retirement, or loss; owner may start repair explicitly; reconcile when the plugin returns |
 
 A 404 from an authenticated correctly scoped object lookup can still be an
 eventual-consistency observation after a recent upload. Reconcile intent and
@@ -83,6 +85,19 @@ Directory listings remain based on committed namespace metadata and can show
 unavailable file status. Do not remove filenames simply because their contents
 cannot currently be reconstructed. Cache reads must be verified and pinned
 correctly, and must not hide that cloud protection is degraded.
+
+A missing or disabled plugin ([ADR 0012](decisions/0012-hoster-plugins.md)
+section 14) is a configuration state of this binary, not an observation
+about the provider:
+- By itself it changes no account, identity, settings, lifecycle,
+  capacity observation, mirror target, or backup setting.
+- It never becomes `NotFound`, an absent copy, loss, or a long-outage
+  repair trigger.
+- Unrelated startup recovery still runs: staged versions are abandoned,
+  reservations released, and interrupted checkpoints marked failed. Only
+  the cleanup of objects on the affected accounts stays pending.
+- When the plugin is back, the same accounts reopen and their copies are
+  verified before they count toward a complete mirror again.
 
 ## 4. Retry and recovery sequence
 
@@ -163,12 +178,18 @@ service. Do not promise a keepalive read prevents provider inactivity deletion.
 | Whole host outage / 429 burst | Host-level backoff; no retry or repair storm |
 | Corrupt shard and healthy mirror | Reject corrupted bytes; repair from verified source |
 | Upload succeeds but reply disappears | Reconcile intent; no duplicate commit or blind endless puts |
+| Ambiguous put on a backend without settled absence (ADR 0012 G4) | Stays unknown; `head` NotFound is not taken as proof; reconciled later |
+| Backend operation hangs | Outer deadline expires; a put becomes an unknown outcome; health records unavailability |
+| Credential rotated, then crash before it is stored | Account reports expired auth after restart; owner reauthenticates; no repair or loss |
+| Reauthentication as a different provider account | Credential refused; account keeps its identity |
 | Insufficient spare accounts during drain | Block/pause safely; do not co-locate indexes |
 | Two removal jobs race | Retirement reservations prevent deletion of all safe mirrors |
 | Host removed from one directory then returns | Exclusion persists; cleanup resumes; no new backfill |
 | Rename/delete during repair | Generation/tombstone checks fence stale effects |
 | Process killed at each copy/commit/delete boundary | Resumable job; old source remains until safe retirement |
 | Restore while old token was revoked | Old auth does not return; data and mirror policy recover |
+| Plugin removed from the build, then restored | Rows unchanged; reason shown; reads from other hosts; no placement or repair; same accounts reopen later |
+| Restore into a binary lacking a referenced plugin | Restore succeeds; affected accounts unavailable with reason, not lost |
 | Staging disk full or stalled read | Admission/backpressure; bounded resources; previous version safe |
 
 Execute these first against local accounts with actual core logic. M8-M9 then

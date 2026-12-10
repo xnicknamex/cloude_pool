@@ -199,6 +199,51 @@ pub enum CommitPrecondition {
     Matches(ETag),
 }
 
+/// The node a request's precondition was evaluated against (HTTP
+/// `If-Match`, or an ETag condition of `If`). An operation given a pin
+/// fails with [`NamespaceError::PreconditionFailed`], changing nothing, if
+/// the node at its path is no longer this node with this current version.
+/// The check runs in the operation's own transaction, so nothing can change
+/// between the check and the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePin {
+    pub node: NodeId,
+    /// For files: the current version observed; `None` for directories.
+    pub version: Option<FileVersionId>,
+}
+
+impl NodePin {
+    /// Pins `node` as observed.
+    pub fn of(node: &Node) -> Self {
+        Self {
+            node: node.id,
+            version: node.current_version,
+        }
+    }
+
+    /// Fails unless the stored node `id` with `current_version_id` is the
+    /// pinned one.
+    fn check(
+        pin: Option<Self>,
+        path: &NamespacePath,
+        id: i64,
+        current_version_id: Option<i64>,
+    ) -> Result<(), NamespaceError> {
+        let Some(pin) = pin else {
+            return Ok(());
+        };
+        let current = current_version_id.map(FileVersionId);
+        if pin.node.0 == id && pin.version == current {
+            Ok(())
+        } else {
+            Err(NamespaceError::PreconditionFailed {
+                path: path.clone(),
+                current,
+            })
+        }
+    }
+}
+
 /// How [`Namespace::move_node`] treats an existing destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveMode {
@@ -592,6 +637,19 @@ impl Namespace {
         mode: MoveMode,
         actor: &Actor<'_>,
     ) -> Result<Node, NamespaceError> {
+        self.move_node_checked(from, to, mode, None, actor).await
+    }
+
+    /// [`Namespace::move_node_as`] that also fails, in the same transaction,
+    /// unless the source is still the node `pin` names ([`NodePin`]).
+    pub async fn move_node_checked(
+        &self,
+        from: &NamespacePath,
+        to: &NamespacePath,
+        mode: MoveMode,
+        pin: Option<NodePin>,
+        actor: &Actor<'_>,
+    ) -> Result<Node, NamespaceError> {
         if from.is_root() {
             return Err(NamespaceError::RootImmutable("moved"));
         }
@@ -606,6 +664,7 @@ impl Namespace {
             async |conn: &mut SqliteConnection| {
                 actor.check_fence(conn).await?;
                 let source = resolve_spelled(conn, from).await?;
+                NodePin::check(pin, from, source.id, source.current_version_id)?;
                 let dest_parent = resolve_directory_spelled(conn, &to_parent_path).await?;
 
                 if source.kind == NodeKind::Directory.as_sql()
@@ -688,6 +747,18 @@ impl Namespace {
         path: &NamespacePath,
         actor: &Actor<'_>,
     ) -> Result<DeleteSummary, NamespaceError> {
+        self.delete_checked(path, None, actor).await
+    }
+
+    /// [`Namespace::delete_as`] that also fails, in the same transaction,
+    /// unless the node at `path` is still the one `pin` names
+    /// ([`NodePin`]).
+    pub async fn delete_checked(
+        &self,
+        path: &NamespacePath,
+        pin: Option<NodePin>,
+        actor: &Actor<'_>,
+    ) -> Result<DeleteSummary, NamespaceError> {
         if path.is_root() {
             return Err(NamespaceError::RootImmutable("deleted"));
         }
@@ -698,6 +769,7 @@ impl Namespace {
             async |conn: &mut SqliteConnection| {
                 actor.check_fence(conn).await?;
                 let node = resolve_spelled(conn, path).await?;
+                NodePin::check(pin, path, node.id, node.current_version_id)?;
                 let parent = node.parent_id.ok_or_else(|| {
                     NamespaceError::Corrupt(format!("non-root node {} has no parent", node.id))
                 })?;
@@ -984,6 +1056,7 @@ pub(crate) struct CopySource {
 pub(crate) async fn copy_snapshot_in(
     conn: &mut SqliteConnection,
     from: &NamespacePath,
+    pin: Option<NodePin>,
     recursive: bool,
     limit: usize,
 ) -> Result<CopySource, NamespaceError> {
@@ -1006,6 +1079,7 @@ pub(crate) async fn copy_snapshot_in(
     }
 
     let root = resolve(conn, from).await?;
+    NodePin::check(pin, from, root.id, root.current_version_id)?;
     let kind = NodeKind::from_sql(&root.kind)?;
     let mut entries = vec![entry(&root, Vec::new())?];
     if kind == NodeKind::Directory && recursive {

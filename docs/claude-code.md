@@ -1,6 +1,6 @@
 # Claude Code setup
 
-Updated 2026-12-07. This is for Claude Code working inside the repository.
+Updated 2026-12-09. This is for Claude Code working inside the repository.
 The root `CLAUDE.md` is standalone; no secondary root instruction file is imported.
 Detailed designs are linked for on-demand reading, not imported into every session.
 
@@ -14,7 +14,7 @@ Detailed designs are linked for on-demand reading, not imported into every sessi
 | `.claude/rules/access.md` | Browser and device auth, DAV, namespace safety |
 | `.claude/skills/pool-change/` | On-demand plan, adapter, and review workflows |
 | `docs/` | Requirements, architecture, acceptance plans, evidence |
-| `src/`, `migrations/`, `tests/` | Rust package through M3-1 (see `docs/handoff.md`) |
+| `src/`, `migrations/`, `tests/` | Rust package through M3-4 (see `docs/handoff.md`) |
 
 Claude documents project instructions, scoped rules, and project skills; see
 [sources](sources.md). Keep this repository's rules project-local. Do not place
@@ -28,9 +28,9 @@ session helps avoid continuing with superseded instructions. Remove stale
 personal/project memory that still insists on Go/Python as production, equal
 account counts, or provider-first implementation. The project files are the source of truth.
 
-First task: read `docs/handoff.md`. It holds the current state (M3-1 done),
-the owner's decisions and working agreements, the verification practice, and
-the next step (M3-2). The original M1a planning prompt is in the git history
+First task: read `docs/handoff.md`. It holds the current state (M3 done and
+its gate accepted, hoster plugins designed in ADR 0012), the owner's decisions
+and working agreements, the verification practice, and the next step. The original M1a planning prompt is in the git history
 of this file. Advance milestones only with execution evidence, and run
 `/pool-change review` separately when a review is wanted.
 
@@ -38,7 +38,7 @@ of this file. Advance milestones only with execution evidence, and run
 
 `pool-change` selects plan, adapter, or review references. Rust implementation
 and access/namespace checklists are loaded only when relevant. The skill's
-12 evaluation prompts are examples, not behaviorally executed results.
+13 evaluation prompts are examples, not behaviorally executed results.
 `adapter` means local contract work before M8; a provider comparison is read-only research and never
 authorizes credential access or cloud traffic. Production adapters wait until
 the late gate unless the owner explicitly revises the milestone order.

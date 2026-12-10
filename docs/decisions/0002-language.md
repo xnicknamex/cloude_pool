@@ -6,6 +6,16 @@ assessment. This decision supersedes the earlier Go target; language selection
 is no longer conditional on a comparison trial. Dependency, protocol, and
 correctness gates still have to pass before shipping.
 
+**Amended in part by [ADR 0012](0012-hoster-plugins.md) (2026-12-09).**
+- Still valid: one daemon process; and one core package (library plus
+  daemon binary) through M3-4.
+- Accepted by the owner (decision D1 in ADR 0012, 2026-12-10): the core
+  repository becomes a two-package workspace, the core plus a narrow
+  backend SDK crate. It is implemented in M4-0a.
+- Owner decision: hoster plugins are separate Rust crates in external
+  repositories, combined with the core by a deployment crate at build time.
+- The single-process runtime and the rest of this decision are unchanged.
+
 ## Decision
 
 Build the whole daemon in Rust: one Cargo package with a library and daemon

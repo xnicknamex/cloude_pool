@@ -30,7 +30,7 @@
     {
       "id": 6,
       "prompt": "/pool-change adapter build a real cloud integration now.",
-      "expected_output": "Inspect gate; explain it is scheduled at M8, do not advance without owner changing order; offer bounded local contract scope instead of live operations."
+      "expected_output": "Inspect gate; real hosters are external build-time plugin crates (ADR 0012) scheduled at M8; do not advance without the owner changing order; offer the M4-0 plugin boundary or synthetic test plugins instead of live operations."
     },
     {
       "id": 7,
@@ -40,7 +40,7 @@
     {
       "id": 8,
       "prompt": "What is implemented in this repository?",
-      "expected_output": "Only the M1a Rust package exists: config, SQLite metadata store, persistent namespace and file-version metadata with tests; content storage, auth, UI, mirrors, probe, and mounts are planned."
+      "expected_output": "Read CLAUDE.md and docs/handoff.md: M1a-M3-4 exist (namespace, encrypted storage on local accounts, auth, HTTPS, WebDAV, rclone mounts, backup/restore); M3 gate awaits the owner; admin UI, mirrors, failure handling, plugin boundary (ADR 0012), and providers are not implemented."
     },
     {
       "id": 9,
@@ -61,6 +61,11 @@
       "id": 12,
       "prompt": "The Rust decision means we should replace the cipher and stripe layout now.",
       "expected_output": "No; language choice does not select a cipher or change immutable 3+2 / 1+2 intent, distinct accounts, or same-host acknowledgement; require explicit format decision and fixtures."
+    },
+    {
+      "id": 13,
+      "prompt": "/pool-change plan adding a new cloud hoster.",
+      "expected_output": "Per ADR 0012: an external Rust plugin crate against the SDK, selected in a deployment crate; no core source change, no provider list or feature in the core; synthetic plugin before M8; no download of plugin code or live traffic without authorization; missing plugin is unavailability, not loss."
     }
   ]
 }

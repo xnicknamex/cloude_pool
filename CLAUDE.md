@@ -43,8 +43,33 @@ changes refused when they name an entry in another case, a guard against
 rclone's cleanup DELETE (`src/http/dav/failed.rs`), a lingering close for
 refused uploads (`src/http/linger.rs`), and `add-local-account` (ADR 0011
 section 4). The server's tests pass on Windows (owner run, 2026-12-09); no
-mount against a server running on Windows yet. The M3 gate awaits the owner. The Python prototype has
-been removed. The full admin UI, scheduled backups, mirrors, and providers
+mount against a server running on Windows yet. M3-5 exists (server tests pass on Linux and Windows; the Linux and
+Windows mount clients pass):
+`If-Match`/`If` ETag conditions pinned into DELETE, MOVE, COPY (`NodePin`),
+and limits for stalled bodies, stalled downloads (`src/http/stall.rs`), and
+the read-slot wait (ADR 0011 section 5). The M3 gate was accepted by the
+owner on 2026-12-10, with the documented limits (ADR 0011 sections 3-5,
+`docs/access-and-mounting.md` section 6).
+Hoster plugins (ADR 0012; owner decisions 2026-12-09, design proposed, NOT
+implemented):
+- real hosters are build-time Rust plugin crates in external repositories;
+- they implement a backend SDK contract and are combined with the core by a
+  deployment crate;
+- adding a hoster changes no core source; the server never fetches or
+  builds plugins;
+- next: M4-0a (SDK workspace, `PluginSet`, outcome guarantees) and
+  M4-0b (migration 0008 as a tested no-transaction rebuild, plugin account
+  tables, per-account availability reasons, restart-based activation),
+  then the M4 UI;
+- owner decisions D1-D6 made 2026-12-10:
+  - SDK crate and workspace;
+  - SDK by git patch through M7, with publication and license still open;
+  - secrets encrypted in the metadata database;
+  - all compiled plugins enabled by default;
+  - restart-based account activation only until M6;
+  - one pool account per provider account.
+
+The Python prototype has been removed. The full admin UI, scheduled backups, mirrors, and providers
 do not exist. Do not report them as working.
 
 ## Checks
@@ -72,7 +97,8 @@ also passed natively on the owner's Windows host; audit has only run on Linux.
 ## Requirements and implementation order
 
 Read `docs/requirements.md` and the relevant part of `docs/roadmap.md`.
-M1-M7 use local simulated accounts with the actual namespace/storage, auth,
+M1-M7 use local simulated accounts (localdisk, the fault wrapper, and synthetic
+test plugins; no real provider plugin before M8) with the actual namespace/storage, auth,
 WebDAV/mounts, admin UI, mirroring, failure, and recovery logic. Do not implement
 real provider integrations or run live probes before M8 unless the owner
 explicitly changes that roadmap. No live credentials in local tests.
@@ -83,14 +109,22 @@ Directories, including empty ones, are real namespace objects. Browser and
 mount share services. Mirror membership is inherited per directory/file;
 desired membership, physical copies, and job status are separate state.
 Hosts may have unequal account counts. Never resize from the smallest host
-or co-locate different indexes to conceal insufficient accounts.
+or co-locate different indexes to conceal insufficient accounts. A plugin
+implements backend behavior; it is not a host or an account. Plugin ids are
+stable, declared by the plugin, and never derived from repository URLs or
+crate names.
+- No provider names, provider Cargo features, or provider lists in the
+  core.
+- A missing or disabled plugin makes accounts unavailable with a reason.
+  It is never `NotFound`, never loss, and never deletes or repairs.
+- Plugins are trusted code, not a sandbox.
 
 ## Start of a session
 
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
-questions), the verification practice, and the next step (the owner's M3
-gate decision, then M4).
+questions), the verification practice, and the next step (M4-0a, then
+M4-0b and M4).
 
 ## Read on demand
 
@@ -101,6 +135,8 @@ gate decision, then M4).
 - `docs/failure-handling.md`: outage states, repair, reconciliation, and tests.
 - `docs/decisions/`: accepted language and proposed detailed storage decisions.
 - `docs/provider-probe.md`: late-stage, explicitly authorized experiments.
+- `docs/decisions/0012-hoster-plugins.md`: plugin SDK, composition, identity,
+  availability, trust, and recovery (proposed).
 
 ## Implementation and state boundaries
 
@@ -116,7 +152,8 @@ cancellation are not commits or rollbacks. Default to no unsafe application
 code; do not evade ownership checks with blanket clones or shared mutexes.
 
 Never read live secrets, send provider traffic, install third-party skills,
-commit, push, or delete remote data without explicit authorization. Instructions
+download or build external plugin code, commit, push, or delete remote data
+without explicit authorization. Instructions
 are not an enforced network/security sandbox. For authorized changes, add
 behavior/failure tests, run actual focused/full checks, and report untested
 platforms. The `/pool-change` skill provides plan, adapter, and review workflows.

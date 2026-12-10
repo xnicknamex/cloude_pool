@@ -38,7 +38,7 @@ use crate::hosts::{HostId, Registry};
 use crate::metadata::{FenceRejected, MetadataStore};
 use crate::namespace::{
     Actor, CommitPrecondition, ETag, LockDepth, LockHolder, LockInfo, LockRequest, LockToken,
-    MoveMode, Namespace, NamespaceError, NamespacePath, Node, NodeKind,
+    MoveMode, Namespace, NamespaceError, NamespacePath, Node, NodeKind, NodePin,
 };
 use crate::storage::pool::{CopyDepth, Pool, PoolError};
 
@@ -49,6 +49,8 @@ pub const XML_BODY_LIMIT: usize = 64 * 1024;
 const LIST_PAGE: u32 = 500;
 /// Suggested wait after a temporary unavailability.
 const RETRY_AFTER_SECS: &str = "30";
+/// `Retry-After` when every download slot stayed busy.
+const BUSY_RETRY_AFTER_SECS: &str = "5";
 
 const ALLOW: &str =
     "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK";
@@ -61,12 +63,21 @@ pub struct DavOptions {
     /// about `(read_ahead + 2)` windows plus k rows per source (ADR 0011
     /// section 1), about 5.3 MiB at the defaults.
     pub max_concurrent_reads: usize,
+    /// The longest a GET waits for one of those reads; then 503 with
+    /// `Retry-After`.
+    pub read_permit_wait: Duration,
+    /// The longest a client may pause sending a request body (PUT, and the
+    /// XML bodies of PROPFIND, PROPPATCH, LOCK); then 408 and the
+    /// connection is closed. A PUT abandons what it staged.
+    pub body_idle: Duration,
 }
 
 impl Default for DavOptions {
     fn default() -> Self {
         Self {
             max_concurrent_reads: 16,
+            read_permit_wait: Duration::from_secs(30),
+            body_idle: Duration::from_secs(60),
         }
     }
 }
@@ -79,6 +90,8 @@ pub struct Dav {
     registry: Registry,
     clock: Arc<dyn WallClock>,
     reads: Arc<Semaphore>,
+    read_permit_wait: Duration,
+    body_idle: Duration,
     failed: Arc<FailedUploads>,
 }
 
@@ -102,6 +115,8 @@ impl Dav {
             registry: Registry::new(store),
             clock,
             reads: Arc::new(Semaphore::new(options.max_concurrent_reads.max(1))),
+            read_permit_wait: options.read_permit_wait,
+            body_idle: options.body_idle,
             failed: Arc::new(FailedUploads::default()),
         }
     }
@@ -120,11 +135,12 @@ impl Dav {
             },
         };
         let method = request.method().clone();
+        let mut if_pin = None;
         if method != Method::OPTIONS && !lists.is_empty() {
             let host = host_of(&request);
             match self.if_holds(&lists, &path, host.as_deref()).await {
-                Ok(true) => {}
-                Ok(false) => return status(StatusCode::PRECONDITION_FAILED),
+                Ok(IfOutcome::Holds(pin)) => if_pin = pin,
+                Ok(IfOutcome::Fails) => return status(StatusCode::PRECONDITION_FAILED),
                 Err(response) => return response,
             }
         }
@@ -138,6 +154,7 @@ impl Dav {
             path,
             actor: &actor,
             holder: grant.lock_holder(),
+            if_pin,
         };
         match method.as_str() {
             "OPTIONS" => options(),
@@ -162,15 +179,17 @@ impl Dav {
         }
     }
 
-    /// Evaluates an `If` header: true if any list holds for its resource
-    /// (RFC 4918 section 10.4). A list tagged with a resource outside this
-    /// server never holds.
+    /// Evaluates an `If` header: it holds if any list holds for its
+    /// resource (RFC 4918 section 10.4). A list tagged with a resource
+    /// outside this server never holds. If the list that holds has an ETag
+    /// condition on the request resource, the outcome pins the node it was
+    /// evaluated against, for the operation to re-check in its transaction.
     async fn if_holds(
         &self,
         lists: &[List],
         request_path: &NamespacePath,
         host: Option<&str>,
-    ) -> Result<bool, Response> {
+    ) -> Result<IfOutcome, Response> {
         for list in lists {
             let path = match &list.resource {
                 None => request_path.clone(),
@@ -203,10 +222,19 @@ impl Dav {
                 matched != condition.not
             });
             if holds {
-                return Ok(true);
+                let has_etag = list
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c.kind, ConditionKind::ETag(_)));
+                let pin = if has_etag && path == *request_path {
+                    node.as_ref().map(NodePin::of)
+                } else {
+                    None
+                };
+                return Ok(IfOutcome::Holds(pin));
             }
         }
-        Ok(false)
+        Ok(IfOutcome::Fails)
     }
 
     /// Every host: until mirror policy exists (M5), new versions go to all
@@ -224,6 +252,14 @@ impl Dav {
     }
 }
 
+/// The result of evaluating an `If` header.
+enum IfOutcome {
+    Fails,
+    /// It holds; with the request resource's node if an ETag condition was
+    /// evaluated against it.
+    Holds(Option<NodePin>),
+}
+
 /// One request's context.
 struct Ctx<'a> {
     dav: &'a Arc<Dav>,
@@ -231,6 +267,8 @@ struct Ctx<'a> {
     actor: &'a Actor<'a>,
     /// The request's credential, as the owner of its locks.
     holder: LockHolder,
+    /// The request resource as its `If` header's ETag conditions saw it.
+    if_pin: Option<NodePin>,
 }
 
 impl Ctx<'_> {
@@ -294,9 +332,18 @@ impl Ctx<'_> {
         let length = range.end - range.start;
 
         let body = if with_body && length > 0 {
-            let permit = match Arc::clone(&self.dav.reads).acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => return status(StatusCode::SERVICE_UNAVAILABLE),
+            let acquire = Arc::clone(&self.dav.reads).acquire_owned();
+            let permit = match tokio::time::timeout(self.dav.read_permit_wait, acquire).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return status(StatusCode::SERVICE_UNAVAILABLE),
+                Err(_) => {
+                    let mut response = plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "too many downloads at once",
+                    );
+                    insert(&mut response, header::RETRY_AFTER, BUSY_RETRY_AFTER_SECS);
+                    return response;
+                }
             };
             let mut stream =
                 ReadStream::new(Arc::clone(&self.dav.pool), version, range.clone(), permit);
@@ -350,7 +397,7 @@ impl Ctx<'_> {
 
     async fn put(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
-        let mut body = BodyReader::new(body);
+        let mut body = BodyReader::new(body, self.dav.body_idle);
         let response = self.put_from(&parts.headers, &mut body).await;
         // A refused upload: what the client still sends is read and
         // discarded first, so that it receives the answer (linger.rs);
@@ -403,10 +450,22 @@ impl Ctx<'_> {
             current.as_ref().and_then(|n| n.current_version),
         );
         let current_etag = current.as_ref().and_then(|n| n.etag);
-        let precondition = match put_precondition(headers, current_etag) {
+        let mut precondition = match put_precondition(headers, current_etag) {
             Ok(precondition) => precondition,
             Err(response) => return response,
         };
+        // The `If` header's ETag conditions saw the file too: the commit
+        // must find the version they saw.
+        if let Some(pin) = self.if_pin {
+            if current.as_ref().map(NodePin::of) != Some(pin) {
+                return status(StatusCode::PRECONDITION_FAILED);
+            }
+            if let (CommitPrecondition::Any | CommitPrecondition::MustExist, Some(version)) =
+                (precondition, pin.version)
+            {
+                precondition = CommitPrecondition::CurrentVersion(version);
+            }
+        }
         if let Err(e) = self.dav.ns.check_writable(&self.path, self.actor).await {
             return namespace_error(e, &self.path);
         }
@@ -416,6 +475,7 @@ impl Ctx<'_> {
         };
         let staged = match self.dav.pool.write(&hosts, len, body).await {
             Ok(staged) => staged,
+            Err(_) if body.timed_out() => return request_timeout(),
             Err(e) => return pool_error(e, &self.path),
         };
         match self
@@ -452,14 +512,19 @@ impl Ctx<'_> {
         {
             return plain(StatusCode::BAD_REQUEST, "DELETE needs Depth: infinity");
         }
+        let mut pin = self.if_pin;
         if let Some(header_value) = request.headers().get(header::IF_MATCH) {
-            let etag = match self.stat(&self.path).await {
-                Ok(node) => node.and_then(|n| n.etag),
+            let node = match self.stat(&self.path).await {
+                Ok(node) => node,
                 Err(response) => return response,
             };
-            if !etag_list_matches(header_value, etag) {
+            if !etag_list_matches(header_value, node.as_ref().and_then(|n| n.etag)) {
                 return status(StatusCode::PRECONDITION_FAILED);
             }
+            pin = match join_pins(pin, node.as_ref().map(NodePin::of)) {
+                Some(pin) => pin,
+                None => return status(StatusCode::PRECONDITION_FAILED),
+            };
         }
         let key = FailedUploads::key(self.holder, &self.path);
         if let Some(replaced) = self.dav.failed.protected(&key, self.dav.now_ms()) {
@@ -475,7 +540,12 @@ impl Ctx<'_> {
                 );
             }
         }
-        match self.dav.ns.delete_as(&self.path, self.actor).await {
+        match self
+            .dav
+            .ns
+            .delete_checked(&self.path, pin, self.actor)
+            .await
+        {
             Ok(_) => status(StatusCode::NO_CONTENT),
             // Nothing to delete, whichever component is missing.
             Err(NamespaceError::NotFound(_) | NamespaceError::NotADirectory(_)) => {
@@ -540,10 +610,15 @@ impl Ctx<'_> {
             Ok(None) => return status(StatusCode::NOT_FOUND),
             Err(response) => return response,
         };
-        if let Some(header_value) = headers.get(header::IF_MATCH)
-            && !etag_list_matches(header_value, source.etag)
-        {
-            return status(StatusCode::PRECONDITION_FAILED);
+        let mut pin = self.if_pin;
+        if let Some(header_value) = headers.get(header::IF_MATCH) {
+            if !etag_list_matches(header_value, source.etag) {
+                return status(StatusCode::PRECONDITION_FAILED);
+            }
+            pin = match join_pins(pin, Some(NodePin::of(&source))) {
+                Some(pin) => pin,
+                None => return status(StatusCode::PRECONDITION_FAILED),
+            };
         }
         // Only decides 201 against 204; the operation itself is atomic.
         let existed = match self.dav.ns.stat(&to).await {
@@ -553,7 +628,7 @@ impl Ctx<'_> {
         let result = if is_move {
             self.dav
                 .ns
-                .move_node_as(&self.path, &to, mode, self.actor)
+                .move_node_checked(&self.path, &to, mode, pin, self.actor)
                 .await
                 .map(|_| ())
                 .map_err(PoolError::Namespace)
@@ -564,7 +639,7 @@ impl Ctx<'_> {
             };
             self.dav
                 .pool
-                .copy(&self.path, &to, mode, depth, &hosts, self.actor)
+                .copy_checked(&self.path, &to, mode, depth, pin, &hosts, self.actor)
                 .await
                 .map(|_| ())
         };
@@ -596,7 +671,7 @@ impl Ctx<'_> {
             }
             Some(_) => return plain(StatusCode::BAD_REQUEST, "unsupported Depth"),
         };
-        let body = match read_xml_body(request).await {
+        let body = match read_xml_body(request, self.dav.body_idle).await {
             Ok(body) => body,
             Err(response) => return response,
         };
@@ -667,7 +742,7 @@ impl Ctx<'_> {
     }
 
     async fn proppatch(&self, request: Request) -> Response {
-        let body = match read_xml_body(request).await {
+        let body = match read_xml_body(request, self.dav.body_idle).await {
             Ok(body) => body,
             Err(response) => return response,
         };
@@ -699,7 +774,7 @@ impl Ctx<'_> {
             Some(b"0") => LockDepth::Zero,
             Some(_) => return plain(StatusCode::BAD_REQUEST, "LOCK Depth must be 0 or infinity"),
         };
-        let body = match read_xml_body(request).await {
+        let body = match read_xml_body(request, self.dav.body_idle).await {
             Ok(body) => body,
             Err(response) => return response,
         };
@@ -970,6 +1045,16 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
     parse("x-expected-entity-length")
 }
 
+/// Combines the pins of two condition checks on the same resource. `None`
+/// if they saw different states (the resource changed between them), which
+/// fails the request.
+fn join_pins(a: Option<NodePin>, b: Option<NodePin>) -> Option<Option<NodePin>> {
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => None,
+        (a, b) => Some(a.or(b)),
+    }
+}
+
 /// Whether an `If-Match`/`If-None-Match` value matches `etag`: `*` matches
 /// any existing file; otherwise one of the listed strong tags must be equal.
 fn etag_list_matches(value: &HeaderValue, etag: Option<ETag>) -> bool {
@@ -1090,11 +1175,33 @@ fn lock_timeout(headers: &HeaderMap) -> Option<Duration> {
     None
 }
 
-async fn read_xml_body(request: Request) -> Result<String, Response> {
-    let bytes = axum::body::to_bytes(request.into_body(), XML_BODY_LIMIT)
-        .await
-        .map_err(|_| plain(StatusCode::PAYLOAD_TOO_LARGE, "the XML body is too large"))?;
-    String::from_utf8(bytes.to_vec())
+/// The XML body of `request`, at most [`XML_BODY_LIMIT`] bytes. A client
+/// that pauses sending for longer than `idle` gets 408.
+async fn read_xml_body(request: Request, idle: Duration) -> Result<String, Response> {
+    let mut stream = request.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, stream.next()).await {
+            Err(_) => return Err(request_timeout()),
+            Ok(None) => break,
+            Ok(Some(Err(_))) => {
+                return Err(plain(
+                    StatusCode::BAD_REQUEST,
+                    "the XML body could not be read",
+                ));
+            }
+            Ok(Some(Ok(chunk))) => {
+                if bytes.len().saturating_add(chunk.len()) > XML_BODY_LIMIT {
+                    return Err(plain(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "the XML body is too large",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+    }
+    String::from_utf8(bytes)
         .map_err(|_| plain(StatusCode::BAD_REQUEST, "the XML body is not UTF-8"))
 }
 
@@ -1139,6 +1246,17 @@ fn href_error(error: &HrefError) -> Response {
         | HrefError::BadUri
         | HrefError::Invalid(_) => plain(StatusCode::BAD_REQUEST, "invalid path or name"),
     }
+}
+
+/// The client stopped sending its body: 408, and the connection is closed
+/// rather than reused, since the rest of the body may still arrive.
+fn request_timeout() -> Response {
+    let mut response = plain(
+        StatusCode::REQUEST_TIMEOUT,
+        "the client stopped sending the body",
+    );
+    insert(&mut response, header::CONNECTION, "close");
+    response
 }
 
 fn unavailable() -> Response {
@@ -1263,6 +1381,25 @@ mod tests {
             version: crate::namespace::FileVersionId::new(7),
             committed_at_ms: 1000,
         }
+    }
+
+    #[test]
+    fn two_checks_must_have_seen_the_same_node() {
+        let pin = |v: Option<i64>| NodePin {
+            node: crate::namespace::NodeId::ROOT,
+            version: v.map(crate::namespace::FileVersionId::new),
+        };
+        assert_eq!(join_pins(None, None), Some(None));
+        assert_eq!(
+            join_pins(Some(pin(Some(1))), None),
+            Some(Some(pin(Some(1))))
+        );
+        assert_eq!(join_pins(None, Some(pin(None))), Some(Some(pin(None))));
+        assert_eq!(
+            join_pins(Some(pin(Some(1))), Some(pin(Some(1)))),
+            Some(Some(pin(Some(1))))
+        );
+        assert_eq!(join_pins(Some(pin(Some(1))), Some(pin(Some(2)))), None);
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

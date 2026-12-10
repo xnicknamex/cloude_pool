@@ -18,6 +18,7 @@ mod html;
 mod limit;
 mod linger;
 pub mod server;
+mod stall;
 pub mod tls;
 
 use std::sync::Arc;

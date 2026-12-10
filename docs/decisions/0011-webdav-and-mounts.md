@@ -1,13 +1,19 @@
 # ADR 0011 - WebDAV and mounts (M3)
 
-Status: **in progress.** M3-1 (row-granular streaming reads), M3-2
+Status: **accepted; M3 complete.** The owner accepted the M3 gate on
+2026-12-10, including the documented limits in sections 3-5 and
+`docs/access-and-mounting.md` section 6. M3-1 (row-granular streaming reads), M3-2
 (namespace operations and persistent locks), and M3-3 (the WebDAV handler)
 are implemented (2026-12-08). M3-4 is implemented (2026-12-09): rclone
 v1.76.0 mounts over loopback TLS pass 15 gate tests on Linux and 13 on
 Windows 11 with WinFsp, the Windows client reaching the server in WSL2
 (section 4). The server's own test suite passes on Windows (325 tests, run
-by the owner). A mount against a server running on Windows is untested. The
-M3 gate awaits the owner's acceptance. These are implementation
+by the owner). A mount against a server running on Windows is untested.
+M3-5 (2026-12-10) makes DELETE, MOVE, and COPY preconditions atomic and
+bounds stalled clients on `/dav` (section 5). Its tests passed on Linux,
+the server suite passed natively on Windows (owner run, 2026-12-10), and
+the 13 Windows mount client cases passed again.
+These are implementation
 decisions within `docs/access-and-mounting.md` sections 5-6, ADR 0007 (read
 path), and ADR 0010 (the `/dav` boundary).
 
@@ -73,7 +79,8 @@ Owner decisions (2026-12-09, M3-4; section 4):
 | M3-1 | Row-granular streaming reads | Implemented (section 1) |
 | M3-2 | Namespace operations for DAV: atomic overwrite-move, copy, ETags and preconditions, persistent lock table shared with the admin | Implemented (section 2) |
 | M3-3 | WebDAV handler: OPTIONS, PROPFIND, GET/HEAD/Range, PUT with explicit finalization, MKCOL, DELETE, MOVE, COPY, PROPPATCH, LOCK/UNLOCK; DAV-1 to DAV-5 regression tests | Implemented (section 3) |
-| M3-4 | rclone mounts over loopback TLS; the M3 gate | Implemented: Linux and Windows clients (section 4); server tests pass on Windows; gate awaits the owner |
+| M3-4 | rclone mounts over loopback TLS; the M3 gate | Implemented: Linux and Windows clients (section 4); server tests pass on Windows; gate accepted 2026-12-10 |
+| M3-5 | Follow-up: preconditions pinned into DELETE, MOVE, COPY; body, write-stall, and read-slot limits on `/dav` | Implemented (section 5); server tests pass on Linux and Windows; Linux and Windows mount clients pass |
 
 ## 1. Row-granular streaming reads (M3-1)
 
@@ -296,8 +303,8 @@ locks; a shared `LOCK` gets 412. Dead properties are not stored.
 | HEAD | Like GET, but reads no content and takes no read permit. |
 | PUT | See below. 201 for a new file, 204 for a replaced one, with the new ETag. A partial PUT (`Content-Range`) is 400. |
 | MKCOL | 201. A body is 415; an existing path 405; a missing parent 409. |
-| DELETE | Deletes the subtree; `Depth` must be infinity if given. `If-Match` is checked just before. |
-| COPY, MOVE | `Overwrite: T` (the default) replaces atomically; `F` onto an existing path is 412. COPY takes depth 0 or infinity, MOVE only infinity. Onto itself or into its own subtree is 403. `If-Match` on the source is checked just before. COPY re-encodes onto every host (owner decision). 201 or 204. |
+| DELETE | Deletes the subtree; `Depth` must be infinity if given. `If-Match` is pinned into the delete's transaction (M3-5, section 5). |
+| COPY, MOVE | `Overwrite: T` (the default) replaces atomically; `F` onto an existing path is 412. COPY takes depth 0 or infinity, MOVE only infinity. Onto itself or into its own subtree is 403. `If-Match` on the source is pinned into the move's transaction, or into the transaction of the copy's snapshot (M3-5, section 5). COPY re-encodes onto every host (owner decision). 201 or 204. |
 | PROPFIND | Depth 0 or 1. Depth infinity, or no `Depth` header, is 403 with `propfind-finite-depth`. `allprop`, `propname`, or named properties; unknown ones are 404 in their own propstat. |
 | PROPPATCH | 207 with 403 for every property: nothing is stored, and nothing is reported as stored. |
 | LOCK | Depth 0 or infinity; `Timeout: Second-N` or `Infinite`, clamped to 1 s .. 1 h. 201 when an empty file was created for the lock, otherwise 200. A conflict is 423 with `no-conflicting-lock`. An empty body refreshes the lock whose token is in `If`. |
@@ -389,11 +396,16 @@ unchanged; the pool tests pass unchanged.
   example, aborted after the shutdown drain timeout), the staged version
   stays until the next `Pool::open`, whose recovery abandons it and deletes
   its objects. Nothing reconciles staged uploads while the server runs.
-- **No body or idle timeout on `/dav`.** A slow upload or download holds
-  one of the 256 connections for as long as it moves.
-- **Not atomic with the operation:** `If-Match` and `If` conditions on
-  DELETE, MOVE, and COPY are checked just before the operation, not inside
-  its transaction. Only PUT's conditions are pinned into the commit.
+- **Settled in M3-5 (section 5):**
+  - stalled bodies and stalled downloads on `/dav`;
+  - the read-slot wait;
+  - `If-Match` and `If` ETag conditions on DELETE, MOVE, and COPY, which
+    are now pinned into the operation.
+
+  Still open: a client that keeps sending a little within every idle
+  limit holds a connection (it needs a device credential), and tagged `If`
+  conditions on another resource stay checked just before the
+  operation.
 - **No single snapshot:** the pages of a depth-1 PROPFIND reflect separate
   committed states.
 - **No real client has been run:** dead properties (Windows sends
@@ -403,8 +415,6 @@ unchanged; the pool tests pass unchanged.
   PROPPATCH.
 - A GET with no content (directory) is 405 rather than an HTML index; the
   browser UI is the admin pages.
-- GETs waiting for a read permit wait without a deadline. Their number is
-  bounded by the connection limit.
 
 ## 4. rclone mounts (M3-4)
 
@@ -599,3 +609,80 @@ One more runs a Windows and a Linux client side by side.
 - **Revocation:** cached content stays readable on the revoked machine.
   This is rclone's cache, not a server failure.
 
+## 5. Follow-up: atomic preconditions and stall limits (M3-5)
+
+Implemented 2026-12-10 (plan: `docs/plans/m3-5-preconditions-and-timeouts.md`;
+evidence: `docs/verification.md`). No schema, storage-format, or
+dependency change. The tests use tokio's `test-util` feature, a feature of
+the existing tokio dependency; `Cargo.lock` is unchanged.
+
+**Preconditions pinned into the operation.**
+- **`NodePin` (`src/namespace/mod.rs`).** It records the node, and its
+  current version, that a condition was evaluated against. It is checked
+  right after the path is resolved, inside the operation's transaction.
+  A different node at the path, or a different current version, is
+  `PreconditionFailed` (412), with nothing changed.
+- **New variants.** `Namespace::delete_checked` and `move_node_checked`;
+  `delete_as` and `move_node_as` pass no pin. `Pool::copy_checked` checks
+  its pin in the transaction that takes the snapshot. The snapshot fixes
+  the versions copied, so the copy is of exactly the version that matched,
+  even if the source changes while it is re-encoded.
+- **The handler** evaluates `If-Match` and the `If` header as before.
+  - It pins the node it saw when an `If-Match` holds.
+  - It also pins when the `If` list that holds has an ETag condition on
+    the request resource.
+  - Two checks that saw different states fail with 412.
+  - PUT now also pins the `If` header's ETag conditions into its commit,
+    as it pinned `If-Match` before.
+  - The failed-upload guard on DELETE is unchanged: the version it
+    protects can never become current again.
+
+**Stall limits.**
+
+| Limit | Default | Where | On expiry |
+|---|---|---|---|
+| `DavOptions::body_idle` | 60 s | `BodyReader` (PUT) and the XML bodies of PROPFIND, PROPPATCH, LOCK | 408 with `Connection: close`. A PUT's staged version is abandoned in the request, through the existing broken-body path. |
+| `Limits::write_stall` | 120 s | `StallGuard` around each accepted socket (`src/http/stall.rs`) | The connection ends. A download is dropped, which cancels its read and frees its slot. |
+| `DavOptions::read_permit_wait` | 30 s | GET waiting for one of the 16 read slots | 503 with `Retry-After: 5` |
+
+- **Only waiting counts as idle.** `body_idle` counts only time spent
+  waiting for the client's data. Time in which the write path does not ask
+  for data (backpressure from slow backends) is not charged.
+- **Kept-alive connections were already bounded.** hyper 1.13.1 starts
+  its header timeout (30 s) when it begins reading a request head,
+  including on a kept-alive connection waiting for its next request. A
+  test now confirms that an idle connection is closed.
+- **Reads are not timed at the socket.** hyper leaves a read pending while
+  a handler runs. In a test, one read was pending for most of a 1.6 s
+  COPY, so a read timer there would charge the server's own work to the
+  client.
+
+  A probe that also timed reads did not cut the COPY off, because hyper
+  did not poll the read again when the timer fired. A read timer at the
+  socket would therefore act unpredictably; bodies are timed where they
+  are read.
+
+**Tests:**
+- namespace and pool: stale and replaced pins, and a copy whose source is
+  replaced mid-copy;
+- the handler: `If` ETag conditions on PUT while another write lands;
+  COPY and MOVE with both forms;
+- unit tests of `BodyReader`, `StallGuard`, and the pin combination, with
+  paused time;
+- loopback TLS:
+  - a stalled upload (408, the old version kept, nothing staged);
+  - a slow but steady upload;
+  - a download nobody reads (slot freed, the body cut short);
+  - a COPY longer than every limit (not cut off);
+  - an idle kept-alive connection (closed);
+- rclone on Linux: a mount idle for longer than the header timeout still
+  reads and writes.
+
+Mutation checks: with the pin checks removed, or the write limit
+effectively off, the matching tests fail.
+
+**Open points:**
+- **The idle-mount case runs only with the Linux client.** The 13
+  existing Windows client cases passed after M3-5, but there is no Windows
+  counterpart of the idle case.
+- **The values are defaults in code.** No command-line flag sets them.

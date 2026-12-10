@@ -14,7 +14,7 @@ use super::{Pool, PoolError, check_fence, commit_checked_in};
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
 use crate::namespace::{
-    self, Actor, CommitPrecondition, FileVersionId, MoveMode, NamespacePath, Node,
+    self, Actor, CommitPrecondition, FileVersionId, MoveMode, NamespacePath, Node, NodePin,
 };
 
 /// Most nodes (files and directories, the root included) one copy handles.
@@ -68,6 +68,26 @@ impl Pool {
         hosts: &[HostId],
         actor: &Actor<'_>,
     ) -> Result<CopyOutcome, PoolError> {
+        self.copy_checked(from, to, mode, depth, None, hosts, actor)
+            .await
+    }
+
+    /// [`Pool::copy`] that also fails before any transfer unless the
+    /// source is still the node `pin` names ([`NodePin`]). The check runs in
+    /// the transaction that takes the snapshot, and the snapshot fixes the
+    /// versions copied, so the copy is of exactly the pinned version even if
+    /// the source changes while the copy runs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_checked(
+        &self,
+        from: &NamespacePath,
+        to: &NamespacePath,
+        mode: MoveMode,
+        depth: CopyDepth,
+        pin: Option<NodePin>,
+        hosts: &[HostId],
+        actor: &Actor<'_>,
+    ) -> Result<CopyOutcome, PoolError> {
         let now = self.namespace.now()?;
         let recursive = depth == CopyDepth::Infinity;
         let source = in_transaction(
@@ -75,7 +95,7 @@ impl Pool {
             BEGIN_READ,
             async |conn: &mut SqliteConnection| {
                 let source =
-                    namespace::copy_snapshot_in(conn, from, recursive, MAX_COPY_NODES).await?;
+                    namespace::copy_snapshot_in(conn, from, pin, recursive, MAX_COPY_NODES).await?;
                 // Fail before transferring anything if publishing would fail now.
                 check_fence(actor, conn).await?;
                 namespace::prepare_copy_destination_in(

@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-Revision: 2026-12-07. Basis: the inspected `cloude_pool_v2.zip`, the supplied
+Revision: 2026-12-07; U11-U14 added 2026-12-09 (hoster plugins, ADR 0012). Basis: the inspected `cloude_pool_v2.zip`, the supplied
 Rust assessment, and the owner's explicit Rust selection. Owner requirements
 supersede conflicting older descriptions. Language selection is accepted;
 detailed storage-format and dependency choices remain implementation work.
@@ -18,7 +18,11 @@ detailed storage-format and dependency choices remain implementation work.
 | U7 | Admin shows the hosts/accounts used by a file or directory | Placement drill-down and directory aggregates; M4-M5 |
 | U8 | Start mirroring to a missing host; remove a host for a file or directory | Inherited target policy, repair action, safe removal; M5 |
 | U9 | Plan for unavailable accounts | Failure table and deterministic failure tests; M6 |
-| U10 | Use Rust for the production application | Accepted ADR 0002; one Cargo package; Rust integration gates; no unsupported performance claims |
+| U10 | Use Rust for the production application | Accepted ADR 0002 (one package through M3; a core-plus-SDK workspace proposed in ADR 0012); Rust integration gates; no unsupported performance claims |
+| U11 | Hosters are build-time Rust plugins, selected individually from multiple independent sources; real hosters live outside the core repository | ADR 0012 sections 4-9; M4-0a; M7 composition tests; M8 external plugins |
+| U12 | A new compatible hoster needs no core source change; no single official hoster repository | ADR 0012 sections 4, 8; M7 "no core diff" test |
+| U13 | The server never downloads, builds, or updates plugins and needs no Rust compiler; runtime configuration only enables compiled plugins | ADR 0012 sections 8-9; M4-0b `--plugins` |
+| U14 | A missing, disabled, or incompatible plugin never implies data loss, deletes nothing, and triggers no repair storm; unrelated startup recovery still runs | ADR 0012 section 14; M4-0b, M6, M7 |
 
 ## Retained intent from the inspected plan
 
@@ -75,7 +79,9 @@ namespace change, atomic directory replacement, server-side copy, and ETags
 (ADR 0011 section 2). M3-3 puts the WebDAV handler on them (ADR 0011
 section 3): U4's mount path now serves files over `/dav`. M3-4 tested it
 with real rclone mounts on Linux and Windows (ADR 0011 section 4); the
-server's tests pass on Windows. U2,
+server's tests pass on Windows. U11-U14 (hoster plugins) are designed in
+ADR 0012 and not implemented: the core still has one package and localdisk as
+its only, closed backend kind. U2,
 U5, U7, and U8 are not
 implemented, and
 U3/U9 behavior beyond that is not either. See

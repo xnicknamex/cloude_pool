@@ -2,6 +2,8 @@
 
 Language status: **Rust accepted by the owner; M1a, M1b, M2, and M3-1 to M3-4 implemented (full checks on Linux; the test suite also on Windows)**
 (selected toolchain and crates are recorded in ADR 0003 and ADR 0004).
+Hoster plugins: build-time Rust crates per ADR 0012 (owner decisions
+2026-12-09; detailed design proposed, not implemented).
 Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
 the v2 plan, and the explicit Rust selection. This document turns that assessment
 into implementation tasks; it is not a new source-code audit or a resolved build.
@@ -21,8 +23,10 @@ See [sources](sources.md) for the assessment's primary-source register.
 
 ## 1. Decisions versus candidates
 
-The language, one daemon, one initial Cargo package, shared services, SQLite,
-and provider-independent M1-M7 sequence are fixed by the current plan. The exact
+The language, one daemon, shared services, SQLite, and the provider-independent
+M1-M7 sequence are fixed by the current plan. One Cargo package held through
+M3-4; the owner accepted a two-package workspace (core plus backend SDK, ADR
+0012 decision D1, 2026-12-10; implemented in M4-0a) and external plugin crates combined by a deployment crate. The exact
 crate versions/features and detailed file format are not selected by this ZIP.
 Do not reopen the language comparison as the next task.
 
@@ -35,11 +39,12 @@ Do not reopen the language comparison as the next task.
 | SQLite alternative | rusqlite behind a bounded database worker | Use instead if driver/backup evaluation warrants; do not casually mix both |
 | Human passwords | **Selected (M2-1, ADR 0009):** argon2 0.6.0, Argon2id m=19 MiB t=2 p=1, at most 2 concurrent, refused beyond; rpassword 7.5.5 for no-echo prompts | rpassword's unsafe termios/console FFI reviewed; Windows prompt untested |
 | Browser sessions | **Selected (M2-1, ADR 0009):** own SQLite session table (SHA-256 token hashes), not tower-sessions | Canonical authorization/revocation in transactional metadata; no in-memory session flags |
-| TLS | **Selected (M2-2, ADR 0010):** rustls 0.23.48 with the aws-lc-rs provider (ring provider deprecated: no post-quantum key exchange), tokio-rustls 0.26.6, rcgen 0.14.12 for the generated self-signed certificate | aws-lc-sys native C/asm builds with the C compiler on Linux; Windows build untested; ISC and BSD-3-Clause allowed globally (owner, 2026-12-08) |
+| TLS | **Selected (M2-2, ADR 0010):** rustls 0.23.48 with the aws-lc-rs provider (ring provider deprecated: no post-quantum key exchange), tokio-rustls 0.26.6, rcgen 0.14.12 for the generated self-signed certificate | aws-lc-sys native C/asm builds with the C compiler on Linux and with MSVC on Windows (owner run and CI, M3-4); ISC and BSD-3-Clause allowed globally (owner, 2026-12-08) |
 | Framed AEAD | **Selected (ADR 0004):** aes-gcm 0.11.1, AES-256-GCM, HKDF-SHA256 per-version keys | Owner chose AES-256-GCM; no silent cipher replacement |
-| Erasure coding | **Selected (ADR 0004):** reed-solomon-simd 3.1.0; reed-solomon-erasure rejected (unmaintained, advisories) | Crate-scoped BSD-3-Clause exception approved by the owner (2026-12-08); binaries must carry its notice; NEON engine untested |
+| Erasure coding | **Selected (ADR 0004):** reed-solomon-simd 3.1.0; reed-solomon-erasure rejected (unmaintained, advisories) | BSD-3-Clause first allowed for this crate only, then globally (owner, 2026-12-08, ADR 0010); binaries must carry its notice; NEON engine untested |
 | Randomness and in-future concurrency | **Selected (M1b-4, ADR 0007):** getrandom 0.4.4 (version salts), futures-util 0.3.34 (bounded `buffer_unordered` transfers) | Both were already in the lock through sqlx/dev dependencies |
-| Future provider HTTP | reqwest; possibly OpenDAL inside selected adapters | M8 only; preserve provider-specific capabilities and outcomes |
+| Hoster plugins | **Owner decision (2026-12-09, ADR 0012):** build-time Rust crates from external repositories, combined by a deployment crate; proposed SDK crate `cloude_pool_backend` (tokio io-util and thiserror only) | No dynamic loading, WebAssembly, IPC, or catalogs. Compatibility is enforced by Cargo resolution and type identity (checked with scratch crates, ADR 0012 section 7). Plugins are trusted code. |
+| Future provider HTTP | reqwest; possibly OpenDAL inside selected external plugins | M8 only; a plugin's own dependency, reviewed per deployment (`cargo deny` on the deployment); rustls users pick their crypto provider explicitly |
 
 These are candidates/directions, not an installed or proven-compatible dependency
 set. Keep libraries behind the module boundaries in [architecture](architecture.md).
@@ -98,6 +103,11 @@ mount endpoints in M3. All tests use local simulated storage and loopback TLS.
 ## 4. Metadata and recovery
 
 Use a controlled write path, small read concurrency, and short SQL transactions.
+SQLx 0.9.1 runs each migration in a transaction unless its first line is
+`-- no-transaction`. `PRAGMA foreign_keys` cannot change inside a
+transaction. A no-transaction migration's bookkeeping row is written after
+the script, so such a script must be safe to run twice. The tested
+procedure for rebuilding `accounts` is in ADR 0012 section 11.
 Persist intent before external effects, verify results, then commit state. No
 network transfer or slow coding operation runs inside a transaction. SQLx's async
 interface uses worker threads for blocking SQLite; do not infer unlimited write
@@ -177,7 +187,10 @@ Linux/Windows client compatibility or client-cache durability.
 
 ## 8. Commands after code exists
 
-**These commands run against the M1a package** (release build not yet part of CI):
+**These commands run against the current package** (release build not yet part of CI).
+Once the workspace exists (ADR 0012, M4-0a), add `--workspace` to `cargo check`,
+`clippy`, and `test`; at the root of a workspace with a root package, they
+otherwise cover only the root package:
 
 ```bash
 cargo fmt --all -- --check
@@ -208,9 +221,10 @@ a passing mount test. See R1/R6 in [sources](sources.md).
 | M1b | Exact-byte format fixtures, complete decode sets, real local data plane, bounded resources, crash/restore |
 | M2 | Owner/session/device enforcement, revocation fences, bounded password work |
 | M3 | All DAV gates, real locks, protocol/error mapping, actual Linux/Windows mounts |
-| M4-M6 | Shared browser/mount services, unequal hosts, policy/failure races, safe cleanup |
-| M7 | Integrated offline acceptance, release-mode measurements, target builds, dependency/security review |
-| M8-M9 | Approved real provider implementation/probes and repeat acceptance with synthetic data |
+| M4-0 | SDK workspace, plugin descriptor and `PluginSet`, generic registry (migration 0008), per-account availability; all existing tests unchanged |
+| M4-M6 | Shared browser/mount services, unequal hosts, policy/failure races, safe cleanup, plugin availability in the health model |
+| M7 | Integrated offline acceptance, release-mode measurements, target builds, dependency/security review, external plugin composition with synthetic plugins |
+| M8-M9 | Approved real provider plugins in external repositories, probes, repeat acceptance with synthetic data, deployment rebuild drill |
 
 No Rust compile, integration test, mount, benchmark, dependency audit, or cloud
 experiment is claimed by this document. The [verification record](verification.md)

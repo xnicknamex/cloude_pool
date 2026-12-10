@@ -185,3 +185,19 @@ CLI:
   - Windows key-file ACLs;
   - removing an account that is a backup destination (no account removal
     exists yet; `set_accounts` refuses removed accounts).
+
+**Hoster plugins ([ADR 0012](0012-hoster-plugins.md) section 17, proposed).**
+The checkpoint format and the restore procedure do not change.
+- **Restoring without a plugin.** Checkpoints already carry each
+  account's backend id. A restore into a binary that lacks a referenced
+  plugin succeeds, and those accounts are unavailable with a reason.
+- **Restore sources.** Restoring from a provider-backed destination (M8)
+  opens it through the plugin factory, without the metadata database.
+  The location and credentials come from the operator at restore time,
+  never only from inside the backup.
+- **Pre-0008 checkpoints** restore through the normal migration path. The
+  0008 table rebuild must be tested on a restored pre-0008 snapshot
+  (M4-0b).
+- **Deployment recovery** needs the deployment project, its `Cargo.lock`,
+  and archived plugin sources, kept outside the pool like the recovery
+  key.

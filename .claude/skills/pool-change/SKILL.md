@@ -35,8 +35,9 @@ not cloud traffic or an unsolicited broad rewrite. Load only relevant references
 Read `CLAUDE.md`, `docs/requirements.md`, the relevant roadmap/design/decision
 sections, and actual source/tests. Rust is accepted by the owner. The current
 implementation state, owner decisions, and next slice are in `CLAUDE.md` and
-`docs/handoff.md` (M1a through M3-1 exist as of 2026-12-08); trust those and the
-code over any status written in this skill. The Python prototype was removed.
+`docs/handoff.md`; trust those and the code over any status written in this
+skill. Hoster plugins follow ADR 0012: build-time Rust crates outside this
+repository, combined by a deployment crate; proposed, not implemented. The Python prototype was removed.
 A planned filename is not existing code.
 
 Keep M1-M7 provider-independent: local simulated accounts exercise the real
@@ -46,7 +47,8 @@ Respect unequal account counts; no smallest-host width rule. Keep owner login,
 mount credentials, provider credentials, and data keys distinct.
 
 For authorized code, add behavior/failure tests, implement a bounded change, and
-run actual focused/full checks. Use one Cargo package and modules with behavior, not an
+run actual focused/full checks. Use the existing package (plus the SDK crate
+from M4-0a, owner decision D1) and modules with behavior, not an
 empty future tree. Read actual contracts before porting historical examples.
 
 ## Protect state

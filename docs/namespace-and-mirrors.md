@@ -262,6 +262,17 @@ confirmation; reject stale plans. Server-side authorization is required even if
 the UI disables a button. Bound pagination, traversal, job fan-out, and preview
 cost. Return summaries without provider secrets.
 
+Host and account management pages are generic over compiled plugins
+([ADR 0012](decisions/0012-hoster-plugins.md) section 15):
+- forms come from each plugin's configuration descriptor;
+- each account shows its plugin id and version, layout, and precise
+  availability reason;
+- an account whose plugin is not in this build stays listed with its
+  placements.
+
+Mirror policies name hosts, never plugins. A missing plugin does not
+change desired membership.
+
 ## 9. Acceptance cases
 
 Test: empty nested dirs and restore; same tree in admin/mount; 5/8/13-account

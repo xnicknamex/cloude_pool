@@ -1178,6 +1178,76 @@ async fn put_preconditions_hold_at_commit_not_only_at_the_start() {
     assert_eq!(app.versions_in("staged").await, 0);
 }
 
+/// An ETag condition in the `If` header pins the file like `If-Match`
+/// does: a PUT conditional on it fails at commit if another write landed
+/// while it uploaded, and COPY and MOVE honor their conditions.
+#[tokio::test]
+async fn if_header_etag_conditions_hold_at_commit_too() {
+    let app = App::new().await;
+    let etag = app.put("/dav/f", b"v1").await.etag();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let upload = app.send(
+        app.req("PUT", "/dav/f")
+            .header("if", format!("([{etag}])"))
+            .header("content-length", 2 * STRIPE)
+            .body(body)
+            .unwrap(),
+    );
+    let feed = async {
+        tx.send(Ok(Bytes::from(data(STRIPE as u64, 62))))
+            .await
+            .unwrap();
+        tx.send(Ok(Bytes::from(data(STRIPE as u64, 63))))
+            .await
+            .unwrap();
+        app.clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            app.put("/dav/f", b"v2").await.status,
+            StatusCode::NO_CONTENT
+        );
+        drop(tx);
+    };
+    let (reply, ()) = tokio::join!(upload, feed);
+    assert_eq!(reply.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(app.get("/dav/f").await.body, b"v2");
+    assert_eq!(app.versions_in("staged").await, 0);
+
+    // COPY: a stale tag is refused, the current one copies.
+    let copy = |value: String| {
+        app.req("COPY", "/dav/f")
+            .header("if-match", value)
+            .header("destination", format!("{ORIGIN}/dav/c"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.send(copy(etag.clone())).await.status,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let current = app.get("/dav/f").await.etag();
+    assert_eq!(
+        app.send(copy(current.clone())).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(app.get("/dav/c").await.body, b"v2");
+    // Both forms on one request, seeing the same file, hold together.
+    let both = app
+        .send(
+            app.req("MOVE", "/dav/f")
+                .header("if-match", &current)
+                .header("if", format!("([{current}])"))
+                .header("destination", format!("{ORIGIN}/dav/g"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(both.status, StatusCode::CREATED);
+    assert_eq!(app.get("/dav/g").await.body, b"v2");
+}
+
 // ---------------------------------------------------------------- DAV-2
 
 #[tokio::test]
@@ -1640,6 +1710,7 @@ async fn without_a_data_key_dav_answers_501() {
 async fn concurrent_downloads_are_bounded() {
     let app = App::with(DavOptions {
         max_concurrent_reads: 1,
+        ..DavOptions::default()
     })
     .await;
     let bytes = data(4 * STRIPE as u64, 50);
@@ -1690,6 +1761,10 @@ mod wire {
 
     impl Wire {
         pub async fn start(app: &super::App) -> Self {
+            Self::start_with(app, Limits::default()).await
+        }
+
+        pub async fn start_with(app: &super::App, limits: Limits) -> Self {
             let now = SystemWallClock.unix_ms().unwrap();
             let source = TlsSource::Generated {
                 names: vec!["localhost".to_owned()],
@@ -1703,15 +1778,9 @@ mod wire {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            tokio::spawn(serve(
-                listener,
-                config,
-                app.router.clone(),
-                Limits::default(),
-                async {
-                    let _ = stopped.await;
-                },
-            ));
+            tokio::spawn(serve(listener, config, app.router.clone(), limits, async {
+                let _ = stopped.await;
+            }));
             Self {
                 addr,
                 roots,
@@ -1736,6 +1805,41 @@ mod wire {
             B::Data: Send,
             B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
         {
+            self.connect_on(TcpStream::connect(self.addr).await.unwrap())
+                .await
+        }
+
+        /// [`Wire::connect`] with a small receive window, so that a client
+        /// that stops reading soon stalls the server's writes.
+        pub async fn connect_small_window<B>(
+            &self,
+        ) -> (
+            SendRequest<B>,
+            tokio::task::JoinHandle<Result<(), hyper::Error>>,
+        )
+        where
+            B: hyper::body::Body + Send + 'static,
+            B::Data: Send,
+            B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(8 * 1024).unwrap();
+            self.connect_on(socket.connect(self.addr).await.unwrap())
+                .await
+        }
+
+        async fn connect_on<B>(
+            &self,
+            tcp: TcpStream,
+        ) -> (
+            SendRequest<B>,
+            tokio::task::JoinHandle<Result<(), hyper::Error>>,
+        )
+        where
+            B: hyper::body::Body + Send + 'static,
+            B::Data: Send,
+            B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        {
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let mut config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -1743,7 +1847,6 @@ mod wire {
                 .with_root_certificates(self.roots.clone())
                 .with_no_client_auth();
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            let tcp = TcpStream::connect(self.addr).await.unwrap();
             let tls = TlsConnector::from(Arc::new(config))
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
                 .await
@@ -1870,4 +1973,183 @@ async fn on_the_wire_a_failed_download_is_cut_short_and_a_dropped_upload_changes
     let app = app.restart().await;
     assert_eq!(app.versions_in("staged").await, 0);
     assert_eq!(app.get("/dav/big").await.body, bytes);
+}
+
+// ---------------------------------------------------------------- stalls (M3-5)
+
+/// Limits short enough for a test, long enough for loopback.
+const STALL: Duration = Duration::from_millis(400);
+
+fn stall_limits() -> cloude_pool::http::server::Limits {
+    cloude_pool::http::server::Limits {
+        write_stall: STALL,
+        header_timeout: Duration::from_secs(1),
+        ..cloude_pool::http::server::Limits::default()
+    }
+}
+
+fn stall_options() -> DavOptions {
+    DavOptions {
+        max_concurrent_reads: 1,
+        read_permit_wait: STALL,
+        body_idle: STALL,
+    }
+}
+
+/// A client that stops sending its upload gets 408 and loses the
+/// connection; the upload's staged version is abandoned at once and the
+/// file keeps its old version.
+#[tokio::test]
+async fn on_the_wire_an_upload_that_stops_sending_times_out() {
+    let app = App::with(stall_options()).await;
+    app.put("/dav/f", b"old").await;
+    let wire = wire::Wire::start_with(&app, stall_limits()).await;
+
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, std::io::Error>>(1);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let (mut sender, conn) = wire.connect().await;
+    let request = Request::put("/dav/f")
+        .header("host", wire.host())
+        .header("authorization", &app.rw)
+        .header("content-length", 4 * STRIPE)
+        .body(http_body_util::StreamBody::new(stream))
+        .unwrap();
+    let pending = tokio::spawn(async move { sender.send_request(request).await });
+    tx.send(Ok(hyper::body::Frame::data(Bytes::from(data(
+        STRIPE as u64,
+        90,
+    )))))
+    .await
+    .unwrap();
+    // The client keeps its connection open but sends nothing more.
+    let response = tokio::time::timeout(Duration::from_secs(20), pending)
+        .await
+        .expect("the server answers a stalled upload")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 408);
+    assert_eq!(response.headers()["connection"], "close");
+    let ended = tokio::time::timeout(Duration::from_secs(20), conn).await;
+    assert!(ended.is_ok(), "the server closes the connection");
+    drop(tx);
+    assert_eq!(app.versions_in("staged").await, 0);
+    assert_eq!(app.get("/dav/f").await.body, b"old");
+
+    // A slow but steady upload, pausing for less than the limit, is fine.
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, std::io::Error>>(1);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let (mut sender, _conn) = wire.connect().await;
+    let request = Request::put("/dav/f")
+        .header("host", wire.host())
+        .header("authorization", &app.rw)
+        .header("content-length", 4 * STRIPE)
+        .body(http_body_util::StreamBody::new(stream))
+        .unwrap();
+    let pending = tokio::spawn(async move { sender.send_request(request).await });
+    let bytes = data(4 * STRIPE as u64, 91);
+    for chunk in bytes.chunks(STRIPE) {
+        tokio::time::sleep(STALL / 2).await;
+        tx.send(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(chunk))))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(response.status(), 204);
+    assert_eq!(app.get("/dav/f").await.body, bytes);
+}
+
+/// A client that stops reading a download loses its connection after the
+/// write stall limit, and its read slot is free again.
+#[tokio::test]
+async fn on_the_wire_a_download_nobody_reads_frees_its_slot() {
+    let app = App::with(stall_options()).await;
+    let bytes = data(32 * STRIPE as u64, 92);
+    app.put("/dav/big", &bytes).await;
+    let wire = wire::Wire::start_with(&app, stall_limits()).await;
+
+    let (mut sender, conn) = wire.connect_small_window().await;
+    let response = sender
+        .send_request(wire::get(&wire, &app.rw, "/dav/big"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // The only read slot is held: another download waits, then gets 503.
+    let busy = app.get("/dav/big").await;
+    assert_unavailable(&busy, "while the slot is held");
+    // The client never reads the body; the server gives up on it. (The
+    // client's connection task cannot notice: it does not read either.)
+    let mut freed = None;
+    for _ in 0..50 {
+        let reply = app.get("/dav/big").await;
+        if reply.status == StatusCode::OK {
+            freed = Some(reply);
+            break;
+        }
+    }
+    assert_eq!(freed.expect("the slot is free again").body, bytes);
+    // What the client gets when it reads at last: a body cut short.
+    let read = tokio::time::timeout(Duration::from_secs(30), async {
+        use http_body_util::BodyExt;
+        response.into_body().collect().await
+    })
+    .await
+    .expect("the body ends");
+    assert!(read.is_err(), "the stalled body was cut off");
+    let _ = conn.await;
+}
+
+/// Neither limit cuts off a request whose handler works for longer than
+/// both (stall.rs: hyper leaves a read pending meanwhile, which is not
+/// timed).
+#[tokio::test]
+async fn on_the_wire_a_long_copy_is_not_cut_off() {
+    let app = App::with(stall_options()).await;
+    let bytes = data(2 * STRIPE as u64, 93);
+    app.put("/dav/src", &bytes).await;
+    let wire = wire::Wire::start_with(&app, stall_limits()).await;
+
+    // Every backend request now waits for the fake clock.
+    app.all_faults(|f| f.set_latency(Duration::from_secs(1)));
+    let (mut sender, _conn) = wire.connect().await;
+    let request = Request::builder()
+        .method("COPY")
+        .uri("/dav/src")
+        .header("host", wire.host())
+        .header("authorization", &app.rw)
+        .header("destination", format!("https://{}/dav/dst", wire.host()))
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let pending = tokio::spawn(async move { sender.send_request(request).await });
+    tokio::time::sleep(STALL * 4).await;
+    assert!(!pending.is_finished(), "the copy is still working");
+    app.all_faults(|f| f.set_latency(Duration::ZERO));
+    app.clock.advance(Duration::from_secs(1));
+    let response = pending.await.unwrap().unwrap();
+    assert_eq!(response.status(), 201);
+    assert_eq!(app.get("/dav/dst").await.body, bytes);
+}
+
+/// hyper's header timeout also closes a kept-alive connection on which no
+/// next request arrives (hyper 1.13.1 starts it when it begins reading a
+/// request head).
+#[tokio::test]
+async fn on_the_wire_an_idle_kept_alive_connection_is_closed() {
+    let app = App::new().await;
+    app.put("/dav/f", b"x").await;
+    let wire = wire::Wire::start_with(&app, stall_limits()).await;
+    let (mut sender, conn) = wire.connect().await;
+    let response = sender
+        .send_request(wire::get(&wire, &app.rw, "/dav/f"))
+        .await
+        .unwrap();
+    assert_eq!(wire::body_text(response).await, (200, b"x".to_vec()));
+    let ended = tokio::time::timeout(Duration::from_secs(10), conn).await;
+    assert!(ended.is_ok(), "the idle connection is closed by the server");
 }

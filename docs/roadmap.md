@@ -8,13 +8,22 @@ and M1b-5 (key storage, backup/restore, ADR 0008) are implemented. M2 is
 implemented: M2-1 (owner, sessions, device credentials, commit fence; ADR
 0009), M2-2 (HTTPS service, authentication boundaries; ADR 0010), and M2-3
 (login rate limits, log check, gate; ADR 0010), with the M2 gate recorded in
-[verification](verification.md) for Linux only. M3 is in progress (ADR
-0011): M3-1 (row-granular streaming reads), M3-2 (namespace operations
+[verification](verification.md) for Linux only. M3 is complete (ADR
+0011; the owner accepted its gate on 2026-12-10): M3-1 (row-granular streaming reads), M3-2 (namespace operations
 and persistent locks), and M3-3 (the WebDAV handler) are implemented; M3-4
 (rclone mounts, the gate) is implemented with Linux and Windows clients,
-and the server's tests pass on Windows; the M3 gate awaits the owner's
-acceptance. A phase's written test cases are not
+and the server's tests pass on Windows; M3-5 (atomic preconditions, stall
+limits) is implemented, with its tests passing on Linux and Windows. A phase's written test cases are not
 execution evidence. Real cloud use is deliberately late.
+
+**Hoster plugins (owner decisions 2026-12-09, [ADR 0012](decisions/0012-hoster-plugins.md)).**
+- Real hosters will be build-time Rust plugins from external repositories.
+  A deployment crate combines them with the core; the core never changes
+  for a new hoster.
+- Two slices, M4-0a and M4-0b, establish the boundary before the M4 UI.
+- M7 verifies external composition with synthetic plugins; M8 builds real
+  plugins outside this repository.
+- None of this is implemented yet.
 
 ## Phase boundary
 
@@ -92,6 +101,19 @@ CSRF. Test restore revocation and no secret-bearing logs.
 
 ## M3 - Authenticated WebDAV and mounts, still entirely local
 
+**Complete: gate accepted by the owner on 2026-12-10.** The evidence is in
+[verification](verification.md). The accepted limits are in ADR 0011
+sections 3-5 and [access and mounting](access-and-mounting.md) section 6.
+
+Supported for M3:
+- rclone on Linux (FUSE);
+- rclone on Windows 11 (WinFsp), against a server on Linux.
+
+Not covered by the acceptance:
+- a mount against a server running on Windows;
+- other WebDAV clients;
+- aarch64.
+
 Wire a DAV adapter to the real namespace/data plane. Cover GET/HEAD/ranges,
 PUT, MKCOL, PROPFIND, MOVE, COPY, DELETE, supported properties, and LOCK/UNLOCK
 semantics. Authenticate even discovery/listing methods and both MOVE/COPY paths.
@@ -104,7 +126,11 @@ WebDAV handler (owner decision: not dav-server; implemented 2026-12-08 with
 DAV-1 to DAV-5 as regression tests); M3-4 rclone mounts and the gate
 (implemented 2026-12-09: 15 rclone gate tests on Linux, 13 with the
 Windows client against the server in WSL2; the server's tests also pass
-on Windows).
+on Windows); M3-5 follow-up (implemented 2026-12-10; server tests pass on Linux and
+Windows:
+`If-Match` and `If` ETag conditions pinned into DELETE, MOVE, and COPY;
+limits for stalled bodies, stalled downloads, and the read-slot wait;
+ADR 0011 section 5).
 
 Before wiring DAV GET, replace whole-stripe reads with row-granular streaming
 reads (ADR 0007 section 5; done in M3-1). The M1b-4 read path downloads k whole shard objects
@@ -143,6 +169,77 @@ real locks shared with the admin, and correct availability errors. DAV-6 (a
 reviewed patched dav-server release) no longer applies: the owner chose an
 own handler (ADR 0011).
 
+## M4-0 - Backend plugin boundary (before the M4 UI; not started)
+
+See [ADR 0012](decisions/0012-hoster-plugins.md) sections 5-14 and 18
+(revision 2 answers an independent code review).
+These slices bring no provider code, no live traffic, and no change to
+the storage format.
+
+**M4-0a: SDK and composition.**
+- Make a two-package workspace (core plus the dedicated
+  `cloude_pool_backend` SDK, an owner decision) and move the existing
+  contract types into the SDK unchanged. Then:
+  - a public `ListCursor` constructor and range/list helpers;
+  - `#[non_exhaustive]` where the types will grow.
+- Separate the outcome guarantees (ADR 0012 section 6.2):
+  - add `read_after_write` and `settled_put_absence`;
+  - put reconciliation uses settled absence, not `consistent_listing`;
+  - localdisk claims all three, so its behavior is unchanged.
+- Fix localdisk returning `Io` after an object is already published
+  (the directory fsync after the link); it must be `UnknownOutcome`.
+- Add the plugin descriptor and factory (`PluginInfo`, `BackendPlugin`)
+  and `PluginSet`, which checks id grammar and rejects duplicates.
+- Make localdisk the built-in plugin `localdisk`.
+- Move the CLI into `cloude_pool::cli::run(plugins)`; the core binary
+  passes only the built-ins.
+- Turn `tests/backend.rs`'s contract into the SDK's capability-aware suite.
+
+Gate:
+- every existing test passes with only import changes;
+- an ambiguous put on a backend without settled absence stays unknown;
+- an error after publication is never recorded as absent;
+- duplicate and invalid ids are rejected;
+- the full gate with `--workspace` passes on Linux and Windows CI.
+
+**M4-0b: generic registry and availability.**
+- Migration 0008 (ADR 0012 section 11):
+  - a `-- no-transaction` rebuild of `accounts` that only relaxes the
+    backend CHECK: foreign keys off, the cross-table trigger dropped and
+    recreated, the AUTOINCREMENT high-water mark preserved, a
+    foreign-key guard, and safe to run twice;
+  - new tables `account_storage` (immutable storage identity, layout,
+    provider account confirmed once) and `account_settings`;
+  - localdisk rows, columns, ids, and root protections are unchanged.
+- An unknown plugin id is no longer "corrupt".
+- Storage identity and provider account are unique pool-wide; an account
+  is placed only after its provider identity is confirmed (owner
+  decision D6, accepted).
+- Accounts are opened one by one, with a reason for each unavailable one
+  (plugin missing, plugin disabled, open failed, layout unsupported). One
+  bad account no longer aborts `serve`.
+- Add the `serve --plugins` allowlist and `cloude_pool plugins`.
+- New accounts and changed settings take effect at the next start (owner
+  decision D5, a temporary measure that the M6 shared registry
+  replaces). Lifecycle toggles act at once, as today, and disabled
+  accounts stay readable and cleanable.
+- Add a test-only second plugin in `tests/common`.
+
+Gate:
+- migrating a populated 0007 database keeps ids, the AUTOINCREMENT mark,
+  foreign keys, index and trigger texts, and trigger behavior;
+- the migration survives a re-run, an injected failure, and an orphan
+  reference (the guard trips);
+- a pre-0008 checkpoint restores with the new binary;
+- a start without a plugin differs from a start with it only in cleanup
+  that stays pending on the affected accounts. Legitimate recovery still
+  runs: staged versions are abandoned and reservations released. The
+  reason is reported, reads are served by other hosts, and nothing is
+  placed on those accounts;
+- starting with the plugin again reopens the same accounts, and pending
+  cleanup resumes;
+- unavailable never becomes `NotFound` or absent.
+
 ## M4 - Authenticated admin directory browser and visibility
 
 Build the directory/file tree, breadcrumbs, creation/rename/delete actions through
@@ -156,6 +253,19 @@ a local directory, chosen hosts/accounts, or both; retention; "back up now";
 the last checkpoints with per-destination status and failures; and a
 schedule run by the daemon. Show the recovery-point age, and keep restore an
 offline CLI operation into an empty state directory.
+
+Add host and account administration that is plugin-aware
+([ADR 0012](decisions/0012-hoster-plugins.md) section 15):
+- forms rendered from each compiled plugin's configuration descriptor,
+  with no provider-specific code in the core;
+- create hosts with the plugin's failure-domain hint;
+- add accounts after validation, without network access;
+- enable or disable accounts;
+- show each account's plugin, layout, and precise availability reason;
+- an explicit "check account" action.
+
+Installing a plugin creates no account and sends no traffic.
+`add-local-account` stays as a CLI.
 
 Gate: browser and mount observe the same tree; safe pagination and escaped file
 names; counters handle partial/degraded/blocked mirrors; no full-tree unbounded
@@ -175,7 +285,8 @@ explicit recursive mode can reset them after a preview.
 Gate: backfill existing content, new-child inheritance, unequal counts, offline/full
 host blocking, inherited moves, duplicate action submissions, cancellation,
 policy changes during uploads, concurrent removals, stale job fencing, and restart
-all converge safely. Deleting the last safe mirror is rejected; a removed target
+all converge safely. Mirror policies name hosts, never plugins: a host
+whose accounts lack their plugin keeps its desired membership. Deleting the last safe mirror is rejected; a removed target
 is not recreated by the background reconciler. File deletion and mirror removal
 are different operations. All tests run on local simulated hosts.
 
@@ -186,6 +297,24 @@ expiry, whole-host outages, rate limits, full/unknown quota, missing/corrupt sha
 drain, explicit permanent loss, outage grace/review, restoration, audit, and alerts.
 Use a fake clock for retry/grace tests. Implement copy-before-reconstruct repair,
 source pinning, safe GC, tombstones, scrub, and recoverable queued deletion.
+
+Fold the plugin availability reasons of M4-0b into the health model:
+- a missing or disabled plugin is a configuration state;
+- it causes no retry or backoff storm and no automatic long-outage repair;
+- it is never loss evidence;
+- the owner may still start repair explicitly.
+
+Also from ADR 0012 (sections 6.2, 12, and 13):
+- **Deadlines.** Enforce an outer deadline on every backend operation;
+  a timed-out put is an unknown outcome.
+- **Shared account-backend registry.** It ends the restart-based
+  activation of M4-0b (D5): new accounts, settings, credentials, and
+  reconnections apply while the daemon runs, and in-flight operations
+  keep the instance they started with.
+- **Credential handle.** Generation-checked `replace` for rotated
+  tokens, encrypted `account_secrets`, the `Secret` field kind, and
+  refusal of a credential for another provider account.
+- Secrets are encrypted in the metadata database (decision D3).
 
 Gate: two-account failure tolerance under a complete distinct-account 3+2 layout;
 whole-host survival only where another usable mirror exists; fail correctly with
@@ -208,6 +337,21 @@ packaging, structured redacted logs,
 and health/metrics without secrets. Finish locally testable admin features and
 security tests before introducing providers.
 
+Verify external plugin composition with synthetic plugins only (ADR 0012
+sections 9 and 19):
+- two fixture plugin crates outside the workspace, one by path and one
+  from a local `file://` git repository, built into one deployment binary;
+- duplicate ids rejected;
+- an incompatible SDK version fails at resolution, and a second SDK copy
+  fails to compile;
+- removing and re-adding a plugin in the build keeps all state;
+- `cargo deny` runs on the deployment with an explicit source allowlist;
+- resolution is reproducible from the committed lockfile;
+- the core repository is unchanged by adding a plugin.
+
+All of it runs on Linux and Windows. Reconsider a deployment tool only if
+these tests show friction.
+
 Gate: documented supported environments, all failures actionable, reproducible
 backup/recovery, no claimed durability from unflushed client caches, and no open
 critical data-loss/access-control defects. Mark untested platforms incomplete.
@@ -215,8 +359,12 @@ critical data-loss/access-control defects. Mark untested platforms incomplete.
 ## M8 - Real provider feasibility, adapters, and bounded probes (late)
 
 Now check permitted account use and official APIs for chosen candidates. Implement
-one adapter at a time behind the established contract, using offline HTTP fixtures
-first. Add the Rust probe and its owned-run manifest/budgets. Obtain explicit
+one provider plugin at a time in an external repository, against the SDK
+contract (ADR 0012), using offline HTTP fixtures and the SDK contract suite
+first. Standardize interactive authentication flows only now, with a real
+provider to validate them, and decide SDK distribution (ADR 0012 D2) before
+any third-party plugin. Add the generic Rust probe (core, runs against any
+compiled plugin) and its owned-run manifest/budgets. Obtain explicit
 authorization for each live experiment; use dedicated accounts and synthetic data.
 
 Gate: low-volume put/list/get/range/delete, token refresh, quota lag, stale and
@@ -228,7 +376,8 @@ silently weakening the stored format, security, or protection promises.
 
 Repeat applicable M3-M7 scenarios against approved real providers using disposable
 data. Test real reauthentication, bandwidth/quota behavior, correlated outages,
-mirror removal cleanup, and a clean-machine restore. Verify monitoring and backup
+mirror removal cleanup, and a clean-machine restore, including rebuilding
+the server from the deployment project and archived plugin sources. Verify monitoring and backup
 operation in the intended deployment. Only then consider valuable data.
 
 Gate: explicit provider capability evidence, actual mount compatibility, tested

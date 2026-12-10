@@ -8,13 +8,35 @@ paths:
 ---
 # Account/backend boundary
 
-M1-M7 use localdisk and deterministic faults only. Real provider adapters and
+M1-M7 use localdisk, deterministic faults, and synthetic test plugins only. Real provider adapters and
 probes start at M8 after local acceptance. Do not read live credentials or send
 storage-provider traffic without explicit permission even then.
 
-Read the actual Rust backend trait once it exists; the removed Python shape
-is a historical reference, not the new contract. Keep provider SDK/auth quirks
-inside hosts. Distinguish finite, unknown, and unlimited limits and account-
+Read the actual Rust backend trait (`src/hosts/backend.rs`; the SDK crate
+of ADR 0012 once it exists). The removed Python shape is a historical
+reference, not the contract.
+
+Hoster plugins (ADR 0012):
+- Real hosters are build-time Rust plugin crates in external repositories.
+  The core gets no provider modules, provider Cargo features, or provider
+  lists, and a new hoster needs no core change.
+- A plugin implements behavior; it is not a host or an account. Its id is
+  declared by the plugin and stored as data. Account location and layout
+  are immutable.
+- A missing or disabled plugin makes accounts unavailable with a reason.
+  It never becomes NotFound, absence, loss, deletion, or repair.
+- Plugins are trusted code, not a sandbox.
+- Never download or build external plugin code without authorization.
+- NotFound is authoritative absence. A put error other than UnknownOutcome
+  means nothing was or will be published. Settled absence after an
+  ambiguous put and listing consistency are separate capabilities (ADR
+  0012 section 6.2).
+- Storage identity and provider account are immutable. Pool accounts
+  never share a provider account, and a new credential cannot redirect an
+  account. Plugins never get the database or keys, only their own
+  account's credential handle.
+
+Keep provider SDK/auth quirks inside the plugin. Distinguish finite, unknown, and unlimited limits and account-
 specific capabilities. Support bounded streaming, cooperative cancellation,
 ambiguous upload reconciliation, pagination completeness, retry metadata, and
 typed outcomes. A cancelled request does not prove a put did not succeed.

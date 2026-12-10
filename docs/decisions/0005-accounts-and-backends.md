@@ -4,6 +4,36 @@ Status: **implemented as M1b-2 (2026-12-08).** These are implementation
 decisions within architecture section 4 and docs/failure-handling.md. Real
 provider adapters remain M8.
 
+**Superseded in part by [ADR 0012](0012-hoster-plugins.md) (2026-12-09).**
+What is still valid:
+- The contract in section 2.
+- Localdisk (section 3) and the fault wrapper (section 4).
+- The registry rules in section 1: no hard deletes, immutable identity, a
+  lifecycle kept separate from observations, and unknown limits never
+  treated as unlimited. These stay valid and implemented.
+
+What changes (proposed, not implemented):
+- Real provider adapters will be external plugin crates, not modules of
+  `src/hosts/`.
+- The contract types move into a backend SDK crate and are re-exported
+  here.
+- `ListCursor` and the range/list helpers become constructible outside
+  the crate.
+- The closed `AccountBackend::LocalDisk` enum and the
+  `backend IN ('localdisk')` constraint become a generic plugin id,
+  location, layout, and settings (planned migration 0008). The stored value
+  `localdisk` stays the built-in plugin's id.
+- `tests/backend.rs`'s contract becomes a reusable, capability-aware suite;
+  its exact-quota checks stay localdisk-only.
+- Revision 2 of ADR 0012 (2026-12-10) found two things here:
+  - `consistent_listing` (section 2) is also used by the pool as proof
+    that an ambiguous put published nothing. That is a different
+    guarantee, and it becomes its own capability.
+  - Localdisk returns `Io` if the directory fsync fails after the object
+    is already linked; that is fixed in M4-0a.
+
+  The publication order in section 3 itself is unchanged.
+
 ## 1. Registry (`src/hosts/registry.rs`, migration 0002)
 
 - **Hosts:** a label (unique, case-insensitive) and a failure-domain label.
