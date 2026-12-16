@@ -58,7 +58,8 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   deployment crate;
 - adding a hoster changes no core source; the server never fetches or
   builds plugins;
-- M4-0a exists (2026-12-10, Linux; committed, CI result pending):
+- M4-0a exists (2026-12-10; follow-up 2026-12-16, CI of `397780a` green
+  on Linux and Windows):
   - the SDK `backend/` holds the contract (outcome guarantees G1-G6, with
     G3-G5 as capabilities), the plugin descriptor and factory, and the
     contract suite (feature `contract`);
@@ -67,9 +68,10 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - the CLI is `src/cli.rs` (`cli::run(plugins)`);
   - put reconciliation uses settled absence (G4);
   - localdisk's error after publication is an unknown outcome (F13);
-- next: M4-0b (migration 0008 as a tested no-transaction rebuild, plugin
-  account tables, per-account availability reasons, `--plugins`,
-  restart-based activation), then the M4 UI;
+  - localdisk reports NotFound only with its `objects` directory present
+    (G1); `contract::settled_put_absence` checks G4;
+- next: M4-0b, then the M4 UI, tracked as GitHub issues in milestone M4
+  (`docs/handoff.md` section 6);
 - owner decisions D1-D6 made 2026-12-10:
   - SDK crate and workspace;
   - SDK by git patch through M7, with publication and license still open;
@@ -101,7 +103,8 @@ bundled SQLite and aws-lc-sys (TLS). Tests use temporary local folders only. CI
 repository was pushed to its private GitHub remote (2026-12-08). Check the
 Actions results before relying on them. The run of `e5ce75f` (M3-4) passed on
 both: fmt, clippy `-D warnings`, and the tests on `ubuntu-latest` and
-`windows-latest`, deny on Linux (owner report, 2026-12-09). The full test suite
+`windows-latest`, deny on Linux (owner report, 2026-12-09); so did the run of
+`397780a` (M4-0a and its follow-up; owner report, 2026-12-16). The full test suite
 also passed natively on the owner's Windows host; audit has only run on Linux.
 
 ## Requirements and implementation order
@@ -133,8 +136,9 @@ crate names.
 
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
-questions), the verification practice, and the next step (M4-0b, then
-M4).
+questions, GitHub issues per slice), the verification practice, and the
+next step (GitHub milestone M4; `gh issue list --milestone "M4 - Plugin
+registry and admin browser"`).
 
 ## Read on demand
 

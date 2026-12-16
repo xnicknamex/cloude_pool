@@ -172,7 +172,7 @@ real locks shared with the admin, and correct availability errors. DAV-6 (a
 reviewed patched dav-server release) no longer applies: the owner chose an
 own handler (ADR 0011).
 
-## M4-0 - Backend plugin boundary (before the M4 UI; M4-0a implemented 2026-12-10, Linux; M4-0b not started)
+## M4-0 - Backend plugin boundary (before the M4 UI; M4-0a implemented)
 
 See [ADR 0012](decisions/0012-hoster-plugins.md) sections 5-14 and 18
 (revision 2 answers an independent code review).
@@ -210,7 +210,10 @@ Two existing test files changed beyond imports: `tests/placement.rs`
 builds `Quota` and `Capabilities` with constructors (they are
 `#[non_exhaustive]` now), and `tests/backend.rs`'s contract function became
 the SDK suite, with the localdisk-only checks kept as their own test. CI
-on Linux and Windows: started by the push, result not yet recorded.
+of `397780a` (M4-0a with its follow-up) passed on Linux and Windows.
+
+From M4-0b on, progress is tracked in the GitHub milestone M4 (issues
+#1-#9); this document keeps scope and gates.
 
 **M4-0b: generic registry and availability.**
 - Migration 0008 (ADR 0012 section 11):

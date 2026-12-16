@@ -1,8 +1,12 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-10, after M4-0a (backend SDK workspace, plugin set,
-localdisk as the built-in plugin, CLI in the library; Linux only;
-committed and pushed, CI result not yet checked). Before that: M3-5 (atomic DAV preconditions, `/dav` stall
+Updated 2026-12-16: planned work and its progress moved to GitHub
+(milestone M4, issues #1-#16; section 6). Before that, the M4-0a
+follow-up (`397780a`: G1 in localdisk, the G4 suite check, a
+late-consistency fixture, a startup binary test; CI green on Linux and
+Windows). Before that: M4-0a
+(`1619d9f`: backend SDK workspace, plugin set, localdisk as the built-in
+plugin, CLI in the library). Before that: M3-5 (atomic DAV preconditions, `/dav` stall
 limits; committed in `20c7586` with ADR 0012 revision 2 and owner decisions
 D1-D6) and M3-4 (Linux and Windows clients). This is for an agent (Claude Code or a
 person) who starts on another machine with only this repository. Read it
@@ -30,15 +34,18 @@ is written down here for the first time.
 | M3-4 rclone mounts, M3 gate | Implemented: 15 Linux and 13 Windows client gate tests; server tests pass on Windows; **M3 gate accepted by the owner 2026-12-10** | ADR 0011 section 4 | same |
 | M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; committed in `20c7586` | ADR 0011 section 5 | same |
 | Hoster plugin architecture | Owner decisions D1-D6 accepted; design in ADR 0012 revision 2 | ADR 0012 | `docs/verification.md` (concept revision) |
-| M4-0a SDK and composition | Implemented 2026-12-10 on Linux (Arch); committed and pushed; check the CI run (Linux and Windows) | ADR 0012 section 18 | `docs/verification.md` |
-| M4-0b generic registry and availability | Not started | ADR 0012 sections 11-14, 18 | `docs/verification.md` (migration 0008 experiment) |
-| M4-M8 | Not started | - | `docs/roadmap.md` |
+| M4-0a SDK and composition | Implemented 2026-12-10 (`1619d9f`), follow-up 2026-12-16 (`397780a`); CI of `397780a` green on Linux and Windows | ADR 0012 section 18 | `docs/verification.md` |
 
-State after the M4-0a follow-up (2026-12-16, not committed):
+This table records finished work. What is planned or in progress (M4-0b
+onward) is tracked on GitHub, not here (section 6); scope and gates stay
+in `docs/roadmap.md` and the ADRs.
+
+State after the M4-0a follow-up (`397780a`, 2026-12-16):
 `cargo test --locked --workspace --all-targets` gives 361 passed, 0
 failed, 33 ignored, plus the harness-less `plugin_startup` binary (5
 cases); fmt, clippy (workspace and the SDK alone), deny, and audit pass
-on Linux. Windows and CI have not run M4-0a or the follow-up.
+on Linux. The CI run of `397780a` passed every job on Linux and Windows
+(owner report, 2026-12-16). Native Windows outside CI was not run.
 
 State after M3-5: `cargo test --locked --all-targets` gave 338
 passed, 0 failed, 33 ignored (29 of them are the rclone mount tests: 16
@@ -165,6 +172,18 @@ push, no deletion of remote data, synthetic data and temporary folders only.
 - **Commit only when the owner asks.** Work accumulates uncommitted
   between requests. Push only when the owner asks; `origin` is a private
   GitHub repository, created at the owner's request on 2026-12-08.
+- **Work is tracked in GitHub issues** (since 2026-12-16), one issue per
+  slice in a milestone per roadmap milestone. Labels: `slice`, `gate`
+  (closed only by the owner), `owner-decision`, `known-limit` (accepted,
+  not scheduled). Before starting a slice, assign it
+  (`gh issue edit <n> --add-assignee @me`) so no second agent starts it;
+  M4-0a was built twice in parallel before this rule. One branch and one
+  PR per issue; the PR closes the issue and summarizes the verification,
+  the full record still goes in `docs/verification.md`. Pushing the
+  branch and opening the PR follow the rule above (when the owner asks);
+  merging stays with the owner.
+- Status lives in the issues, not in these documents: do not add "not
+  started" or "next" lists here; close or comment on the issue instead.
 - Report at the end of a slice: what now exists, owner decisions applied,
   any correction to something said earlier (say it plainly, as with ring vs
   aws-lc-rs in M2-2), check results with numbers, mutation results, what was
@@ -263,7 +282,13 @@ status block, and `docs/rust-implementation.md` for any crate selected.
   revision 2). then the M4-0a commit. The remote
   `origin` is a private GitHub repository.
 - M4-0a was built on Arch Linux x86_64 (kernel 7.3.7-arch1-1, rustc
-  1.100.1).
+  1.100.1); its follow-up on the WSL2 machine (Ubuntu 24.04.5, kernel
+  6.18.58.1-microsoft-standard-WSL2).
+- GitHub CLI: `gh` 2.107.0 in `~/.local/bin/gh` on the WSL2 machine
+  (official release, SHA-256 checked against its checksum file),
+  authenticated as the owner's account. It reads issues, PRs, and Actions
+  runs, so CI results no longer need an owner report there. Another
+  machine needs its own install and `gh auth login`.
 
 ### Continuing on another machine
 
@@ -309,46 +334,23 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: M4-0b, then M4
+## 6. Next step: GitHub milestone M4
 
-M4-0a is implemented (ADR 0012 section 18, "M4-0a as implemented"):
-- the SDK workspace;
-- the outcome guarantees split out of `consistent_listing`;
-- `PluginSet`, localdisk as the built-in plugin, the CLI in the library;
-- the reusable contract suite;
-- the F13 fix.
+Planned work is on GitHub: milestone
+[M4 - Plugin registry and admin browser](https://github.com/xnicknamex/cloude_pool/milestone/1).
+- Take the lowest-numbered open `slice` issue whose dependencies are
+  closed, and assign it first (section 3). The first is #1, M4-0b-1
+  (migration 0008); #2 and #3 complete M4-0b.
+- #4 is an owner decision (how the admin UI is built) that blocks the UI
+  slices #5-#8; ask it before starting them.
+- #9 is the M4 gate; the owner closes it.
+- `gh issue list --milestone "M4 - Plugin registry and admin browser"`
+  shows the state.
 
-Its gate passed on Linux. Before relying on it elsewhere:
-- **CI:** M4-0a is pushed. Have the owner check the Actions run: the
-  workflow now runs the checks with `--workspace` and checks the SDK alone
-  (`gh` is not installed here). Record the result in `docs/verification.md`.
-- **Windows:** M4-0a's tests have not run on Windows. The CI run covers
-  that.
+M4-0a is done (ADR 0012 section 18, "M4-0a as implemented"; `1619d9f`
+and `397780a`, CI green on Linux and Windows). The M3 gate was accepted
+by the owner on 2026-12-10. Not covered there: a mount against a server
+running on Windows, other WebDAV clients, aarch64.
 
-Then **M4-0b** (ADR 0012 sections 11-14 and 18):
-- migration 0008, the tested no-transaction rebuild with the
-  `account_storage` and `account_settings` tables;
-- per-account availability with reasons, and one failed account no longer
-  aborting startup (F5);
-- `--plugins` and `cloude_pool plugins`;
-- restart-based activation (D5) and provider-account uniqueness (D6);
-- a test-only second plugin in `tests/common`.
-
-Then M4 (admin UI, including plugin-aware host and account pages), per
-`docs/roadmap.md`. The M3 gate was accepted by the owner on 2026-12-10.
-Not covered there: a mount against a server running on Windows, other
-WebDAV clients, aarch64.
-
-Open points (ADR 0011 sections 3-5):
-- a client that sends a little within every idle limit holds a
-  connection (it needs a device credential);
-- tagged `If` conditions on a resource other than the request URI are
-  checked just before the operation;
-- staged uploads of dropped handlers are reconciled only at the next start;
-- pending uploads that the server refuses (reserved names, read-only or
-  revoked devices) stay pending in rclone forever, visible only in its log;
-- Windows applications are not told about refused commits (without a cache)
-  or refused deletes;
-- the cleanup guard is built on rclone's behavior; other clients unknown;
-- a rare rclone hang after an unmount on Linux (two of fifteen parallel
-  full runs), possibly a copy of the mount in another mount namespace.
+The limits accepted with the M3 gate (ADR 0011 sections 3-5) are issues
+#10-#16, labeled `known-limit`, with no milestone.

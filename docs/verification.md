@@ -4,8 +4,8 @@
 
 **Scope.** On the owner's request, after comparing this M4-0a with a
 second implementation on the branch `m4-0a-sdk-codex` (`83cf961`), three
-of its ideas were carried over and adapted to this code base. Not
-committed.
+of its ideas were carried over and adapted to this code base. Committed
+in `397780a` and pushed at the owner's request.
 
 **Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
 6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
@@ -72,8 +72,13 @@ line) was replaced, and the rerun checked that each mutant compiles:
   without `head`). Both were missing tests: the file-in-place case and
   the published-at-once backend. **Rerun: all killed.**
 
-**Not run:** Windows (native or CI) for these changes; the rclone mount
-tests (no rclone configured in this run).
+**CI (owner report, 2026-12-16):** the run of `397780a` passed every job:
+fmt, clippy (workspace and the SDK alone), and the workspace tests on
+`ubuntu-latest` and `windows-latest`, and deny on Linux. This is also the
+first CI and Windows result for M4-0a (`1619d9f`).
+
+**Not run:** native Windows outside CI; the rclone mount tests (no rclone
+configured in this run).
 
 ## M4-0a - backend SDK and composition (2026-12-10)
 
@@ -222,9 +227,8 @@ script; each ran focused tests, and every file was restored afterwards:
 - **Rerun of the seven:** all killed. **Result: 55 of 55 killed.**
 
 **Not run:**
-- CI: the push starts it; its result was not available when this was
-  written, so the Linux and Windows jobs are unconfirmed;
-- M4-0a on Windows;
+- CI and Windows: not available when this was written; covered later by
+  the CI run of `397780a` (see the follow-up section above);
 - the rclone mount tests (no rclone on this machine; the 29 cases are
   ignored; `serve` now opens accounts through the plugin set, which the
   DAV, auth, and TLS binary tests exercise);
