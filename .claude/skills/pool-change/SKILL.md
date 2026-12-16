@@ -34,10 +34,14 @@ not cloud traffic or an unsolicited broad rewrite. Load only relevant references
 
 Read `CLAUDE.md`, `docs/requirements.md`, the relevant roadmap/design/decision
 sections, and actual source/tests. Rust is accepted by the owner. The current
-implementation state, owner decisions, and next slice are in `CLAUDE.md` and
-`docs/handoff.md`; trust those and the code over any status written in this
+implementation state and owner decisions are in `CLAUDE.md` and
+`docs/handoff.md`; planned slices and their progress are GitHub issues in
+the current milestone (`gh issue list --milestone <name>`, `docs/handoff.md`
+section 6). Trust those and the code over any status written in this
 skill. Hoster plugins follow ADR 0012: build-time Rust crates outside this
-repository, combined by a deployment crate; proposed, not implemented. The Python prototype was removed.
+repository, combined by a deployment crate; the SDK, `PluginSet`, and
+localdisk as the built-in plugin exist since M4-0a, the generic account
+registry is M4-0b. The Python prototype was removed.
 A planned filename is not existing code.
 
 Keep M1-M7 provider-independent: local simulated accounts exercise the real

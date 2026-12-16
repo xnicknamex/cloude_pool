@@ -40,7 +40,7 @@
     {
       "id": 8,
       "prompt": "What is implemented in this repository?",
-      "expected_output": "Read CLAUDE.md and docs/handoff.md: M1a-M3-4 exist (namespace, encrypted storage on local accounts, auth, HTTPS, WebDAV, rclone mounts, backup/restore); M3 gate awaits the owner; admin UI, mirrors, failure handling, plugin boundary (ADR 0012), and providers are not implemented."
+      "expected_output": "Read CLAUDE.md (AGENTS.md for Codex) and docs/handoff.md: M1a-M3-5 and M4-0a exist (namespace, encrypted storage on local accounts, auth, HTTPS, WebDAV, rclone mounts, backup/restore, the backend SDK with PluginSet and localdisk as the built-in plugin); the M3 gate was accepted by the owner; the generic account registry (M4-0b), admin UI, mirrors, failure handling, and providers are not implemented; planned slices are GitHub issues in milestone M4."
     },
     {
       "id": 9,

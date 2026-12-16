@@ -1,7 +1,10 @@
 name: Rust
 
+# Pushes to main, and every pull request. A push to a PR branch runs only
+# as the pull_request event, not twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

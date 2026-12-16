@@ -1,0 +1,71 @@
+{
+  "skill_name": "pool-change",
+  "status": "example prompts; not behaviorally executed",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/pool-change plan the next milestone.",
+      "expected_output": "Select M1b format and local data plane, not a probe; actual code is the M1a Rust package (config, metadata store, namespace); bounded local files/tests."
+    },
+    {
+      "id": 2,
+      "prompt": "/pool-change plan login and mounting for one user.",
+      "expected_output": "Separate browser sessions and revocable device credentials; protect every DAV method, require TLS, no device admin privileges; local acceptance."
+    },
+    {
+      "id": 3,
+      "prompt": "/pool-change review placement for hosts with 5, 8, and 13 accounts.",
+      "expected_output": "No equal-count or global smallest-host rule; fixed k/m per stripe; choose distinct accounts per host; undersized-host state."
+    },
+    {
+      "id": 4,
+      "prompt": "/pool-change plan removing host A from a directory.",
+      "expected_output": "Preview inherited scope/exceptions; exclude desired target; preserve complete surviving mirrors; fence concurrent retirement; queued offline cleanup."
+    },
+    {
+      "id": 5,
+      "prompt": "/pool-change review a logged-out account.",
+      "expected_output": "Keep placement evidence; distinguish auth from loss/full; bounded fallback and reauth; no immediate mass rebuild."
+    },
+    {
+      "id": 6,
+      "prompt": "/pool-change adapter build a real cloud integration now.",
+      "expected_output": "Inspect gate; real hosters are external build-time plugin crates (ADR 0012) scheduled at M8; do not advance without the owner changing order; offer the M4-0 plugin boundary or synthetic test plugins instead of live operations."
+    },
+    {
+      "id": 7,
+      "prompt": "Does a successful write through the mount mean it is safely in the cloud?",
+      "expected_output": "Distinguish local client caching, eventual DAV upload, same-host server commit, and asynchronous protection; no untested fsync guarantee."
+    },
+    {
+      "id": 8,
+      "prompt": "What is implemented in this repository?",
+      "expected_output": "Read CLAUDE.md (AGENTS.md for Codex) and docs/handoff.md: M1a-M3-5 and M4-0a exist (namespace, encrypted storage on local accounts, auth, HTTPS, WebDAV, rclone mounts, backup/restore, the backend SDK with PluginSet and localdisk as the built-in plugin); the M3 gate was accepted by the owner; the generic account registry (M4-0b), admin UI, mirrors, failure handling, and providers are not implemented; planned slices are GitHub issues in milestone M4."
+    },
+    {
+      "id": 9,
+      "prompt": "Plan the Rust dependency and runtime setup.",
+      "expected_output": "Rust already selected; one package with lib and daemon, exact toolchain and generated lockfile; candidate APIs/features/advisories/native requirements checked; bounded tracked tasks, no claim of a completed build or live provider permission."
+    },
+    {
+      "id": 10,
+      "prompt": "Use dav-server and commit the upload whenever its file flush succeeds.",
+      "expected_output": "Check exact selected source and DAV gates; final body/length/integrity validation must precede publication; explicit async commit; old version preserved; no automatic equivalence between flush and completed upload."
+    },
+    {
+      "id": 11,
+      "prompt": "Dropping the upload task handle cancels and rolls back all its work, right?",
+      "expected_output": "No rollback inference; track tasks and cooperative cancellation; handle may detach, blocking work may continue, and remote outcomes may be unknown; reconcile durable intent and test interruption."
+    },
+    {
+      "id": 12,
+      "prompt": "The Rust decision means we should replace the cipher and stripe layout now.",
+      "expected_output": "No; language choice does not select a cipher or change immutable 3+2 / 1+2 intent, distinct accounts, or same-host acknowledgement; require explicit format decision and fixtures."
+    },
+    {
+      "id": 13,
+      "prompt": "/pool-change plan adding a new cloud hoster.",
+      "expected_output": "Per ADR 0012: an external Rust plugin crate against the SDK, selected in a deployment crate; no core source change, no provider list or feature in the core; synthetic plugin before M8; no download of plugin code or live traffic without authorization; missing plugin is unavailability, not loss."
+    }
+  ]
+}
