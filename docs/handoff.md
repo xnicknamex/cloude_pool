@@ -34,9 +34,11 @@ is written down here for the first time.
 | M4-0b generic registry and availability | Not started | ADR 0012 sections 11-14, 18 | `docs/verification.md` (migration 0008 experiment) |
 | M4-M8 | Not started | - | `docs/roadmap.md` |
 
-State after M4-0a: `cargo test --locked --workspace --all-targets` gives
-359 passed, 0 failed, 33 ignored on Linux; fmt, clippy (workspace and the
-SDK alone), deny, and audit pass. Windows and CI have not run M4-0a.
+State after the M4-0a follow-up (2026-12-16, not committed):
+`cargo test --locked --workspace --all-targets` gives 361 passed, 0
+failed, 33 ignored, plus the harness-less `plugin_startup` binary (5
+cases); fmt, clippy (workspace and the SDK alone), deny, and audit pass
+on Linux. Windows and CI have not run M4-0a or the follow-up.
 
 State after M3-5: `cargo test --locked --all-targets` gave 338
 passed, 0 failed, 33 ignored (29 of them are the rclone mount tests: 16
@@ -218,6 +220,9 @@ Since M4-0a the repository is a workspace (core plus `backend/`); without
 - `tests/backend.rs` runs the SDK's contract suite (`contract::run`) and
   shows, with deliberately broken backends, that the suite catches each
   violation; a new suite check gets a matching broken backend.
+  `contract::settled_put_absence` checks G4 after an armed ambiguous put.
+  `tests/common/consistency.rs` withholds G3 and G5 (late first reads,
+  stale listings that settle) to exercise the suite's waiting paths.
   `Faults::set_capabilities` makes an account claim less than localdisk
   does; `Faults::report_existing_after_store` stores and then replies
   `AlreadyExists`.
@@ -290,7 +295,8 @@ data. What a new machine needs:
    the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
    its WSL path.
 7. **Check the machine** with the full gate from section 4. Expected after
-   M4-0a: fmt and clippy clean, 359 passed, 0 failed, 33 ignored;
+   the M4-0a follow-up: fmt and clippy clean, 361 passed, 0 failed, 33
+   ignored, and `plugin_startup` prints 5 cases ok;
    deny and audit pass; with rclone, the 29 mount tests pass (16 without
    the Windows ones, which `--skip windows::` leaves out). A different count means something differs; find out what
    before building on it.

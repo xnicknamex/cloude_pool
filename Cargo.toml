@@ -40,6 +40,12 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
 
+# A synthetic deployment that runs the real `cli::run` entry point as a
+# child process per case; it has its own `main` (tests/plugin_startup.rs).
+[[test]]
+name = "plugin_startup"
+harness = false
+
 [dev-dependencies]
 cloude_pool_backend = { path = "backend", version = "0.1.0", features = ["contract"] }
 http-body-util = "0.1.5"

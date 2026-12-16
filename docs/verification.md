@@ -1,5 +1,80 @@
 # Verification record
 
+## M4-0a follow-up - G1 in localdisk, G4 check, late-consistency fixture, startup binary (2026-12-16)
+
+**Scope.** On the owner's request, after comparing this M4-0a with a
+second implementation on the branch `m4-0a-sdk-codex` (`83cf961`), three
+of its ideas were carried over and adapted to this code base. Not
+committed.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Code changed:**
+- **`src/hosts/localdisk.rs` (G1):** `io_error` no longer maps a missing
+  path to `NotFound`. `LocalDisk::object_result` reports `NotFound` for a
+  missing object only after `check` confirms the `objects` directory, for
+  `head`, `get`, and `delete`. Before, a vanished `objects` directory (an
+  unmounted disk) made all three report `NotFound`, which the pool's
+  cleanup records as removed. A put whose link target directory is gone is
+  now `Io` instead of `NotFound` (both are final under G2).
+- **`backend/src/contract.rs`:** `contract::settled_put_absence(backend)`
+  checks G4 on a backend that claims it and whose next put the caller has
+  armed to fail with `UnknownOutcome` without storing: `head` finds
+  nothing, and a retry stores its own bytes (no late `AlreadyExists`).
+- **`tests/common/consistency.rs` (new):** `SimulatedConsistency` withholds
+  the G3 and G5 claims it is given: each new object misses its first read,
+  and the first listing after each change is stale and empty. Both settle.
+- **`tests/plugin_startup.rs` (new, `harness = false`):** a synthetic
+  deployment that runs the real `cli::run` as a child process per case.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets [--all-features] -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **361 passed, 0 failed, 33 ignored** (M4-0a: 359), plus `plugin_startup`: 5 of 5 cases |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New and changed tests:**
+- `tests/backend.rs`:
+  - `damaged_or_missing_storage_is_never_reported_as_good_data` gains:
+    `head`, `get`, `delete`, and `put` with the `objects` directory gone
+    are `Io`; with a file in its place they are errors other than
+    `NotFound`; with it back, the missing object is `NotFound` again.
+  - `the_fault_wrapper_without_faults_meets_the_contract` also runs
+    `settled_put_absence` with `fail_puts_before_store(1)`.
+  - `the_g4_check_catches_a_late_publication_and_needs_its_claim`: two
+    broken backends (an ambiguous put published at the next put, and one
+    published at once) and a backend without the claim.
+  - `the_suite_waits_for_delayed_reads_and_stale_listings`: the wrapper is
+    late as configured, then `contract::run` passes on it with G3 off, G5
+    off, and both off.
+- `tests/plugin_startup.rs`: a duplicate id, an external `localdisk`, a
+  single-label external id, two errors at once (both listed), each exit 2
+  with "nothing was started" and an empty state directory; a valid set
+  exits 0 and creates the metadata database.
+
+**Mutation check.** 8 mutants, each applied by a throwaway script and
+restored, with a separate target directory. The first round did not tell
+a compile error from a failing test; its one doubtful mutant (the command
+line) was replaced, and the rerun checked that each mutant compiles:
+- localdisk: `object_result` without the account check, and mapping every
+  error to `NotFound`;
+- the G4 check without its `head` step, and ignoring the claim;
+- the wrapper never delaying reads, and never stale;
+- the command line skipping the set check, and printing only the first
+  error.
+- **First run:** two survived (every error as `NotFound`; the G4 check
+  without `head`). Both were missing tests: the file-in-place case and
+  the published-at-once backend. **Rerun: all killed.**
+
+**Not run:** Windows (native or CI) for these changes; the rclone mount
+tests (no rclone configured in this run).
+
 ## M4-0a - backend SDK and composition (2026-12-10)
 
 **Scope.** ADR 0012 section 18, M4-0a, on the owner's "yes" to starting

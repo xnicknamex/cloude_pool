@@ -4,6 +4,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "common/consistency.rs"]
+mod consistency;
+
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
@@ -122,6 +125,9 @@ async fn the_fault_wrapper_without_faults_meets_the_contract() {
         "claims pass through"
     );
     contract::run(&faulty).await;
+    // G4 needs an ambiguous put; the wrapper's fault makes one.
+    faulty.faults().fail_puts_before_store(1);
+    contract::settled_put_absence(&faulty).await;
 }
 
 /// The suite's paths for a backend that claims none of G3-G5.
@@ -137,6 +143,37 @@ async fn a_backend_claiming_no_guarantees_meets_the_contract() {
     contract::run(&faulty).await;
     faulty.faults().set_capabilities(None);
     assert!(faulty.capabilities().settled_put_absence);
+}
+
+/// The suite's waiting paths on a backend that really is late: new objects
+/// miss their first read, and listings lag behind each change.
+#[tokio::test]
+async fn the_suite_waits_for_delayed_reads_and_stale_listings() {
+    use consistency::SimulatedConsistency;
+    for (read_after_write, consistent_listing) in [(false, false), (false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = local(&dir).await;
+        let mut caps = disk.capabilities();
+        caps.read_after_write = read_after_write;
+        caps.consistent_listing = consistent_listing;
+        let late = SimulatedConsistency::new(disk, caps);
+
+        // The wrapper is late as claimed, then settles.
+        put(&late, "probe", &[1]).await.unwrap();
+        assert_eq!(
+            matches!(late.head(&name("probe")).await, Err(BackendError::NotFound)),
+            !read_after_write
+        );
+        assert_eq!(late.head(&name("probe")).await.unwrap().len, 1);
+        assert_eq!(
+            list_all(&late, "", 10).await.0.is_empty(),
+            !consistent_listing
+        );
+        assert_eq!(list_all(&late, "", 10).await.0, ["probe"]);
+        late.delete(&name("probe")).await.unwrap();
+
+        contract::run(&late).await;
+    }
 }
 
 #[tokio::test]
@@ -405,6 +442,136 @@ async fn the_suite_catches_each_violation() {
     }
 }
 
+/// Claims settled absence (G4), but an ambiguous put is published late:
+/// its object appears when the next put of the name arrives. With
+/// `at_once`, the ambiguous put is published before it reports
+/// `UnknownOutcome`, as a fault hook that stores by mistake would.
+struct LatePublisher {
+    inner: LocalDisk,
+    at_once: bool,
+    pending: std::sync::Mutex<Option<(ObjectName, Vec<u8>)>>,
+}
+
+impl Backend for LatePublisher {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        self.inner.check()
+    }
+
+    fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
+        self.inner.quota()
+    }
+
+    fn put<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        len: u64,
+        body: Body<'a>,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        Box::pin(async move {
+            use tokio::io::AsyncReadExt;
+            let late = self.pending.lock().unwrap().take();
+            let Some((late_name, bytes)) = late else {
+                // The first put: accepted, but not yet published.
+                let mut kept = Vec::new();
+                body.read_to_end(&mut kept)
+                    .await
+                    .map_err(BackendError::Stream)?;
+                if self.at_once {
+                    let mut kept = &kept[..];
+                    self.inner.put(name, len, &mut kept).await?;
+                } else {
+                    *self.pending.lock().unwrap() = Some((name.clone(), kept));
+                }
+                return Err(BackendError::UnknownOutcome);
+            };
+            let mut late_body = &bytes[..];
+            self.inner
+                .put(&late_name, bytes.len() as u64, &mut late_body)
+                .await?;
+            self.inner.put(name, len, body).await
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        range: Range<u64>,
+        sink: Sink<'a>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        self.inner.get(name, range, sink)
+    }
+
+    fn head<'a>(
+        &'a self,
+        name: &'a ObjectName,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        self.inner.head(name)
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a ListCursor>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ListPage, BackendError>> {
+        self.inner.list(prefix, cursor, limit)
+    }
+
+    fn delete<'a>(&'a self, name: &'a ObjectName) -> BoxFuture<'a, Result<(), BackendError>> {
+        self.inner.delete(name)
+    }
+}
+
+async fn g4_panic(backend: Arc<dyn Backend>) -> String {
+    let run = tokio::spawn(async move { contract::settled_put_absence(backend.as_ref()).await });
+    let Err(error) = run.await else {
+        panic!("the G4 check passed")
+    };
+    panic_message(error)
+}
+
+#[tokio::test]
+async fn the_g4_check_catches_a_late_publication_and_needs_its_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = Arc::new(LatePublisher {
+        inner: local(&dir).await,
+        at_once: false,
+        pending: Default::default(),
+    });
+    let message = g4_panic(late).await;
+    assert!(message.contains("AlreadyExists"), "{message}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let stored = Arc::new(LatePublisher {
+        inner: local(&dir).await,
+        at_once: true,
+        pending: Default::default(),
+    });
+    let message = g4_panic(stored).await;
+    assert!(
+        message.contains("head after an ambiguous put that stored nothing"),
+        "{message}"
+    );
+
+    // Only a backend that claims G4 is checked.
+    let dir = tempfile::tempdir().unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(0));
+    let faulty = FaultyBackend::new(local(&dir).await, clock);
+    faulty
+        .faults()
+        .set_capabilities(Some(Capabilities::new(Limit::Unknown)));
+    faulty.faults().fail_puts_before_store(1);
+    let message = g4_panic(Arc::new(faulty)).await;
+    assert!(
+        message.contains("only a backend that claims it"),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn localdisk_enforces_bytes_slots_and_object_size() {
     let dir = tempfile::tempdir().unwrap();
@@ -562,6 +729,43 @@ async fn damaged_or_missing_storage_is_never_reported_as_good_data() {
     assert!(matches!(
         disk.list("", None, 10).await,
         Err(BackendError::Io(_))
+    ));
+    // G1: the object operations say the same. The pool's cleanup records a
+    // `NotFound` from delete as removed, so it must never come from here.
+    assert!(matches!(
+        disk.head(&name("obj")).await,
+        Err(BackendError::Io(_))
+    ));
+    assert!(matches!(
+        get(&disk, "obj", 0..0).await,
+        Err(BackendError::Io(_))
+    ));
+    assert!(matches!(
+        disk.delete(&name("obj")).await,
+        Err(BackendError::Io(_))
+    ));
+    assert!(matches!(
+        put(&disk, "fresh", b"x").await,
+        Err(BackendError::Io(_))
+    ));
+    // A file where the directory was: not a missing object either.
+    std::fs::write(dir.path().join("objects"), b"x").unwrap();
+    for result in [
+        disk.head(&name("obj")).await.map(|_| ()),
+        get(&disk, "obj", 0..0).await.map(|_| ()),
+        disk.delete(&name("obj")).await,
+    ] {
+        assert!(
+            result.is_err() && !matches!(result, Err(BackendError::NotFound)),
+            "{result:?}"
+        );
+    }
+    // Back in place (a disk mounted again): the object is reported again.
+    std::fs::remove_file(dir.path().join("objects")).unwrap();
+    std::fs::create_dir(dir.path().join("objects")).unwrap();
+    assert!(matches!(
+        disk.head(&name("obj")).await,
+        Err(BackendError::NotFound)
     ));
 
     let missing = dir.path().join("no-such-root");
@@ -825,17 +1029,21 @@ async fn stale_listings_and_hidden_objects_are_not_deletion_evidence() {
     assert_eq!(get_all(b, "old").await.unwrap(), [1]);
 }
 
-async fn suite_panic(backend: Arc<dyn Backend>) -> String {
-    let run = tokio::spawn(async move { contract::run(backend.as_ref()).await });
-    let Err(error) = run.await else {
-        panic!("the suite passed")
-    };
+fn panic_message(error: tokio::task::JoinError) -> String {
     let payload = error.into_panic();
     payload
         .downcast_ref::<String>()
         .cloned()
         .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
         .unwrap_or_default()
+}
+
+async fn suite_panic(backend: Arc<dyn Backend>) -> String {
+    let run = tokio::spawn(async move { contract::run(backend.as_ref()).await });
+    let Err(error) = run.await else {
+        panic!("the suite passed")
+    };
+    panic_message(error)
 }
 
 #[tokio::test]

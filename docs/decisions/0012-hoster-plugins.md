@@ -959,14 +959,19 @@ illustrative shapes in sections 5-8:
 - **Command line:** `cli::run(plugins)` and `cli::run_args(plugins, args)`;
   a set with recorded id errors exits with status 2 before parsing
   arguments or touching state. The "binary startup test" is a library
-  test of `run_args` (`tests/plugins.rs`), because the core binary has no
-  way to register a second plugin.
+  test of `run_args` (`tests/plugins.rs`), and since 2026-12-16 also a
+  synthetic deployment binary (`tests/plugin_startup.rs`, no harness) that
+  runs `cli::run` as a child process per case.
 - **The contract suite** (`contract::run`) also refuses a non-empty account
   and one too small for its 1 MiB object, deletes what it created, and
   waits up to 30 s for objects and listings where G3 or G5 is not claimed.
   G4 is not checked there: only fault injection produces an ambiguous put.
-  The core shows that the suite catches violations with nine deliberately
-  broken backends (`tests/backend.rs`).
+  A plugin with a fault hook also calls `contract::settled_put_absence`
+  (added 2026-12-16). The core shows that the suite catches violations
+  with deliberately broken backends (`tests/backend.rs`).
+- **G1 in localdisk** (2026-12-16): a missing object path is `NotFound`
+  only after `check` confirms the account's `objects` directory; without
+  it, `head`, `get`, and `delete` report an account error.
 - **Fault wrapper:** `Faults::set_capabilities` replaces the reported
   claims for tests; by default the inner backend's claims pass through.
 - **F13** is fixed with a `#[cfg(test)]` hook in `LocalDisk` that fails the

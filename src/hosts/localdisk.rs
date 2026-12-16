@@ -78,9 +78,11 @@ fn limit(value: Option<u64>) -> Limit {
     value.map_or(Limit::Unknown, Limit::Finite)
 }
 
+/// A missing path is never mapped here: only [`LocalDisk::object_result`]
+/// may report [`BackendError::NotFound`], after it has confirmed the
+/// account (G1).
 fn io_error(e: io::Error) -> BackendError {
     match e.kind() {
-        io::ErrorKind::NotFound => BackendError::NotFound,
         io::ErrorKind::StorageFull => BackendError::QuotaExceeded,
         _ => BackendError::Io(e),
     }
@@ -308,15 +310,28 @@ impl LocalDisk {
         }
     }
 
+    /// G1: a missing object path is `NotFound` only while the account's
+    /// `objects` directory is there. If the directory is gone (an unmounted
+    /// disk, a moved folder), the account is broken, not the object absent.
+    async fn object_result<T>(&self, result: io::Result<T>) -> Result<T, BackendError> {
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.check().await?;
+                Err(BackendError::NotFound)
+            }
+            other => other.map_err(io_error),
+        }
+    }
+
     async fn get_inner(
         &self,
         name: &ObjectName,
         range: Range<u64>,
         sink: Sink<'_>,
     ) -> Result<(), BackendError> {
-        let mut file = fs::File::open(self.object_path(name))
-            .await
-            .map_err(io_error)?;
+        let mut file = self
+            .object_result(fs::File::open(self.object_path(name)).await)
+            .await?;
         let object_len = file.metadata().await.map_err(io_error)?.len();
         check_range(&range, object_len)?;
         file.seek(SeekFrom::Start(range.start))
@@ -342,9 +357,9 @@ impl LocalDisk {
     }
 
     async fn head_inner(&self, name: &ObjectName) -> Result<StoredObject, BackendError> {
-        let meta = fs::metadata(self.object_path(name))
-            .await
-            .map_err(io_error)?;
+        let meta = self
+            .object_result(fs::metadata(self.object_path(name)).await)
+            .await?;
         if !meta.is_file() {
             return Err(BackendError::Integrity("object path is not a file"));
         }
@@ -398,8 +413,8 @@ impl LocalDisk {
 
     async fn delete_inner(&self, name: &ObjectName) -> Result<(), BackendError> {
         let path = self.object_path(name);
-        let len = fs::metadata(&path).await.map_err(io_error)?.len();
-        fs::remove_file(&path).await.map_err(io_error)?;
+        let len = self.object_result(fs::metadata(&path).await).await?.len();
+        self.object_result(fs::remove_file(&path).await).await?;
         self.release(len);
         sync_dir(&self.objects).await.map_err(BackendError::Io)
     }

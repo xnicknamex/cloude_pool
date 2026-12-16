@@ -18,7 +18,8 @@
 //! partial object, and G6. G3 and G5 are asserted only where the backend
 //! claims them; otherwise the suite waits up to [`SETTLE`] for objects and
 //! listings to appear. G4 needs an ambiguous put, which only fault
-//! injection can produce, so it is not checked here. Exact quota
+//! injection can produce, so `run` does not check it: a plugin with a
+//! fault hook calls [`settled_put_absence`] as well. Exact quota
 //! accounting is a localdisk property, not part of the contract. The suite
 //! deletes every object it created.
 
@@ -178,6 +179,45 @@ pub async fn run(backend: &dyn Backend) {
     suite.listings().await;
     suite.deletion().await;
     suite.dropped_put().await;
+    suite.cleanup().await;
+}
+
+/// Checks G4 on a backend that claims [`Capabilities::settled_put_absence`]
+/// and whose next put the caller has armed to fail with
+/// [`BackendError::UnknownOutcome`] without storing anything. The account
+/// must be empty, as for [`run`].
+///
+/// After the ambiguous put, `head` must report the object absent, and a
+/// retry under the same name must then store it: the first attempt must not
+/// appear later, neither as [`BackendError::AlreadyExists`] for the retry
+/// nor as different bytes. This is what lets the pool retry instead of
+/// leaving the shard unknown.
+pub async fn settled_put_absence(backend: &dyn Backend) {
+    let caps = backend.capabilities();
+    assert!(
+        caps.settled_put_absence,
+        "settled_put_absence checks only a backend that claims it (G4)"
+    );
+    let target = name("ambiguous");
+    let mut body: &[u8] = &[1];
+    match backend.put(&target, 1, &mut body).await {
+        Err(BackendError::UnknownOutcome) => {}
+        other => panic!("the armed put should have failed with UnknownOutcome: {other:?}"),
+    }
+    match backend.head(&target).await {
+        Err(BackendError::NotFound) => {}
+        other => panic!("head after an ambiguous put that stored nothing: {other:?}"),
+    }
+    let mut suite = Suite {
+        b: backend,
+        caps,
+        created: BTreeSet::new(),
+    };
+    suite.put("ambiguous", &[2]).await;
+    assert!(
+        suite.get_ok("ambiguous", 0..1).await == [2],
+        "the retry's bytes were replaced by the ambiguous attempt's"
+    );
     suite.cleanup().await;
 }
 
