@@ -79,9 +79,13 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - `BackendSet::open` opens accounts one by one and records an
     `AccountUnavailable` reason for each it cannot open; `serve` prints
     them and keeps running (F5);
-  - `PluginSet::enable_only` restricts the plugins of a run; no command
-    line option uses it yet (#3);
-- next: #3 completes M4-0b, then the M4 UI, tracked as GitHub issues in milestone M4
+  - `PluginSet::enable_only` restricts the plugins of a run;
+- M4-0b-3 exists (2026-12-17, Linux; issue #3), which completes M4-0b:
+  - `serve --plugins <ID,...>` and the `cloude_pool plugins` listing;
+  - `Registry::confirm_provider_account` records an account's provider
+    account once; until then an account whose plugin needs it gets no data
+    (D6). Library only: no command or page calls it yet;
+- next: the M4 UI, tracked as GitHub issues in milestone M4
   (`docs/handoff.md` section 6);
 - owner decisions D1-D6 made 2026-12-10:
   - SDK crate and workspace;

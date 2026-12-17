@@ -16,8 +16,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use cloude_pool_backend::{AccountConfig, BackendPlugin, FieldError, Settings};
 
-use super::BackendError;
 use super::localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
+use super::{Backend, BackendError};
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 
 /// Maximum label length in characters.
@@ -204,6 +204,12 @@ pub enum RegistryError {
     InvalidConfiguration(Vec<FieldError>),
     #[error("account {other:?} already uses this storage")]
     StorageInUse { other: AccountId },
+    #[error("account {0:?} reports no provider account")]
+    NoProviderAccount(AccountId),
+    #[error("account {0:?} now reaches another provider account than the confirmed one")]
+    ProviderAccountChanged(AccountId),
+    #[error("account {other:?} already uses this provider account")]
+    ProviderAccountInUse { other: AccountId },
     #[error("metadata database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("metadata is inconsistent: {0}")]
@@ -653,6 +659,64 @@ impl Registry {
             },
         )
         .await
+    }
+
+    /// Asks `backend`, the opened backend of account `id`, for its provider
+    /// account and records it, once and for good (ADR 0012 section 10,
+    /// decision D6). This is provider traffic, so it runs only on the
+    /// owner's request. Until it succeeds, an account whose plugin needs it
+    /// gets no data. Two accounts of a plugin never share a provider
+    /// account: they would share its quota and its outages.
+    pub async fn confirm_provider_account(
+        &self,
+        id: AccountId,
+        backend: &dyn Backend,
+    ) -> Result<String, RegistryError> {
+        let identity = backend
+            .provider_account()
+            .await?
+            .filter(|identity| !identity.is_empty())
+            .ok_or(RegistryError::NoProviderAccount(id))?;
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                let (plugin, confirmed): (String, Option<String>) = sqlx::query_as(
+                    "SELECT plugin_id, provider_account FROM account_storage \
+                     WHERE account_id = ?",
+                )
+                .bind(id.0)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or(RegistryError::AccountNotFound(id))?;
+                match confirmed {
+                    Some(confirmed) if confirmed == identity => return Ok(()),
+                    Some(_) => return Err(RegistryError::ProviderAccountChanged(id)),
+                    None => {}
+                }
+                let other: Option<i64> = sqlx::query_scalar(
+                    "SELECT account_id FROM account_storage \
+                     WHERE plugin_id = ? AND provider_account = ?",
+                )
+                .bind(&plugin)
+                .bind(&identity)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(other) = other {
+                    return Err(RegistryError::ProviderAccountInUse {
+                        other: AccountId(other),
+                    });
+                }
+                sqlx::query("UPDATE account_storage SET provider_account = ? WHERE account_id = ?")
+                    .bind(&identity)
+                    .bind(id.0)
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(identity)
     }
 
     /// Accounts of one host in creation order.

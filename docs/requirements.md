@@ -83,8 +83,9 @@ server's tests pass on Windows. U11-U14 (hoster plugins) are designed in
 ADR 0012. M4-0a implemented the build-time part: the backend SDK crate,
 `PluginSet`, localdisk as the built-in plugin, and the command line in the
 library. Since M4-0b-2 the registry stores accounts of any plugin, and one
-that cannot be opened is unavailable with a reason (U14, tested with a
-synthetic plugin); the `--plugins` option (U13) is still missing. U2,
+that cannot be opened is unavailable with a reason (U14, tested with
+synthetic plugins); `serve --plugins` enables only some of the compiled
+plugins (U13). U2,
 U5, U7, and U8 are not
 implemented, and
 U3/U9 behavior beyond that is not either. See

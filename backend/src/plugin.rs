@@ -33,11 +33,16 @@ pub struct PluginInfo {
     /// The layout given to new accounts. A plugin opens every layout it
     /// ever issued.
     pub layout: u32,
+    /// Whether an account gets data only after its provider account is
+    /// confirmed through [`Backend::provider_account`]. Set it whenever two
+    /// storage locations can belong to one provider account, which shares
+    /// quota, suspension, and outage between them.
+    pub provider_account: bool,
 }
 
 impl PluginInfo {
-    /// Info with no description, no fields, layout 1, and the id as the
-    /// failure domain hint.
+    /// Info with no description, no fields, layout 1, the id as the failure
+    /// domain hint, and no provider account to confirm.
     pub const fn new(id: &'static str, version: &'static str, name: &'static str) -> Self {
         Self {
             id,
@@ -47,6 +52,7 @@ impl PluginInfo {
             failure_domain_hint: id,
             fields: &[],
             layout: 1,
+            provider_account: false,
         }
     }
 
@@ -67,6 +73,11 @@ impl PluginInfo {
 
     pub const fn with_layout(mut self, layout: u32) -> Self {
         self.layout = layout;
+        self
+    }
+
+    pub const fn with_provider_account(mut self) -> Self {
+        self.provider_account = true;
         self
     }
 }
@@ -488,7 +499,8 @@ mod tests {
             .with_description("d")
             .with_failure_domain_hint("example")
             .with_fields(&FIELDS)
-            .with_layout(3);
+            .with_layout(3)
+            .with_provider_account();
         assert_eq!(
             (INFO.id, INFO.version, INFO.name, INFO.description),
             ("example.test", "1.2.3", "Example", "d")
@@ -498,6 +510,7 @@ mod tests {
             ("example", 5, 3)
         );
         let plain = PluginInfo::new("x.y", "0", "X");
+        assert!(INFO.provider_account && !plain.provider_account);
         assert_eq!(
             (plain.failure_domain_hint, plain.layout, plain.fields.len()),
             ("x.y", 1, 0)

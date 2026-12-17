@@ -280,6 +280,16 @@ pub trait Backend: Send + Sync {
 
     fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>>;
 
+    /// The provider's own stable id of the authenticated account: the unit
+    /// that shares quota, suspension, and outage. It never changes for one
+    /// account and holds no secret. `None` if the provider has no such
+    /// notion; required where
+    /// [`PluginInfo::provider_account`](crate::PluginInfo::provider_account)
+    /// is set.
+    fn provider_account(&self) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Creates `name` from exactly `len` bytes of `body`.
     fn put<'a>(
         &'a self,

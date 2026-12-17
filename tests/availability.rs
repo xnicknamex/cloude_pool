@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use cloude_pool::backup::{BackupOptions, Backups, Destination};
 use cloude_pool::hosts::{
-    AccountBackend, AccountId, HostId, LOCALDISK, Limit, LocalDiskConfig, PluginConfig, Registry,
-    RegistryError,
+    AccountBackend, AccountId, Condition, FaultyBackend, HostId, LOCALDISK, Limit, LocalDisk,
+    LocalDiskConfig, PluginConfig, Registry, RegistryError,
 };
 use cloude_pool::keys::Keyring;
 use cloude_pool::metadata::MetadataStore;
@@ -22,7 +22,7 @@ use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{
     AccountUnavailable, BackendSet, CleanupReport, Pool, PoolError, PoolOptions,
 };
-use common::plugin::FOLDER;
+use common::plugin::{FOLDER, IDENTIFIED};
 use common::schema::{rows, run};
 use common::{data, metadata_path, open_at, p, raw_pool};
 
@@ -505,6 +505,155 @@ async fn accounts_disabled_by_the_owner_stay_readable_and_cleanable() {
     assert!(report.cleanup.removed > 0);
     assert_eq!(report.cleanup.remaining, 0);
     assert_eq!(read(&pool, "/f", LEN).await.unwrap(), bytes);
+    drop(pool);
+    store.close().await;
+}
+
+// -------------------------------------------------------- provider accounts
+
+/// Decision D6: an account whose plugin needs it gets data only once its
+/// provider account is confirmed, and no two accounts share one.
+#[tokio::test]
+async fn data_goes_only_to_accounts_with_their_own_confirmed_provider_account() {
+    let site = Site::new().await;
+    let (store, _) = open_at(site.state.path()).await;
+    let registry = Registry::new(&store);
+    let h = host(&store, "h").await;
+    let mut ids = Vec::new();
+    // The last one is a second folder of the first one's provider account.
+    for (name, provider) in [
+        ("a0", "p0"),
+        ("a1", "p1"),
+        ("a2", "p2"),
+        ("a3", "p3"),
+        ("a4", "p4"),
+        ("again", "p0"),
+    ] {
+        let config = site.config(name);
+        std::fs::write(site.root(name).join("provider-account"), provider).unwrap();
+        let account = registry
+            .add_plugin_account(h, name, &IDENTIFIED, &config)
+            .await
+            .unwrap();
+        ids.push(account.id);
+    }
+    let other = host(&store, "other").await;
+    let plain = site.add_folder(&store, other, "plain").await;
+    let mut plugins = with_folder();
+    plugins.add(&IDENTIFIED);
+    let set = open_set(&store, &plugins).await;
+    assert!(set.unavailable().is_empty(), "unconfirmed is still opened");
+    let pool = open_pool(&store, &plugins).await;
+    let bytes = data(LEN, 1);
+    let refused = async || {
+        let result = pool.write(&[h], LEN, &mut bytes.as_slice()).await;
+        matches!(result, Err(PoolError::NoHostPlaced { .. }))
+    };
+    assert!(refused().await);
+
+    // A backup is data too.
+    let keys = Keyring::new(&store).load().await.unwrap();
+    let (backups, _) = Backups::open(&store, keys, set.clone(), BackupOptions::default())
+        .await
+        .unwrap();
+    backups.set_accounts(&[ids[0], plain]).await.unwrap();
+    let report = backups.backup_now().await.unwrap();
+    assert_eq!(report.stored, [Destination::Account(plain)]);
+    assert!(report.failed[0].1.contains("not confirmed"), "{report:?}");
+    let objects = |name: &str| {
+        std::fs::read_dir(site.root(name).join("objects"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(objects("a0"), 0);
+
+    // An unreachable provider confirms nothing.
+    let backend = |id: AccountId| set.get(id).unwrap().clone();
+    let confirmed = async |id: AccountId| {
+        let account = registry.account(id).await.unwrap();
+        match account.backend {
+            AccountBackend::Plugin {
+                config: PluginConfig::Stored(stored),
+                ..
+            } => stored.provider_account,
+            other => panic!("{other:?}"),
+        }
+    };
+    let offline = FaultyBackend::new(
+        LocalDisk::open(LocalDiskConfig::new(site.root("a0")))
+            .await
+            .unwrap(),
+        std::sync::Arc::new(cloude_pool::clock::SystemClock::new()),
+    );
+    offline.faults().set(Condition::Unavailable, None);
+    let error = registry
+        .confirm_provider_account(ids[0], &offline)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RegistryError::Backend(_)), "{error}");
+    offline.faults().clear(Condition::Unavailable);
+    for identity in [None, Some("")] {
+        offline.faults().set_provider_account(identity);
+        let error = registry
+            .confirm_provider_account(ids[0], &offline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RegistryError::NoProviderAccount(id) if id == ids[0]),
+            "{error}"
+        );
+    }
+    assert_eq!(confirmed(ids[0]).await, None);
+
+    // Four confirmed accounts are one too few; the fifth counts at once.
+    for (i, id) in ids[..5].iter().enumerate() {
+        assert!(refused().await, "with {i} confirmed accounts");
+        let identity = registry
+            .confirm_provider_account(*id, backend(*id).as_ref())
+            .await
+            .unwrap();
+        assert_eq!(identity, format!("p{i}"));
+        assert_eq!(confirmed(*id).await, Some(identity));
+    }
+    let error = registry
+        .confirm_provider_account(ids[5], backend(ids[5]).as_ref())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RegistryError::ProviderAccountInUse { other } if other == ids[0]),
+        "{error}"
+    );
+    assert_eq!(confirmed(ids[5]).await, None);
+    put(&pool, "/f", &[h], &bytes).await;
+    assert!((0..5).all(|i| objects(&format!("a{i}")) > 0));
+    assert_eq!(objects("again"), 0);
+    assert_eq!(
+        backups.backup_now().await.unwrap().stored.len(),
+        2,
+        "the confirmed account takes backups"
+    );
+
+    // Confirmed once and for good.
+    registry
+        .confirm_provider_account(ids[0], backend(ids[0]).as_ref())
+        .await
+        .unwrap();
+    offline.faults().set_provider_account(Some("p9"));
+    let error = registry
+        .confirm_provider_account(ids[0], &offline)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RegistryError::ProviderAccountChanged(_)));
+    assert_eq!(confirmed(ids[0]).await.as_deref(), Some("p0"));
+    drop((pool, backups));
+    store.close().await;
+
+    // It survives a restart.
+    let (store, _) = open_at(site.state.path()).await;
+    let pool = open_pool(&store, &plugins).await;
+    assert_eq!(read(&pool, "/f", LEN).await.unwrap(), bytes);
+    put(&pool, "/g", &[h], &bytes).await;
+    assert_eq!(objects("again"), 0);
     drop(pool);
     store.close().await;
 }

@@ -135,14 +135,15 @@ impl PluginSet {
     /// Enables only `ids` for this run (decision D4). The other compiled
     /// plugins are disabled: their accounts are unavailable, not gone. An id
     /// that is not compiled is an error and changes nothing.
-    pub fn enable_only(&mut self, ids: &[&str]) -> Result<(), PluginSetError> {
-        if let Some(id) = ids.iter().find(|id| self.get(id).is_none()) {
+    pub fn enable_only<S: AsRef<str>>(&mut self, ids: &[S]) -> Result<(), PluginSetError> {
+        let ids = ids.iter().map(S::as_ref);
+        if let Some(id) = ids.clone().find(|id| self.get(id).is_none()) {
             return Err(PluginSetError::NotCompiled {
-                id: (*id).to_owned(),
+                id: id.to_owned(),
                 compiled: self.ids().collect(),
             });
         }
-        self.enabled = Some(ids.iter().map(|id| (*id).to_owned()).collect());
+        self.enabled = Some(ids.map(str::to_owned).collect());
         Ok(())
     }
 

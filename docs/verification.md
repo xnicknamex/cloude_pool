@@ -1,5 +1,65 @@
 # Verification record
 
+## M4-0b-3 - plugin allowlist, plugin listing, provider accounts (2026-12-17)
+
+**Scope.** Issue #3, ADR 0012 sections 8 and 10, decisions D4 and D6. It
+completes M4-0b.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **SDK (`backend/`):** `PluginInfo::provider_account`,
+  `Backend::provider_account` (default `None`), and a check of it in
+  `contract::run`.
+- **`src/hosts/registry.rs`:** `confirm_provider_account`.
+- **`src/storage/pool/`, `src/backup/mod.rs`:** accounts that wait for
+  their confirmation get neither shards nor backups.
+- **`src/cli.rs`:** `serve --plugins`, the `plugins` command, and a line
+  per account that waits for its confirmation.
+- `src/hosts/faulty.rs`: `Faults::set_provider_account`.
+- No migration and no new dependency.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **380 passed, 0 failed, 33 ignored** (M4-0b-2: 378), plus `plugin_startup`: 9 of 9 cases (before: 5) |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New tests:**
+- `tests/availability.rs`: six accounts of a plugin that needs the
+  confirmation, two of them in one provider account. No data and no backup
+  before it; an unreachable provider, no identity, and an empty identity
+  confirm nothing; four confirmed accounts are too few and the fifth counts
+  at once; the second account of one provider account is refused and stays
+  empty; a confirmed identity cannot change; all of it survives a restart.
+- `tests/plugin_startup.rs`, the real command line in a synthetic
+  deployment: the listing; an unknown id in `--plugins` (exit 2, state
+  directory untouched); accounts per plugin; `serve` with and without
+  `--plugins`, naming disabled, missing, and unconfirmed accounts.
+- `tests/backend.rs`: two broken backends for the new suite check.
+  `src/cli.rs`: argument parsing.
+
+**Mutation check.** 17 mutants in the SDK suite, the registry, placement,
+backups, the fault wrapper, and the command line. One did not compile and
+was replaced. **All killed.**
+
+**M4-0b as a whole** (issues #1-#3). Each point of the gate in
+`docs/roadmap.md` has a passing test on Linux:
+- migration 0008: `tests/migration_0008.rs`, and the pre-0008 checkpoint in
+  `tests/http_tls.rs`;
+- the start without a plugin, and its return: `tests/availability.rs`;
+- unavailable is never `NotFound` or absent: `tests/availability.rs`, and
+  the 503 in `tests/http_tls.rs`.
+
+**Not run:** CI and Windows for M4-0b-2 and M4-0b-3 (pending when this was
+written); the rclone mount tests. No real provider was contacted.
+
 ## M4-0b-2 - accounts opened one by one, with reasons (2026-12-17)
 
 **Scope.** Issue #2, ADR 0012 sections 12 and 14; finding F5 and the

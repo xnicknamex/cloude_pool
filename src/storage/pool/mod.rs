@@ -27,7 +27,7 @@ mod read;
 mod rows;
 mod write;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -147,6 +147,8 @@ async fn open_account(
 pub struct BackendSet {
     backends: HashMap<AccountId, Arc<dyn Backend>>,
     unavailable: BTreeMap<AccountId, AccountUnavailable>,
+    /// Accounts whose plugin needs a confirmed provider account.
+    needs_provider_account: HashSet<AccountId>,
 }
 
 impl std::fmt::Debug for BackendSet {
@@ -185,6 +187,28 @@ impl BackendSet {
         &self.unavailable
     }
 
+    /// The accounts that get no new data until their provider account is
+    /// confirmed (decision D6). They are opened, read, and cleaned. Read
+    /// from the database each time, so a confirmation counts at once.
+    pub(crate) async fn unconfirmed(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<BTreeSet<AccountId>, sqlx::Error> {
+        if self.needs_provider_account.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT account_id FROM account_storage WHERE provider_account IS NULL",
+        )
+        .fetch_all(conn)
+        .await?;
+        Ok(ids
+            .into_iter()
+            .map(AccountId::new)
+            .filter(|id| self.needs_provider_account.contains(id))
+            .collect())
+    }
+
     /// Opens every account of every host that is not removed, one by one,
     /// through the plugin its stored id names. An account that cannot be
     /// opened is recorded with its reason and changes nothing stored; only a
@@ -197,7 +221,13 @@ impl BackendSet {
                     continue;
                 }
                 match open_account(&account.backend, plugins).await? {
-                    Ok(backend) => set.insert(account.id, backend),
+                    Ok(backend) => {
+                        set.insert(account.id, backend);
+                        let plugin = plugins.get(account.backend.plugin_id());
+                        if plugin.is_some_and(|p| p.info().provider_account) {
+                            set.needs_provider_account.insert(account.id);
+                        }
+                    }
                     Err(reason) => set.insert_unavailable(account.id, reason),
                 }
             }

@@ -6,6 +6,7 @@
 //! command validates its configuration, takes the exclusive state-directory
 //! lock, opens the metadata store (applying migrations), reports its state,
 //! and exits.
+//! `plugins` lists what this build can open and what the accounts use.
 //! `init-keys` creates the pool's data key and prints the recovery key once;
 //! `add-local-account` adds a local folder as a simulated storage account;
 //! `restore` rebuilds an empty state directory from backups, reading the
@@ -36,9 +37,16 @@ const USAGE: &str = "\
 usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]
        cloude_pool serve --state-dir <ABSOLUTE_DIR> [--listen <IP:PORT>]
                  [--tls-cert <PEM> --tls-key <PEM>] [--tls-name <NAME>]...
+                 [--plugins <ID>[,<ID>]...]
            (HTTPS only; default listen 127.0.0.1:8443. Without --tls-cert a
            self-signed certificate is generated in the state directory for
-           localhost, 127.0.0.1, ::1, the listen address, and each --tls-name)
+           localhost, 127.0.0.1, ::1, the listen address, and each --tls-name.
+           --plugins enables only these plugins of this build; accounts of the
+           others are unavailable. Without it all are enabled)
+       cloude_pool plugins [--state-dir <ABSOLUTE_DIR>] [--plugins <ID>[,<ID>]...]
+           (lists the plugins of this build; with --state-dir also the plugins
+           its accounts use, and whether `serve` with the same --plugins could
+           open them. Stop `serve` first)
        cloude_pool init-keys --state-dir <ABSOLUTE_DIR>
        cloude_pool init-owner --state-dir <ABSOLUTE_DIR> --username <NAME>
        cloude_pool reset-password --state-dir <ABSOLUTE_DIR>
@@ -79,6 +87,10 @@ enum Command {
         sources: Vec<String>,
     },
     AddLocalAccount(AccountArgs),
+    Plugins {
+        state_dir: Option<String>,
+        enabled: Option<Vec<String>>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,6 +113,8 @@ struct ServeArgs {
     read: u32,
     listen: SocketAddr,
     tls: TlsSource,
+    /// `--plugins`; `None` enables every compiled plugin.
+    enabled: Option<Vec<String>>,
 }
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
@@ -137,6 +151,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut quota_bytes = None;
     let mut max_objects = None;
     let mut max_object_bytes = None;
+    let mut enabled = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest
@@ -165,6 +180,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             (Some("serve"), "--tls-key") if tls_key.is_none() => {
                 tls_key = Some(PathBuf::from(value));
             }
+            (Some("serve" | "plugins"), "--plugins") if enabled.is_none() => {
+                enabled = Some(value.split(',').map(str::to_owned).collect());
+            }
             (Some("serve"), "--tls-name") => tls_names.push(value.clone()),
             (Some("init-owner"), "--username") if username.is_none() => {
                 username = Some(value.clone());
@@ -187,6 +205,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             _ => return Err(format!("unexpected argument {flag:?}")),
         }
+    }
+    if sub == Some("plugins") {
+        return Ok(Command::Plugins { state_dir, enabled });
     }
     let state_dir = state_dir.ok_or("--state-dir is required")?;
     match sub {
@@ -221,6 +242,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 read: read.unwrap_or(ReadConnections::DEFAULT.get()),
                 listen,
                 tls,
+                enabled,
             }))
         }
         Some("init-keys") => Ok(Command::InitKeys { state_dir }),
@@ -251,9 +273,9 @@ pub fn run(plugins: PluginSet) -> ExitCode {
 }
 
 /// Runs one command line (without the program name) with `plugins`. A
-/// plugin set with an invalid or duplicate id is refused before anything
-/// else happens, exit status 2.
-pub fn run_args(plugins: PluginSet, args: &[String]) -> ExitCode {
+/// plugin set with an invalid or duplicate id, and a `--plugins` id that is
+/// not compiled, are refused before any state is touched, exit status 2.
+pub fn run_args(mut plugins: PluginSet, args: &[String]) -> ExitCode {
     if let Err(errors) = plugins.check() {
         for error in errors {
             eprintln!("error: {error}");
@@ -276,6 +298,17 @@ pub fn run_args(plugins: PluginSet, args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Command::Serve(ServeArgs {
+        enabled: Some(ids), ..
+    })
+    | Command::Plugins {
+        enabled: Some(ids), ..
+    } = &command
+        && let Err(error) = plugins.enable_only(ids)
+    {
+        eprintln!("error: --plugins: {error}");
+        return ExitCode::from(2);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -308,6 +341,7 @@ async fn execute(command: Command, plugins: &PluginSet) -> Result<(), Box<dyn st
         Command::ResetPassword { state_dir } => reset_password(state_dir).await,
         Command::Restore { state_dir, sources } => restore_from(state_dir, sources).await,
         Command::AddLocalAccount(args) => add_local_account(args).await,
+        Command::Plugins { state_dir, .. } => list_plugins(state_dir, plugins).await,
         Command::Help | Command::Version => Ok(()),
     }
 }
@@ -379,6 +413,64 @@ async fn add_local_account(args: AccountArgs) -> Result<(), Box<dyn std::error::
     .await;
     store.close().await;
     result
+}
+
+/// Lists the compiled plugins and, for a state directory, the plugins its
+/// accounts use. Opens no account.
+async fn list_plugins(
+    state_dir: Option<String>,
+    plugins: &PluginSet,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = |id: &str| match (plugins.get(id).is_some(), plugins.is_enabled(id)) {
+        (false, _) => "not in this build",
+        (true, true) => "enabled",
+        (true, false) => "disabled",
+    };
+    for plugin in plugins.iter() {
+        let info = plugin.info();
+        println!(
+            "plugin {} version {} layout {} ({}): {}",
+            info.id,
+            info.version,
+            info.layout,
+            status(info.id),
+            info.name
+        );
+        for field in info.fields {
+            println!(
+                "  {} ({:?}, {:?}{}): {}",
+                field.key,
+                field.role,
+                field.kind,
+                if field.required { ", required" } else { "" },
+                field.label
+            );
+        }
+    }
+    let Some(state_dir) = state_dir else {
+        return Ok(());
+    };
+    let config = Config::new(state_dir)?;
+    let lock = StateLock::acquire(&config)?;
+    let store = MetadataStore::open(lock, config.read_connections()).await?;
+    let used = async {
+        let registry = crate::hosts::Registry::new(&store);
+        let mut used = std::collections::BTreeMap::<String, u64>::new();
+        for host in registry.hosts().await? {
+            for account in registry.accounts(host.id).await? {
+                *used
+                    .entry(account.backend.plugin_id().to_owned())
+                    .or_default() += 1;
+            }
+        }
+        Ok::<_, crate::hosts::RegistryError>(used)
+    }
+    .await;
+    store.close().await;
+    for (id, count) in used? {
+        println!("accounts of {id}: {count} ({})", status(&id));
+    }
+    Ok(())
 }
 
 async fn serve(args: ServeArgs, plugins: &PluginSet) -> Result<(), Box<dyn std::error::Error>> {
@@ -457,6 +549,17 @@ async fn open_dav(
         let host = registry.host(account.host_id).await?;
         println!(
             "account {:?} of host {:?} is unavailable: {reason}",
+            account.label, host.label
+        );
+    }
+    let unconfirmed = backends
+        .unconfirmed(&mut *store.reader().acquire().await?)
+        .await?;
+    for id in unconfirmed {
+        let account = registry.account(id).await?;
+        let host = registry.host(account.host_id).await?;
+        println!(
+            "account {:?} of host {:?} gets no data until its provider account is confirmed",
             account.label, host.label
         );
     }
@@ -741,6 +844,7 @@ mod tests {
                 read: ReadConnections::DEFAULT.get(),
                 listen: "127.0.0.1:8443".parse().unwrap(),
                 tls: generated(&["localhost", "127.0.0.1", "::1", "127.0.0.1"]),
+                enabled: None,
             }))
         );
         assert_eq!(
@@ -758,6 +862,7 @@ mod tests {
                 read: ReadConnections::DEFAULT.get(),
                 listen: "0.0.0.0:443".parse().unwrap(),
                 tls: generated(&["localhost", "127.0.0.1", "::1", "nas.home.arpa"]),
+                enabled: None,
             }))
         );
         assert_eq!(
@@ -780,7 +885,41 @@ mod tests {
                     cert: "/c.pem".into(),
                     key: "/k.pem".into()
                 },
+                enabled: None,
             }))
+        );
+    }
+
+    #[test]
+    fn parses_plugin_lists() {
+        let ids = || Some(vec!["localdisk".to_owned(), "a.b".to_owned()]);
+        let parsed = parse_args(&args(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--plugins",
+            "localdisk,a.b",
+        ]));
+        assert!(matches!(parsed, Ok(Command::Serve(a)) if a.enabled == ids()));
+        assert_eq!(
+            parse_args(&args(&["plugins"])),
+            Ok(Command::Plugins {
+                state_dir: None,
+                enabled: None
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "plugins",
+                "--plugins",
+                "localdisk,a.b",
+                "--state-dir",
+                "/s"
+            ])),
+            Ok(Command::Plugins {
+                state_dir: Some("/s".into()),
+                enabled: ids()
+            })
         );
     }
 
@@ -827,6 +966,11 @@ mod tests {
                 "3",
             ][..],
             &["frobnicate", "--state-dir", "/s"][..],
+            &["--state-dir", "/s", "--plugins", "localdisk"][..],
+            &["init-keys", "--state-dir", "/s", "--plugins", "localdisk"][..],
+            &["plugins", "--plugins"][..],
+            &["plugins", "--plugins", "a.b", "--plugins", "c.d"][..],
+            &["plugins", "--listen", "127.0.0.1:1"][..],
             &["serve", "--state-dir", "/s", "--listen", "localhost:8443"][..],
             &["serve", "--state-dir", "/s", "--listen", "8443"][..],
             &["serve", "--state-dir", "/s", "--tls-cert", "/c.pem"][..],

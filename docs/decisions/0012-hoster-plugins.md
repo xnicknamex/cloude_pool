@@ -1,8 +1,8 @@
 # ADR 0012 - Build-time hoster plugins
 
 Status: **owner decisions accepted (2026-12-09); M4-0a implemented
-(2026-12-10; section 18), migration 0008 (2026-12-17; section 11), and
-per-account opening (2026-12-17, Linux; section 14); the rest proposed, not
+(2026-12-10; section 18) and M4-0b (2026-12-17, the last two slices on
+Linux only so far; sections 8, 10, 11, 14); the rest proposed, not
 implemented.**
 - Revision 2 (2026-12-10) answers an independent review of `src/` and
   `migrations/`. It covers the migration procedure, the static backend
@@ -20,6 +20,8 @@ implemented.**
   implemented").
 - M4-0b-2 (2026-12-17) implemented per-account opening with reasons
   (section 14, "As implemented").
+- M4-0b-3 (2026-12-17) implemented `--plugins` and the plugin listing
+  (section 8) and the provider-account confirmation (section 10).
 - The decisions in section 2 are the owner's; everything else here is a
   proposal for the slices in section 18.
 - The owner decided D1-D6 on 2026-12-10 (section 20). One part of D2 is
@@ -447,6 +449,16 @@ fn main() -> std::process::ExitCode {
   reference and whether each is compiled and enabled. It takes the state
   lock, so it runs while the daemon is stopped.
 
+**As implemented (M4-0b-3, 2026-12-17).**
+- `--plugins` with an id that is not compiled ends with exit status 2
+  before any state is touched. `localdisk` can be left out like any other.
+- `cloude_pool plugins` prints id, version, layout, status, name, and
+  fields. It does not print the crate or the SDK version: nothing records
+  the crate, and one build has one SDK.
+- With `--state-dir` it counts the accounts per plugin id. It accepts
+  `--plugins` too, since the allowlist belongs to a `serve` run and is not
+  stored. It opens no account.
+
 ## 9. Installation, build, and update workflow
 
 The deployment project is a Cargo project under the operator's version
@@ -544,6 +556,25 @@ two parts:
   method. The host failure domain records this risk, and protection
   reports (M5/M6) should warn when complete mirrors share a failure
   domain.
+
+**As implemented (M4-0b-3, 2026-12-17).**
+- **SDK:** `PluginInfo::provider_account` says that a plugin needs the
+  confirmation. `Backend::provider_account` reports the identity, by
+  default `None`. The contract suite checks that it is stable and not
+  empty.
+- **`Registry::confirm_provider_account(id, backend)`** asks the opened
+  backend and records the answer once. It is refused when the provider
+  reports none, when another account of the plugin has the same one, and
+  when it differs from the confirmed one. An unreachable provider changes
+  nothing. Asking again with the same answer succeeds.
+- **No data before confirmation:** placement and backups skip the account.
+  It is still opened, read, and cleaned. The check reads the database in
+  the transaction that plans the write, so a confirmation counts at once,
+  without a restart. `serve` names the accounts that wait for it.
+- The caller passes the backend that is already open: a second instance of
+  a localdisk account would clear the staging files of the first.
+- Nothing calls it yet outside tests. The "check account" action is M4-3
+  (section 15).
 
 ## 11. Schema change: migration 0008
 
