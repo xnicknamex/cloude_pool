@@ -186,11 +186,13 @@ push, no deletion of remote data, synthetic data and temporary folders only.
   (closed only by the owner), `owner-decision`, `known-limit` (accepted,
   not scheduled). Before starting a slice, assign it
   (`gh issue edit <n> --add-assignee @me`) so no second agent starts it;
-  M4-0a was built twice in parallel before this rule. One branch and one
-  PR per issue; the PR closes the issue and summarizes the verification,
-  the full record still goes in `docs/verification.md`. Pushing the
-  branch and opening the PR follow the rule above (when the owner asks);
-  merging stays with the owner.
+  M4-0a was built twice in parallel before this rule. **One
+  commit per issue, not one PR per issue** (owner, 2026-12-17; the issue
+  texts still say one PR): each issue is its own commit, with `Closes #n`
+  in its message, and several may share one branch. The full record goes
+  in `docs/verification.md`. Pushing the branch and opening a PR follow
+  the rule above (when the owner asks); merging stays with the owner. CI
+  runs on pull requests and on `main`, not on a pushed branch alone.
 - Status lives in the issues, not in these documents: do not add "not
   started" or "next" lists here; close or comment on the issue instead.
 - Report at the end of a slice: what now exists, owner decisions applied,

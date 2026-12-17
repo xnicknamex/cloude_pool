@@ -6,7 +6,7 @@
    issues labeled `slice` in the current milestone (`docs/handoff.md`
    section 6): take the lowest open one whose dependencies are closed, and
    assign it before starting so no second agent takes it. A slice that is
-   too big for one PR is split by commenting on its issue, not by editing
+   too big for one commit is split by commenting on its issue, not by editing
    status into the docs. Rust is selected; do not reopen comparison.
 3. Keep all storage accounts simulated through M7. Later HTTP/TLS/mount tests
    can use loopback without contacting a cloud provider.
