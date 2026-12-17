@@ -1,7 +1,8 @@
 # ADR 0012 - Build-time hoster plugins
 
 Status: **owner decisions accepted (2026-12-09); M4-0a implemented
-(2026-12-10, Linux; section 18); the rest proposed, not implemented.**
+(2026-12-10; section 18) and migration 0008 (2026-12-17, Linux; section
+11); the rest proposed, not implemented.**
 - Revision 2 (2026-12-10) answers an independent review of `src/` and
   `migrations/`. It covers the migration procedure, the static backend
   set, consistency semantics, storage identity, the credential lifecycle,
@@ -14,6 +15,8 @@ Status: **owner decisions accepted (2026-12-09); M4-0a implemented
   localdisk as the built-in plugin, and `cloude_pool::cli`. No migration,
   storage format, or external dependency changed. Where the code differs
   from the illustrative shapes here, section 18 says so.
+- M4-0b-1 (2026-12-17) implemented migration 0008 (section 11, "As
+  implemented").
 - The decisions in section 2 are the owner's; everything else here is a
   proposal for the slices in section 18.
 - The owner decided D1-D6 on 2026-12-10 (section 20). One part of D2 is
@@ -667,9 +670,28 @@ What the successful run kept and enforced:
   - a new plugin account received id 14, after the preserved high-water
     mark.
 
-### Still to test in M4-0b
+### As implemented (M4-0b-1, 2026-12-17)
 
-These need the real migration compiled into `MIGRATOR`:
+`migrations/0008_plugin_accounts.sql` follows the procedure above, with two
+corrections found while planning it and one addition:
+- **Step 4 drops two triggers, not one.** The new trigger that compares
+  `account_storage.plugin_id` with `accounts.backend` also queries
+  `accounts`. On a re-run it exists, and the rename would fail with
+  "error in trigger account_storage_matches_account: no such table:
+  main.accounts". The experiment had no such trigger.
+- **Step 6 uses `COALESCE(..., 0)`.** A database without any account has no
+  mark to restore, and the plain update would store NULL.
+- **`account_settings` references `account_storage`**, not `accounts`, so a
+  localdisk account cannot have a settings row.
+
+The tests fill a database through the library and then take it back to
+version 7 (`tests/common/schema.rs`), instead of a stored fixture, whose
+absolute localdisk roots would not match the test machine.
+
+### Tests required for M4-0b
+
+Done in M4-0b-1 on Linux; CI results are in `docs/verification.md`. These
+needed the real migration compiled into `MIGRATOR`:
 - the migration through `MetadataStore::open`, the binary, and both CI
   platforms;
 - a populated-database test kept in `tests/`;

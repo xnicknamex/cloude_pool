@@ -959,3 +959,148 @@ async fn the_server_log_contains_no_secrets() {
         );
     }
 }
+
+/// A checkpoint taken at schema version 7 is restored by this binary, which
+/// migrates it, and then served: its file reads back through `/dav`.
+#[tokio::test]
+async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
+    use base64::Engine;
+    use cloude_pool::auth::Capability;
+    use cloude_pool::backup::{BackupOptions, Backups};
+    use cloude_pool::hosts::{Backend, LocalDiskConfig, Registry};
+    use cloude_pool::keys::Keyring;
+    use cloude_pool::namespace::CommitPrecondition;
+    use cloude_pool::storage::placement::CapacityLedger;
+    use cloude_pool::storage::pool::{BackendSet, Pool, PoolOptions};
+    use common::schema::{downgrade_to_0007, recorded_version};
+
+    let content = "written before migration 0008\n";
+    let clock = || Arc::new(SystemWallClock) as Arc<dyn WallClock>;
+    let roots = tempfile::tempdir().unwrap();
+    let checkpoints = tempfile::tempdir().unwrap();
+    let t = TestPool::new().await;
+    let db = common::metadata_path(t.dir.path());
+    Auth::new(&t.store, clock(), AuthPolicy::default())
+        .unwrap()
+        .create_owner(USER, &Password::new(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let (keys, recovery) = Keyring::new(&t.store).initialize().await.unwrap();
+    let registry = Registry::new(&t.store);
+    let host = registry.create_host("h", "local").await.unwrap();
+    for i in 0..5 {
+        let root = roots.path().join(format!("a{i}"));
+        std::fs::create_dir(&root).unwrap();
+        let mut config = LocalDiskConfig::new(root);
+        config.quota_bytes = Some(1 << 30);
+        config.max_objects = Some(1000);
+        config.max_object_bytes = Some(1 << 28);
+        let account = registry
+            .add_localdisk_account(host.id, &format!("a{i}"), config)
+            .await
+            .unwrap();
+        let disk = registry.open_localdisk(&account).await.unwrap();
+        let quota = disk.quota().await.unwrap();
+        CapacityLedger::new(&t.store)
+            .record(account.id, &quota, &disk.capabilities())
+            .await
+            .unwrap();
+    }
+    {
+        let set = BackendSet::open_localdisk(&registry).await.unwrap();
+        let (pool, _) = Pool::open(&t.store, keys.clone(), set.clone(), PoolOptions::default())
+            .await
+            .unwrap();
+        let version = pool
+            .write(&[host.id], content.len() as u64, &mut content.as_bytes())
+            .await
+            .unwrap()
+            .version;
+        pool.commit(version, &common::p("/kept.txt"), CommitPrecondition::Any)
+            .await
+            .unwrap();
+        let (backups, _) = Backups::open(&t.store, keys, set, BackupOptions::default())
+            .await
+            .unwrap();
+        backups
+            .set_local_dir(Some(checkpoints.path()))
+            .await
+            .unwrap();
+        // From here the live database, and so the checkpoint, is version 7.
+        downgrade_to_0007(&db).await;
+        backups.backup_now().await.unwrap();
+    }
+    let raw = common::raw_pool(&db).await;
+    assert_eq!(recorded_version(&raw).await, 7);
+    raw.close().await;
+    t.store.close().await;
+
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().as_os_str();
+    let out = run_bin(
+        &[
+            "restore".as_ref(),
+            "--state-dir".as_ref(),
+            s,
+            "--from".as_ref(),
+            checkpoints.path().as_os_str(),
+        ],
+        &format!("{}\n", recovery.to_text().as_str()),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A restore revokes every credential, so the mount needs a new one.
+    let (store, _) = common::open_at(state.path()).await;
+    assert_eq!(store.schema_version().await.unwrap(), 8);
+    let device = Auth::new(&store, clock(), AuthPolicy::default())
+        .unwrap()
+        .create_device("mount", Capability::ReadOnly, None)
+        .await
+        .unwrap();
+    store.close().await;
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+        .args(["serve".as_ref(), "--state-dir".as_ref(), s])
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(60), async {
+        let addr: SocketAddr = tokio::task::spawn_blocking(move || {
+            BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|l| Some(l.strip_prefix("listening on https://")?.to_owned()))
+        })
+        .await
+        .unwrap()?
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("{USER}:{}", device.password.to_text().as_str()));
+        https(
+            addr,
+            trust(&cert_path(state.path())),
+            "GET",
+            "/dav/kept.txt",
+            &[("authorization", &format!("Basic {basic}"))],
+            String::new(),
+        )
+        .await
+        .ok()
+    })
+    .await;
+    child.kill().unwrap();
+    let _ = child.wait();
+    let reply = served.expect("in time").expect("a reply");
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, content);
+}

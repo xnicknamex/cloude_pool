@@ -1,5 +1,69 @@
 # Verification record
 
+## M4-0b-1 - migration 0008, plugin accounts in the schema (2026-12-17)
+
+**Scope.** Issue #1, ADR 0012 section 11: the schema part of M4-0b. No
+code creates, opens, or reads plugin accounts yet (issue #2).
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`migrations/0008_plugin_accounts.sql` (new):** a `-- no-transaction`
+  rebuild of `accounts` that only relaxes the backend CHECK, plus
+  `account_storage` and `account_settings`.
+- **Corrections to the ADR procedure:** the new trigger that queries
+  `accounts` is dropped before the rebuild too, or a re-run fails; and a
+  database without accounts gets the AUTOINCREMENT mark 0, not NULL. Both
+  were first seen in a scratch probe with Python's SQLite 3.45.1 and are
+  now covered by tests on the bundled SQLite.
+- **`account_settings` references `account_storage`**, which keeps
+  localdisk accounts out of it (an addition to the ADR).
+- `src/metadata.rs`: only its unit test changed.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **368 passed, 0 failed, 33 ignored** (before: 361), plus `plugin_startup`: 5 of 5 cases |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New tests:**
+- `tests/common/schema.rs`: takes a database filled through the library
+  back to version 7 and checks that its schema text equals what migrations
+  0001-0007 produce.
+- `tests/migration_0008.rs` (6), on 8 accounts in hosts of 5 and 3, a
+  committed and a staged file, an account checkpoint, and a mark of 13
+  above the highest id 8:
+  - every row of every version 7 table, the mark, and every index and
+    trigger text are identical; the `accounts` text differs only in the
+    backend CHECK; the old rules still refuse; the next id is 14;
+  - content written before the migration reads back;
+  - the new CHECKs, uniqueness rules, and triggers refuse broken rows;
+  - the script applied but not recorded: the real binary runs it again;
+  - a failing statement at three points of the script changes nothing;
+  - an orphan reference makes `MetadataStore::open` fail with the database
+    unchanged, and opening works after the repair.
+- `tests/http_tls.rs`: a version 7 checkpoint is restored by the binary,
+  served by the binary, and its file read through `/dav`.
+- The `src/metadata.rs` unit test also checks that foreign keys are on
+  again on the writer connection.
+
+**Mutation check.** 29 mutants of the migration script (each guard, drop,
+restore, trigger, CHECK, and uniqueness rule). The first run of 28 left
+one alive, the `COALESCE` for a database without accounts; a test was
+added, and the rerun killed it together with one further mutant. **All
+killed.** A mutant counts as killed when any of the focused tests fails.
+
+**Not run:** CI and Windows (pending when this was written; see the pull
+request of issue #1); the rclone mount tests (no rclone configured in this
+run); a process killed in the middle of the
+script (the failure tests close the connection instead).
+
 ## M4-0a follow-up - G1 in localdisk, G4 check, late-consistency fixture, startup binary (2026-12-16)
 
 **Scope.** On the owner's request, after comparing this M4-0a with a
