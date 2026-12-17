@@ -10,15 +10,15 @@
 use std::path::{Path, PathBuf};
 
 /// (file under `src/`, the trimmed line that writes). Each was reviewed:
-const REVIEWED: [(&str, &str); 2] = [
-    // Context and error are fixed strings or an `AuthError`, whose
-    // messages hold only static text, ids, and SQLite/Argon2 error texts
-    // that never quote inputs (ADR 0010 section 7).
-    ("http/mod.rs", r#"eprintln!("error: {context}: {error}");"#),
-    // An OS error from accept(): no request data exists yet.
+const REVIEWED: [(&str, &str); 1] = [
+    // `log_error`. The context is a fixed string. The error is fixed text,
+    // an OS error from accept(), an `AuthError` (static text, ids, and
+    // SQLite/Argon2 error texts that never quote inputs; ADR 0010 section
+    // 7), or since M3 a namespace or pool error, which can name a path but
+    // holds no credential or key.
     (
-        "http/server.rs",
-        r#"eprintln!("error: accepting a connection: {error}");"#,
+        "http/mod.rs",
+        r#"let _ = writeln!(std::io::stderr(), "error: {context}: {error}");"#,
     ),
 ];
 

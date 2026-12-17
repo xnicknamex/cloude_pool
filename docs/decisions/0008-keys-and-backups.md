@@ -175,8 +175,17 @@ CLI:
   again. There is no CLI for `recover_keyfile` yet.
 - **Key file write during initialization:** the key file is written inside
   the keyring transaction, so a keyring row never exists without its file.
-  This is short local I/O while holding the write transaction. A file left
-  without a row is overwritten by the next `initialize`.
+  This is short local I/O while holding the write transaction. This pool's
+  own file left without a row is overwritten by the next `initialize`. A
+  damaged file or one of another pool is refused and kept, by `initialize`
+  and by `restore`: it may be the last copy of a key (2026-12-17).
+- **Showing the recovery key:** `init-keys` prints it just before the
+  commit. If that fails, no keys exist and the command can be repeated. If
+  the commit itself fails after printing, the command reports an error and
+  the printed key is worthless.
+- **File modes (Unix):** the metadata database is 0600, also when an earlier
+  version created it, and the staging directories are 0700. Windows ACLs are
+  not set.
 - **Not done:**
   - key rotation;
   - scheduled backups;

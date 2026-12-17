@@ -60,6 +60,13 @@ pub enum KeyError {
     KeyfileMismatch,
     #[error("the key file {0} is readable by other users; allow the owner only")]
     KeyfilePermissions(PathBuf),
+    #[error(
+        "the key file {0} is damaged or belongs to another pool and may be the last copy of \
+         its key; move it to a safe place first"
+    )]
+    KeyfileOccupied(PathBuf),
+    #[error("the recovery key could not be shown, so no keys were created: {0}")]
+    RecoveryKeyNotShown(#[source] std::io::Error),
     #[error("a recovery key has {RECOVERY_TEXT_LEN} characters from 0-9 and A-Z (no I, L, O, U)")]
     RecoveryKeyFormat,
     #[error("the recovery key has a typo (checksum mismatch)")]
@@ -374,6 +381,19 @@ pub(crate) fn write_keyfile(
     Ok(())
 }
 
+/// Fails unless a new key file for `pool` may be written: there is none, or
+/// it is this pool's own. Any other file may be the last copy of a key.
+pub(crate) fn check_keyfile_replaceable(state_dir: &Path, pool: PoolId) -> Result<(), KeyError> {
+    match read_keyfile(state_dir) {
+        Ok((found, _, _)) if found == pool => Ok(()),
+        Err(KeyError::KeyfileMissing(_)) => Ok(()),
+        Ok(_) | Err(KeyError::KeyfileCorrupt(_)) => {
+            Err(KeyError::KeyfileOccupied(state_dir.join(KEYFILE_NAME)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Reads and checks the key file.
 pub(crate) fn read_keyfile(state_dir: &Path) -> Result<(PoolId, KeyId, DataKey), KeyError> {
     let path = state_dir.join(KEYFILE_NAME);
@@ -468,8 +488,19 @@ impl Keyring {
 
     /// Creates the pool's first data key, writes the key file, and returns
     /// the recovery key. Show it to the owner once; it is stored nowhere.
-    /// Fails if keys already exist.
+    /// Fails if keys already exist, or if the key file is another pool's.
     pub async fn initialize(&self) -> Result<(PoolKeys, RecoveryKey), KeyError> {
+        self.initialize_showing(|_| Ok(())).await
+    }
+
+    /// [`Keyring::initialize`] that calls `show` with the recovery key just
+    /// before the keys are committed. If it fails, no keys exist and
+    /// initialization can be repeated. The key is valid only once this
+    /// returns `Ok`.
+    pub async fn initialize_showing(
+        &self,
+        show: impl FnOnce(&RecoveryKey) -> std::io::Result<()>,
+    ) -> Result<(PoolKeys, RecoveryKey), KeyError> {
         let now = crate::clock::unix_now_ms().ok_or(KeyError::Clock)?;
         let state_dir = self.state_dir.clone();
         in_transaction(
@@ -494,13 +525,16 @@ impl Keyring {
                 .execute(&mut *conn)
                 .await?;
                 // Written inside the transaction: if it fails, no keyring row
-                // exists. A key file without a row is overwritten next time.
+                // exists. This pool's key file without a row is overwritten
+                // next time.
                 let file_key = key.clone();
                 tokio::task::spawn_blocking(move || {
+                    check_keyfile_replaceable(&state_dir, pool)?;
                     write_keyfile(&state_dir, pool, FIRST_KEY_ID, &file_key)
                 })
                 .await
                 .map_err(|e| KeyError::Corrupt(format!("key file worker: {e}")))??;
+                show(&recovery).map_err(KeyError::RecoveryKeyNotShown)?;
                 Ok((PoolKeys::new(FIRST_KEY_ID, key), recovery))
             },
         )

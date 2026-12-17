@@ -282,13 +282,14 @@ The service's only log is its stdout and stderr.
 | Source | Writes |
 |---|---|
 | `serve` | certificate source and path, certificate fingerprint, listen address, `stopped`, and a top-level error |
-| `internal_error` (`http/mod.rs`) | `error: <fixed context>: <AuthError or fixed text>` |
+| `internal_error` (`http/mod.rs`) | `error: <fixed context>: <error>`: an `AuthError`, fixed text, or since M3 a namespace or pool error, which can name a path |
 | accept loop (`http/server.rs`) | `error: accepting a connection: <OS error>` |
 | CLI commands | as in ADR 0008 and 0009; `init-keys` shows the recovery key once, on purpose |
 
 - `AuthError` messages hold static text, ids, and SQLite or Argon2 error
   texts, none of which quote inputs.
 - Secret types have redacting `Debug` output (ADR 0009).
+- A closed output pipe never stops the server: its lines are then lost.
 - Requests, refusals, and authentication failures are not logged at all.
 
 **Checks:**

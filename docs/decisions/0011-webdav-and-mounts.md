@@ -371,15 +371,19 @@ credential: only the lock's own device or session can use it.
 | Fewer than k verified shards; no host can hold every shard; 1,000 live locks | 503 with `Retry-After: 30` |
 | No host can be placed; staging failure; copy beyond 10,000 nodes | 507 |
 | Body length mismatch or body error; malformed XML, `If`, or path | 400 |
-| XML body over 64 KiB | 413 |
+| XML body over 64 KiB or over a limit below | 413 |
 | Anything else (metadata corruption, internal errors) | 500, logged without request data |
 
 **XML.** quick-xml 0.42 (MIT), without default features. Requests are
 read with its namespace-resolving reader into a small tree: DOCTYPE is
 refused (so no entity expansion), at most 32 levels and 2,000 elements, a
-body of at most 64 KiB. Replies are written directly with escaping. A
-depth-1 PROPFIND is streamed: the members come 500 per page, each page from
-its own read transaction.
+body of at most 64 KiB. Element names, with the namespace counted for every
+element that uses it, take at most 16 KiB in all: replies repeat them, so
+one long namespace could otherwise turn a short body into gigabytes. Names
+and characters that XML does not allow get 400. Replies are written directly
+with escaping. A depth-1 PROPFIND is streamed: the members come 500 per page,
+each page from its own read transaction, or fewer when the requested
+property names would take more than 1 MiB in a page.
 
 **A compiler constraint met here.** The axum handler future must be
 `Send`. `Pool::read` failed rustc's higher-ranked `Send` check: per-source

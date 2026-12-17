@@ -15,7 +15,7 @@
 //! This module writes to standard output and error; its output is checked
 //! by running the binary (`tests/auth.rs`, `tests/http_tls.rs`).
 
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +32,14 @@ use crate::metadata::MetadataStore;
 use crate::plugins::PluginSet;
 use crate::state::StateLock;
 use zeroize::Zeroizing;
+
+/// Prints a line of the running server. `println!` would panic when the
+/// output is a closed pipe; that must not stop the server.
+macro_rules! say {
+    ($stream:ident, $($line:tt)*) => {{
+        let _ = writeln!(std::io::$stream(), $($line)*);
+    }};
+}
 
 const USAGE: &str = "\
 usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]
@@ -500,15 +508,16 @@ async fn serve_store(
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let local = listener.local_addr()?;
     match &loaded.origin {
-        CertOrigin::Files => println!("certificate: owner-provided PEM files"),
-        CertOrigin::Generated { cert_path, created } => println!(
+        CertOrigin::Files => say!(stdout, "certificate: owner-provided PEM files"),
+        CertOrigin::Generated { cert_path, created } => say!(
+            stdout,
             "certificate: {} self-signed {}",
             if *created { "new" } else { "existing" },
             cert_path.display()
         ),
     }
-    println!("certificate SHA-256: {}", loaded.fingerprint);
-    println!("listening on https://{local}/");
+    say!(stdout, "certificate SHA-256: {}", loaded.fingerprint);
+    say!(stdout, "listening on https://{local}/");
     let limiter = crate::http::LoginLimiter::new(
         crate::http::LoginLimits::default(),
         Arc::new(crate::clock::SystemClock::new()),
@@ -522,7 +531,7 @@ async fn serve_store(
         shutdown_signal(),
     )
     .await;
-    println!("stopped");
+    say!(stdout, "stopped");
     Ok(())
 }
 
@@ -537,7 +546,10 @@ async fn open_dav(
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
         Err(KeyError::NotInitialized) => {
-            println!("WebDAV: unavailable until `cloude_pool init-keys` has run");
+            say!(
+                stdout,
+                "WebDAV: unavailable until `cloude_pool init-keys` has run"
+            );
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -547,9 +559,11 @@ async fn open_dav(
     for (&id, reason) in backends.unavailable() {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
-        println!(
+        say!(
+            stdout,
             "account {:?} of host {:?} is unavailable: {reason}",
-            account.label, host.label
+            account.label,
+            host.label
         );
     }
     let unconfirmed = backends
@@ -558,14 +572,16 @@ async fn open_dav(
     for id in unconfirmed {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
-        println!(
+        say!(
+            stdout,
             "account {:?} of host {:?} gets no data until its provider account is confirmed",
-            account.label, host.label
+            account.label,
+            host.label
         );
     }
     let (pool, report) =
         Pool::open_with_clock(store, keys, backends, PoolOptions::default(), clock.clone()).await?;
-    println!("WebDAV: pool opened; recovery: {report:?}");
+    say!(stdout, "WebDAV: pool opened; recovery: {report:?}");
     Ok(Some(crate::http::dav::Dav::new(
         store,
         pool,
@@ -580,7 +596,7 @@ async fn open_dav(
 async fn shutdown_signal() {
     async fn ctrl_c() {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("warning: Ctrl-C handler unavailable: {error}");
+            say!(stderr, "warning: Ctrl-C handler unavailable: {error}");
             std::future::pending::<()>().await;
         }
     }
@@ -595,7 +611,7 @@ async fn shutdown_signal() {
                 }
             }
             Err(error) => {
-                eprintln!("warning: SIGTERM handler unavailable: {error}");
+                say!(stderr, "warning: SIGTERM handler unavailable: {error}");
                 ctrl_c().await;
             }
         }
@@ -676,14 +692,19 @@ async fn init_keys(state_dir: String) -> Result<(), Box<dyn std::error::Error>> 
     let config = Config::new(state_dir)?;
     let lock = StateLock::acquire(&config)?;
     let store = MetadataStore::open(lock, config.read_connections()).await?;
-    let result = Keyring::new(&store).initialize().await;
+    let show = |recovery: &RecoveryKey| {
+        say!(
+            stderr,
+            "Recovery key (shown once, stored nowhere). Write it down and keep it \
+             offline; without it, backups cannot be restored:"
+        );
+        let mut out = std::io::stdout();
+        writeln!(out, "{}", recovery.to_text().as_str())?;
+        out.flush()
+    };
+    let result = Keyring::new(&store).initialize_showing(show).await;
     store.close().await;
-    let (_, recovery) = result?;
-    eprintln!(
-        "Recovery key (shown once, stored nowhere). Write it down and keep it \
-         offline; without it, backups cannot be restored:"
-    );
-    println!("{}", recovery.to_text().as_str());
+    result?;
     Ok(())
 }
 

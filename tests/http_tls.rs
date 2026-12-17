@@ -663,6 +663,51 @@ async fn the_binary_serves_https_after_the_owner_exists() {
     result
 }
 
+/// A supervisor may close the pipes it started the server with.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_outlives_its_closed_output_pipes() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().as_os_str();
+    let init = ["init-owner".as_ref(), "--state-dir".as_ref(), s];
+    let init = [&init[..], &["--username".as_ref(), USER.as_ref()]].concat();
+    let out = run_bin(&init, &format!("{PASSWORD}\n{PASSWORD}\n"));
+    assert!(out.status.success());
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+        .args(["serve".as_ref(), "--state-dir".as_ref(), s])
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let addr: SocketAddr = lines
+        .find_map(|line| {
+            let line = line.unwrap();
+            let rest = line.strip_prefix("listening on https://")?;
+            Some(rest.trim_end_matches('/').parse().unwrap())
+        })
+        .unwrap();
+    drop(lines);
+    let reply = https_get(addr, trust(&cert_path(state.path())), "/login", None)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    // It prints `stopped` on the way out.
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
 /// Everything the `serve` process writes while it handles logins, devices,
 /// DAV requests, refusals, and shutdown, checked for every secret it saw.
 #[tokio::test]

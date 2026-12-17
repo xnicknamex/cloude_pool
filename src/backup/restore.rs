@@ -147,6 +147,11 @@ pub async fn restore(
         });
     };
 
+    let dir = state_dir.clone();
+    tokio::task::spawn_blocking(move || keys::check_keyfile_replaceable(&dir, pool))
+        .await
+        .map_err(|e| BackupError::Worker(e.to_string()))??;
+
     // 2. Every part of every checkpoint of this pool, at any source.
     let prefix = part_prefix(pool);
     let mut checkpoints: BTreeMap<(u64, String), Parts> = BTreeMap::new();
@@ -302,9 +307,11 @@ async fn decode_checkpoint(
     };
     let key = &keys[&identity.key_id().get()];
     let version_keys = Arc::new(VersionKeys::derive(key, &identity)?);
-    tokio::fs::File::create_new(partial)
-        .await
-        .map_err(BackupError::Staging)?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(partial).await.map_err(BackupError::Staging)?;
     for stripe in 0..identity.stripe_count() {
         let mut done = false;
         for (source, name, len) in parts.get(&stripe).map(Vec::as_slice).unwrap_or_default() {

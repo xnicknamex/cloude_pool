@@ -72,6 +72,16 @@ impl StateLock {
     }
 }
 
+/// Creates `dir`, on Unix for the owner only. Fails if it exists.
+pub(crate) async fn create_private_dir(dir: &Path) -> io::Result<()> {
+    // Only Unix sets a mode; elsewhere the builder is used as created.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

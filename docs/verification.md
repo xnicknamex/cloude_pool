@@ -1,5 +1,45 @@
 # Verification record
 
+## Audit fixes - PROPFIND size, key file, file modes, XML names, closed pipes (2026-12-17)
+
+**Scope.** Five findings of a read-only code audit, approved by the owner.
+The other findings are planned, not fixed. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/http/dav/`:** element names of an XML body take at most 16 KiB,
+  counting the namespace for each element (413). Before, a 7.7 KB PROPFIND
+  got 2.4 MB per entry. Pages of a listing shrink when the requested names
+  are long. Names and characters that XML does not allow get 400; before,
+  `a&b` was written back, also from a stored lock owner.
+- **`src/keys.rs`, `src/backup/restore.rs`:** `init-keys` and `restore`
+  refuse to replace a key file that is damaged or another pool's.
+- **`src/cli.rs`:** `init-keys` shows the recovery key before the commit; if
+  it cannot be shown, no keys exist.
+- **`src/metadata.rs`, `src/state.rs`:** on Unix the database is 0600, also
+  an existing one, and the staging directories are 0700.
+- **`src/http/mod.rs`, `src/cli.rs`:** a closed output pipe no longer panics
+  the running server.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **390 passed, 0 failed, 33 ignored** (before: 380) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 14 mutants, each removing or weakening one of the
+changes. **All killed.**
+
+**Not run:** CI, Windows, and the rclone mount tests. No test makes
+`accept()` fail with a closed pipe; the shutdown line is tested instead.
+
 ## M4-0b-3 - plugin allowlist, plugin listing, provider accounts (2026-12-17)
 
 **Scope.** Issue #3, ADR 0012 sections 8 and 10, decisions D4 and D6. It

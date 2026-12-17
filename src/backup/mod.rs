@@ -222,7 +222,8 @@ async fn fresh_dir(dir: &Path) -> Result<(), BackupError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(BackupError::Staging(e)),
     }
-    tokio::fs::create_dir(dir)
+    // The snapshot in it is plaintext metadata.
+    crate::state::create_private_dir(dir)
         .await
         .map_err(BackupError::Staging)
 }

@@ -180,8 +180,15 @@ pub(crate) fn see_other(location: &'static str) -> Response {
 /// Logs an internal failure without request data and answers 500. Auth
 /// errors carry no secrets: credentials never enter their messages.
 pub(crate) fn internal_error(context: &str, error: &dyn std::fmt::Display) -> Response {
-    eprintln!("error: {context}: {error}");
+    log_error(context, error);
     plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+/// The service's log line. `eprintln!` would panic when standard error is a
+/// closed pipe; a log nobody reads must not stop the server.
+fn log_error(context: &str, error: &dyn std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "error: {context}: {error}");
 }
 
 fn session_cookie_header(token: &str, max_age_secs: i64) -> Option<HeaderValue> {

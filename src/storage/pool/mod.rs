@@ -509,7 +509,7 @@ impl Pool {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(PoolError::Staging(e)),
         }
-        tokio::fs::create_dir(&staging)
+        crate::state::create_private_dir(&staging)
             .await
             .map_err(PoolError::Staging)?;
         let pool = Self {
