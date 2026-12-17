@@ -196,8 +196,8 @@ The checkpoint format and the restore procedure do not change.
   The location and credentials come from the operator at restore time,
   never only from inside the backup.
 - **Pre-0008 checkpoints** restore through the normal migration path. The
-  0008 table rebuild must be tested on a restored pre-0008 snapshot
-  (M4-0b).
+  0008 table rebuild is tested on a restored pre-0008 snapshot
+  (M4-0b-1, `tests/http_tls.rs`).
 - **Deployment recovery** needs the deployment project, its `Cargo.lock`,
   and archived plugin sources, kept outside the pool like the recovery
   key.

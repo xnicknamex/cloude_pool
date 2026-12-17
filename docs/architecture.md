@@ -104,7 +104,7 @@ cloude_pool/
         failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
   web/                           # FUTURE: embedded templates/static assets
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql; FUTURE (M4-0b): 0008 accounts rebuild + account_storage/account_settings (ADR 0012 section 11)
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set

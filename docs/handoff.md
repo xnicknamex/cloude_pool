@@ -1,6 +1,7 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-16: planned work and its progress moved to GitHub
+Updated 2026-12-17: M4-0b-1 (migration 0008, issue #1) implemented on
+Linux. Before that (2026-12-16): planned work and its progress moved to GitHub
 (milestone M4, issues #1-#16; section 6). Before that, the M4-0a
 follow-up (`397780a`: G1 in localdisk, the G4 suite check, a
 late-consistency fixture, a startup binary test; CI green on Linux and
@@ -35,10 +36,15 @@ is written down here for the first time.
 | M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; committed in `20c7586` | ADR 0011 section 5 | same |
 | Hoster plugin architecture | Owner decisions D1-D6 accepted; design in ADR 0012 revision 2 | ADR 0012 | `docs/verification.md` (concept revision) |
 | M4-0a SDK and composition | Implemented 2026-12-10 (`1619d9f`), follow-up 2026-12-16 (`397780a`); CI of `397780a` green on Linux and Windows | ADR 0012 section 18 | `docs/verification.md` |
+| M4-0b-1 migration 0008 | Implemented 2026-12-17, Linux only so far | ADR 0012 section 11 | `docs/verification.md` |
 
 This table records finished work. What is planned or in progress (M4-0b
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
+
+State after M4-0b-1 (2026-12-17, Linux): the same command as below gives
+368 passed, 0 failed, 33 ignored, plus the 5 `plugin_startup` cases; fmt,
+clippy, deny, and audit pass.
 
 State after the M4-0a follow-up (`397780a`, 2026-12-16):
 `cargo test --locked --workspace --all-targets` gives 361 passed, 0
@@ -69,7 +75,7 @@ What exists for a plugin author (M4-0a): the SDK crate `backend/`
 factory, and `contract::run` behind the `contract` feature). A deployment
 binary is `cloude_pool::cli::run(plugins)` with its plugins added to
 `PluginSet::builtin()`. Accounts of a plugin other than localdisk cannot
-be stored yet (M4-0b).
+be created or opened yet (M4-0b); the schema accepts them since 0008.
 
 What exists for a user: the `cloude_pool` binary with `init-owner`,
 `reset-password`, `init-keys`, `restore`, and `serve`. The latter serves
@@ -233,6 +239,10 @@ Since M4-0a the repository is a workspace (core plus `backend/`); without
   requests. At `-v`, rclone logs its internal retries only at debug level,
   so assert on server state rather than on log lines. Check `close()`
   errors with `cp`, not `std::fs::write`.
+- `tests/common/schema.rs` takes a database filled through the library
+  back to schema version 7, for upgrade tests. A later migration must be
+  undone there too; the helper compares the result with what 0001-0007
+  produce and fails otherwise.
 - `tests/log_sites.rs` fails when library code gains a print site; review
   the site, then list it. `src/cli.rs` and `src/main.rs` are exempt: their
   output is checked by running the binary.
@@ -320,7 +330,7 @@ data. What a new machine needs:
    the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
    its WSL path.
 7. **Check the machine** with the full gate from section 4. Expected after
-   the M4-0a follow-up: fmt and clippy clean, 361 passed, 0 failed, 33
+   M4-0b-1: fmt and clippy clean, 368 passed, 0 failed, 33
    ignored, and `plugin_startup` prints 5 cases ok;
    deny and audit pass; with rclone, the 29 mount tests pass (16 without
    the Windows ones, which `--skip windows::` leaves out). A different count means something differs; find out what
@@ -339,8 +349,8 @@ data. What a new machine needs:
 Planned work is on GitHub: milestone
 [M4 - Plugin registry and admin browser](https://github.com/xnicknamex/cloude_pool/milestone/1).
 - Take the lowest-numbered open `slice` issue whose dependencies are
-  closed, and assign it first (section 3). The first is #1, M4-0b-1
-  (migration 0008); #2 and #3 complete M4-0b.
+  closed, and assign it first (section 3). #1 is M4-0b-1 (migration
+  0008); #2 and #3 complete M4-0b.
 - #4 is an owner decision (how the admin UI is built) that blocks the UI
   slices #5-#8; ask it before starting them.
 - #9 is the M4 gate; the owner closes it.

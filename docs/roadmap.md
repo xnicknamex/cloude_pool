@@ -26,7 +26,7 @@ execution evidence. Real cloud use is deliberately late.
 - M7 verifies external composition with synthetic plugins; M8 builds real
   plugins outside this repository.
 - M4-0a (the SDK, the plugin set, the CLI in the library) is implemented;
-  M4-0b and everything after it are not.
+  of M4-0b, migration 0008 is (M4-0b-1); everything after it is not.
 
 ## Phase boundary
 

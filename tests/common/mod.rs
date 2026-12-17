@@ -3,6 +3,8 @@
 
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
+pub mod schema;
+
 use std::path::{Path, PathBuf};
 
 use cloude_pool::config::{Config, ReadConnections};
