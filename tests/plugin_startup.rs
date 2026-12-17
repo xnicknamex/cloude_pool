@@ -9,39 +9,18 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "common/plugin.rs"]
+mod plugin;
+
 use std::process::{Command, ExitCode};
-use std::sync::Arc;
 
 use cloude_pool::hosts::LOCALDISK;
-use cloude_pool::plugins::PluginSet;
-use cloude_pool_backend::{
-    AccountConfig, Backend, BackendPlugin, BoxFuture, FieldError, OpenError, OpenRequest,
-    PluginInfo, ValidConfig,
-};
+use cloude_pool::plugins::{PluginInfo, PluginSet};
+use plugin::FolderPlugin;
 
-/// A plugin with its own id and localdisk's behavior.
-struct Fixture(&'static PluginInfo);
-
-static VALID: Fixture = Fixture(&PluginInfo::new("test.disk", "1", "Test disk"));
+static VALID: FolderPlugin = FolderPlugin(&PluginInfo::new("test.disk", "1", "Test disk"));
 /// One label: reserved for plugins built into the core.
-static RESERVED: Fixture = Fixture(&PluginInfo::new("reserved", "1", "Reserved"));
-
-impl BackendPlugin for Fixture {
-    fn info(&self) -> &'static PluginInfo {
-        self.0
-    }
-
-    fn validate(&self, config: &AccountConfig) -> Result<ValidConfig, Vec<FieldError>> {
-        LOCALDISK.validate(config)
-    }
-
-    fn open<'a>(
-        &'a self,
-        request: OpenRequest<'a>,
-    ) -> BoxFuture<'a, Result<Arc<dyn Backend>, OpenError>> {
-        LOCALDISK.open(request)
-    }
-}
+static RESERVED: FolderPlugin = FolderPlugin(&PluginInfo::new("reserved", "1", "Reserved"));
 
 const CASE: &str = "CLOUDE_POOL_TEST_PLUGIN_STARTUP";
 

@@ -72,7 +72,7 @@ cloude_pool/
   src/
     main.rs                      # EXISTS: only cli::run(PluginSet::builtin()) (M4-0a)
     cli.rs                       # EXISTS (M4-0a): the command line (open/migrate/report, serve, init-keys, restore, init-owner, reset-password, add-local-account), taking the compiled plugin set
-    plugins.rs                   # EXISTS (M4-0a): PluginSet (id grammar, duplicates); FUTURE (M4-0b): runtime allowlist
+    plugins.rs                   # EXISTS (M4-0a): PluginSet (id grammar, duplicates, enabled subset of a run); FUTURE (M4-0b-3): the `--plugins` option
     lib.rs                       # EXISTS: testable application wiring
     config.rs                    # EXISTS: validated local settings, connection limits
     clock.rs                     # EXISTS (M1b-2): system and fake clocks

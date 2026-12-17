@@ -1,5 +1,77 @@
 # Verification record
 
+## M4-0b-2 - accounts opened one by one, with reasons (2026-12-17)
+
+**Scope.** Issue #2, ADR 0012 sections 12 and 14; finding F5 and the
+registry half of F4.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/hosts/registry.rs`:** `AccountBackend::Plugin` with a stored,
+  missing, or invalid configuration. An unknown plugin id or a damaged
+  configuration no longer fails account listings. New:
+  `add_plugin_account`.
+- **`src/storage/pool/mod.rs`:** `BackendSet::open` opens each account on
+  its own and records an `AccountUnavailable` reason.
+- **`src/plugins.rs`:** `PluginSet::enable_only` and `is_enabled`.
+- **`src/cli.rs`:** `serve` prints each unavailable account.
+  **`src/backup/mod.rs`:** a failed backup destination names the reason.
+- No migration and no new dependency.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **378 passed, 0 failed, 33 ignored** (M4-0b-1: 368), plus `plugin_startup`: 5 of 5 cases |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New tests** (`tests/common/plugin.rs` is the second, test-only plugin):
+- `tests/availability.rs` (7):
+  - the two-start comparison of ADR 0012 section 14: the same interrupted
+    write and checkpoint, started without and with the plugin. Both
+    abandon the write and fail the checkpoint. The only tables that differ
+    are `shard_objects`, `checkpoint_copies`, and `capacity_reservations`,
+    and in the compared rows only for the plugin's accounts. Starting
+    again with the plugin gives every table the same rows as the start
+    that had it all along;
+  - one account per reason, next to accounts that open; a repaired one
+    opens again; a missing or a disabled plugin gives all its accounts one
+    reason;
+  - files on other hosts are read; a file only on unavailable accounts is
+    still listed and fails with `NotEnoughShards`; new data goes to opened
+    accounts only; the same data is served when the plugin returns;
+  - accounts disabled by the owner are still opened, read, and cleaned;
+  - new accounts and settings count from the next start;
+  - an account is stored completely or not at all; a backup names the
+    reason.
+- `tests/http_tls.rs`: the real binary serves with one folder gone and
+  another host's plugin missing. It names all six accounts, serves and
+  stores files, and answers 503 for the file it cannot reach.
+- `tests/plugins.rs`: the enabled subset. `src/hosts/registry.rs`: the
+  settings text.
+
+**Correction to ADR 0012 section 14.** The criterion there did not mention
+reservations. A start without the plugin keeps the reservations of the
+objects it could not delete; they still take up space.
+
+**Mutation check.** 21 mutants in the registry, the set, the plugin set,
+the pool and backup cleanup, placement, and the command line; each was
+checked to compile. **All killed** in the first run.
+
+**Known gap (existed before):** a localdisk account whose mount point
+exists but is not mounted at startup opens as an empty account (ADR 0012
+section 14).
+
+**Not run:** CI and Windows (pending when this was written); the rclone
+mount tests; the `plugin disabled` case through the binary (no option sets
+it before issue #3).
+
 ## M4-0b-1 - migration 0008, plugin accounts in the schema (2026-12-17)
 
 **Scope.** Issue #1, ADR 0012 section 11: the schema part of M4-0b. No
@@ -59,8 +131,10 @@ one alive, the `COALESCE` for a database without accounts; a test was
 added, and the rerun killed it together with one further mutant. **All
 killed.** A mutant counts as killed when any of the focused tests fails.
 
-**Not run:** CI and Windows (pending when this was written; see the pull
-request of issue #1); the rclone mount tests (no rclone configured in this
+**CI:** run 50054090333 of `16e9ae9` (pull request #17) passed every job; 368
+tests passed on each of `ubuntu-latest` and `windows-latest`.
+
+**Not run:** Windows outside CI; the rclone mount tests (no rclone configured in this
 run); a process killed in the middle of the
 script (the failure tests close the connection instead).
 

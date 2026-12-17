@@ -72,11 +72,18 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - localdisk's error after publication is an unknown outcome (F13);
   - localdisk reports NotFound only with its `objects` directory present
     (G1); `contract::settled_put_absence` checks G4;
-- M4-0b-1 exists (2026-12-17, Linux; issue #1): migration 0008
+- M4-0b-1 exists (2026-12-17; issue #1, CI green on both): migration 0008
   (`accounts` rebuilt with a relaxed backend CHECK, `account_storage`,
   `account_settings`), tested on populated version 7 databases
-  (`tests/migration_0008.rs`). No code reads or writes the new tables yet;
-- next: the rest of M4-0b, then the M4 UI, tracked as GitHub issues in milestone M4
+  (`tests/migration_0008.rs`);
+- M4-0b-2 exists (2026-12-17, Linux; issue #2):
+  - `Registry::add_plugin_account` stores accounts of other plugins;
+  - `BackendSet::open` opens accounts one by one and records an
+    `AccountUnavailable` reason for each it cannot open; `serve` prints
+    them and keeps running (F5);
+  - `PluginSet::enable_only` restricts the plugins of a run; no command
+    line option uses it yet (#3);
+- next: #3 completes M4-0b, then the M4 UI, tracked as GitHub issues in milestone M4
   (`docs/handoff.md` section 6);
 - owner decisions D1-D6 made 2026-12-10:
   - SDK crate and workspace;

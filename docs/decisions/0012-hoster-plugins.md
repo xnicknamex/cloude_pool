@@ -1,8 +1,9 @@
 # ADR 0012 - Build-time hoster plugins
 
 Status: **owner decisions accepted (2026-12-09); M4-0a implemented
-(2026-12-10; section 18) and migration 0008 (2026-12-17, Linux; section
-11); the rest proposed, not implemented.**
+(2026-12-10; section 18), migration 0008 (2026-12-17; section 11), and
+per-account opening (2026-12-17, Linux; section 14); the rest proposed, not
+implemented.**
 - Revision 2 (2026-12-10) answers an independent review of `src/` and
   `migrations/`. It covers the migration procedure, the static backend
   set, consistency semantics, storage identity, the credential lifecycle,
@@ -17,6 +18,8 @@ Status: **owner decisions accepted (2026-12-09); M4-0a implemented
   from the illustrative shapes here, section 18 says so.
 - M4-0b-1 (2026-12-17) implemented migration 0008 (section 11, "As
   implemented").
+- M4-0b-2 (2026-12-17) implemented per-account opening with reasons
+  (section 14, "As implemented").
 - The decisions in section 2 are the owner's; everything else here is a
   proposal for the slices in section 18.
 - The owner decided D1-D6 on 2026-12-10 (section 20). One part of D2 is
@@ -690,7 +693,7 @@ absolute localdisk roots would not match the test machine.
 
 ### Tests required for M4-0b
 
-Done in M4-0b-1 on Linux; CI results are in `docs/verification.md`. These
+Done in M4-0b-1, on Linux and in CI on Linux and Windows. These
 needed the real migration compiled into `MIGRATOR`:
 - the migration through `MetadataStore::open`, the binary, and both CI
   platforms;
@@ -847,9 +850,39 @@ depend on the missing plugin runs as before:
 Every row must be identical except:
 - rows on the affected accounts that (A) moved to `absent` and (B) left
   pending;
+- the capacity reservations on the affected accounts, which (B) keeps for
+  exactly those objects, because they still take up space (correction,
+  M4-0b-2);
 - the cleanup counters.
 
 Starting again with the plugin then makes (B) equal to (A).
+
+**As implemented (M4-0b-2, 2026-12-17).**
+- `BackendSet::open` returns the opened backends and, per account, an
+  `AccountUnavailable` reason: `PluginMissing`, `PluginDisabled`,
+  `ConfigurationMissing` (no `account_storage` or no `account_settings`
+  row), `LayoutUnsupported`, or `OpenFailed` with the error text, which
+  also covers damaged settings. Only a metadata error fails the start.
+- The plugin is checked first, so every account of a missing plugin has
+  the same reason, whatever else is wrong with it.
+- `serve` prints one line per unavailable account. A backup to such an
+  account reports the reason.
+- **Settings text.** `account_settings.settings` holds form-encoded
+  `key=value` pairs in key order (`serde_urlencoded`, already a
+  dependency). Text that is not in exactly this form is refused, not
+  repaired.
+- `Registry::add_plugin_account` validates through the plugin and writes
+  the account, its storage row, and its settings in one transaction. It
+  takes only ids of plugins outside the core; localdisk keeps
+  `add_localdisk_account` with its root protections.
+- The test criterion above is
+  `a_start_without_a_plugin_only_leaves_its_cleanup_pending` in
+  `tests/availability.rs`.
+- **Known gap, not changed here:** localdisk creates its `objects`
+  directory when it opens. If a disk is not mounted at startup but its
+  mount point directory exists, the account opens as an empty one, and G1
+  then reports its objects as `NotFound`. A missing root directory is
+  detected.
 
 **M6.** `PluginMissing` and `PluginDisabled` are configuration states.
 Until a restart there is nothing to retry. They trigger no backoff storms
@@ -977,7 +1010,7 @@ illustrative shapes in sections 5-8:
 - **Opening:** `BackendSet::open(registry, plugins)` opens every account
   through the plugin its stored id names; the registry's localdisk columns
   map to an `OpenRequest` (`LocalDiskPlugin::stored_parts`). The first
-  failure still fails the set (F5 is M4-0b).
+  failure failed the set until M4-0b-2 (F5).
 - **Command line:** `cli::run(plugins)` and `cli::run_args(plugins, args)`;
   a set with recorded id errors exits with status 2 before parsing
   arguments or touching state. The "binary startup test" is a library

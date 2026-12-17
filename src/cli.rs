@@ -450,7 +450,16 @@ async fn open_dav(
         }
         Err(e) => return Err(e.into()),
     };
-    let backends = BackendSet::open(&crate::hosts::Registry::new(store), plugins).await?;
+    let registry = crate::hosts::Registry::new(store);
+    let backends = BackendSet::open(&registry, plugins).await?;
+    for (&id, reason) in backends.unavailable() {
+        let account = registry.account(id).await?;
+        let host = registry.host(account.host_id).await?;
+        println!(
+            "account {:?} of host {:?} is unavailable: {reason}",
+            account.label, host.label
+        );
+    }
     let (pool, report) =
         Pool::open_with_clock(store, keys, backends, PoolOptions::default(), clock.clone()).await?;
     println!("WebDAV: pool opened; recovery: {report:?}");

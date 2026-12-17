@@ -27,7 +27,7 @@ mod read;
 mod rows;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +38,10 @@ use futures_util::stream;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::clock::{SystemWallClock, WallClock};
-use crate::hosts::{AccountId, Backend, BackendError, HostId, Lifecycle, Registry, RegistryError};
+use crate::hosts::{
+    AccountBackend, AccountId, Backend, BackendError, HostId, Lifecycle, PluginConfig, Registry,
+    RegistryError,
+};
 use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
     in_transaction,
@@ -91,11 +94,59 @@ impl std::fmt::Debug for PoolKeys {
     }
 }
 
+/// Why an account has no opened backend for this run (ADR 0012 section 14).
+/// It says nothing about the account's data, which is never treated as
+/// missing or lost because of it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AccountUnavailable {
+    #[error("plugin {0:?} is not in this build")]
+    PluginMissing(String),
+    #[error("plugin {0:?} is disabled")]
+    PluginDisabled(String),
+    #[error("its stored configuration is missing")]
+    ConfigurationMissing,
+    #[error("its storage layout {0} is not supported by this plugin version")]
+    LayoutUnsupported(u32),
+    #[error("it could not be opened: {0}")]
+    OpenFailed(String),
+}
+
+/// Opens one account. The outer error is a metadata problem, the inner one
+/// the reason this account is unavailable.
+async fn open_account(
+    account: &AccountBackend,
+    plugins: &PluginSet,
+) -> Result<Result<Arc<dyn Backend>, AccountUnavailable>, RegistryError> {
+    let id = account.plugin_id();
+    let Some(plugin) = plugins.get(id) else {
+        return Ok(Err(AccountUnavailable::PluginMissing(id.to_owned())));
+    };
+    if !plugins.is_enabled(id) {
+        return Ok(Err(AccountUnavailable::PluginDisabled(id.to_owned())));
+    }
+    let config = match account.config()? {
+        PluginConfig::Stored(config) => config,
+        PluginConfig::Missing => return Ok(Err(AccountUnavailable::ConfigurationMissing)),
+        PluginConfig::Invalid(reason) => {
+            return Ok(Err(AccountUnavailable::OpenFailed(format!(
+                "stored configuration is invalid: {reason}"
+            ))));
+        }
+    };
+    let request = OpenRequest::new(&config.storage_identity, config.layout, &config.settings);
+    Ok(plugin.open(request).await.map_err(|e| match e {
+        OpenError::LayoutUnsupported(layout) => AccountUnavailable::LayoutUnsupported(layout),
+        other => AccountUnavailable::OpenFailed(other.to_string()),
+    }))
+}
+
 /// The opened backend of each account the pool may use. An account without
-/// an entry is treated as unavailable: never planned, never read.
+/// one is unavailable: never planned, never read, its objects neither
+/// deleted nor counted as absent.
 #[derive(Clone, Default)]
 pub struct BackendSet {
     backends: HashMap<AccountId, Arc<dyn Backend>>,
+    unavailable: BTreeMap<AccountId, AccountUnavailable>,
 }
 
 impl std::fmt::Debug for BackendSet {
@@ -104,6 +155,7 @@ impl std::fmt::Debug for BackendSet {
         ids.sort();
         f.debug_struct("BackendSet")
             .field("accounts", &ids)
+            .field("unavailable", &self.unavailable)
             .finish()
     }
 }
@@ -114,6 +166,7 @@ impl BackendSet {
     }
 
     pub fn insert(&mut self, account: AccountId, backend: Arc<dyn Backend>) {
+        self.unavailable.remove(&account);
         self.backends.insert(account, backend);
     }
 
@@ -121,9 +174,21 @@ impl BackendSet {
         self.backends.get(&account)
     }
 
-    /// Opens every account of every host that is not removed, each through
-    /// the plugin its stored id names. The first account that cannot be
-    /// opened fails the whole set (per-account reasons arrive in M4-0b).
+    /// Records why an account has no backend.
+    pub fn insert_unavailable(&mut self, account: AccountId, reason: AccountUnavailable) {
+        self.backends.remove(&account);
+        self.unavailable.insert(account, reason);
+    }
+
+    /// The accounts that could not be opened, in id order.
+    pub fn unavailable(&self) -> &BTreeMap<AccountId, AccountUnavailable> {
+        &self.unavailable
+    }
+
+    /// Opens every account of every host that is not removed, one by one,
+    /// through the plugin its stored id names. An account that cannot be
+    /// opened is recorded with its reason and changes nothing stored; only a
+    /// metadata error fails the set.
     pub async fn open(registry: &Registry, plugins: &PluginSet) -> Result<Self, RegistryError> {
         let mut set = Self::new();
         for host in registry.hosts().await? {
@@ -131,25 +196,10 @@ impl BackendSet {
                 if account.lifecycle == Lifecycle::Removed {
                     continue;
                 }
-                let id = account.backend.plugin_id();
-                let plugin = plugins
-                    .get(id)
-                    .ok_or_else(|| RegistryError::PluginMissing {
-                        account: account.id,
-                        plugin: id.to_owned(),
-                    })?;
-                let (identity, layout, settings) = account.backend.stored_parts()?;
-                let backend = plugin
-                    .open(OpenRequest::new(&identity, layout, &settings))
-                    .await
-                    .map_err(|e| match e {
-                        OpenError::Backend(e) => RegistryError::Backend(e),
-                        other => RegistryError::Open {
-                            account: account.id,
-                            source: other,
-                        },
-                    })?;
-                set.insert(account.id, backend);
+                match open_account(&account.backend, plugins).await? {
+                    Ok(backend) => set.insert(account.id, backend),
+                    Err(reason) => set.insert_unavailable(account.id, reason),
+                }
             }
         }
         Ok(set)

@@ -76,8 +76,9 @@ See [ADR 0012](docs/decisions/0012-hoster-plugins.md). Since M4-0a the
 backend contract is the `cloude_pool_backend` SDK crate (`backend/`, with a
 reusable contract suite), localdisk is the built-in plugin, and the command
 line is `cloude_pool::cli::run(plugins)`. Localdisk is still the only
-backend. The schema accepts accounts of other plugins since migration 0008
-(M4-0b-1), but no code creates or opens them yet.
+backend in this repository. Accounts of other plugins can be stored and are
+opened one by one; one that cannot be opened is reported with its reason, and
+`serve` continues with the others (M4-0b-2). No command or page adds them yet.
 
 The earlier Python adapter prototype has been removed at the owner's request
 (its directory was already empty when inspected). CI runs Rust checks only.

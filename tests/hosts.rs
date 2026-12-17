@@ -131,7 +131,9 @@ async fn labels_are_unique_where_they_must_be() {
 async fn account_roots_must_be_distinct_existing_directories_outside_the_state() {
     let t = Topology::new().await;
     let (host, accounts) = t.host_with("h", 1).await;
-    let AccountBackend::LocalDisk(first) = &accounts[0].backend;
+    let AccountBackend::LocalDisk(first) = &accounts[0].backend else {
+        panic!("not localdisk")
+    };
     let first_root = first.root.clone();
     let add = |root: PathBuf, label: &'static str| {
         let registry = t.registry.clone();
@@ -175,7 +177,9 @@ async fn account_roots_must_be_distinct_existing_directories_outside_the_state()
 
     // A sibling directory is fine and is stored canonically.
     let sibling = add(t.root("sibling").join("."), "ok").await.unwrap();
-    let AccountBackend::LocalDisk(config) = &sibling.backend;
+    let AccountBackend::LocalDisk(config) = &sibling.backend else {
+        panic!("not localdisk")
+    };
     assert_eq!(config.root, t.root("sibling").canonicalize().unwrap());
 }
 

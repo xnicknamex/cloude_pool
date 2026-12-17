@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use sqlx::{SqliteConnection, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 
-use cloude_pool_backend::{BackendPlugin, OpenError, Settings};
+use cloude_pool_backend::{AccountConfig, BackendPlugin, FieldError, Settings};
 
 use super::BackendError;
 use super::localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
@@ -93,22 +93,73 @@ pub struct Host {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountBackend {
     LocalDisk(LocalDiskConfig),
+    /// An account of any other plugin, compiled in or not.
+    Plugin {
+        plugin_id: String,
+        config: PluginConfig,
+    },
+}
+
+/// What is stored about a plugin account. A missing or damaged
+/// configuration is a fact about this account only: it makes the account
+/// unavailable and never fails the registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginConfig {
+    Stored(StoredConfig),
+    Missing,
+    Invalid(&'static str),
+}
+
+/// A plugin account's identity and settings, as `open` gets them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredConfig {
+    pub storage_identity: String,
+    pub layout: u32,
+    pub settings: Settings,
+    /// The provider's principal; `None` until confirmed.
+    pub provider_account: Option<String>,
 }
 
 impl AccountBackend {
     /// The id of the plugin that opens this account, as stored.
-    pub fn plugin_id(&self) -> &'static str {
+    pub fn plugin_id(&self) -> &str {
         match self {
             Self::LocalDisk(_) => LOCALDISK.info().id,
+            Self::Plugin { plugin_id, .. } => plugin_id,
         }
     }
 
-    /// What the plugin's `open` gets: storage identity, layout, settings.
-    pub fn stored_parts(&self) -> Result<(String, u32, Settings), RegistryError> {
+    /// What the plugin's `open` gets.
+    pub fn config(&self) -> Result<PluginConfig, RegistryError> {
         match self {
-            Self::LocalDisk(config) => Ok(LocalDiskPlugin::stored_parts(config)?),
+            Self::LocalDisk(config) => {
+                let (storage_identity, layout, settings) = LocalDiskPlugin::stored_parts(config)?;
+                Ok(PluginConfig::Stored(StoredConfig {
+                    storage_identity,
+                    layout,
+                    settings,
+                    provider_account: None,
+                }))
+            }
+            Self::Plugin { config, .. } => Ok(config.clone()),
         }
     }
+}
+
+/// Settings as stored: form-encoded pairs in key order, so equal settings
+/// have equal text.
+fn settings_to_text(settings: &Settings) -> Result<String, RegistryError> {
+    serde_urlencoded::to_string(settings.iter().collect::<Vec<_>>())
+        .map_err(|e| RegistryError::Corrupt(format!("settings: {e}")))
+}
+
+/// `None` unless `text` is exactly what [`settings_to_text`] writes.
+fn settings_from_text(text: &str) -> Option<Settings> {
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_str(text).ok()?;
+    let settings = pairs
+        .into_iter()
+        .fold(Settings::new(), |s, (key, value)| s.with(key, value));
+    (settings_to_text(&settings).ok()? == text).then_some(settings)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,14 +196,14 @@ pub enum RegistryError {
     Clock,
     #[error("account backend: {0}")]
     Backend(#[from] BackendError),
-    #[error("account {account:?} uses plugin {plugin:?}, which this build does not contain")]
-    PluginMissing { account: AccountId, plugin: String },
-    #[error("account {account:?} cannot be opened: {source}")]
-    Open {
-        account: AccountId,
-        #[source]
-        source: OpenError,
-    },
+    #[error("account {0:?} is not a localdisk account")]
+    NotLocalDisk(AccountId),
+    #[error("plugin id {id:?} is invalid: {reason}")]
+    InvalidPluginId { id: String, reason: &'static str },
+    #[error("invalid account configuration: {0:?}")]
+    InvalidConfiguration(Vec<FieldError>),
+    #[error("account {other:?} already uses this storage")]
+    StorageInUse { other: AccountId },
     #[error("metadata database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("metadata is inconsistent: {0}")]
@@ -243,6 +294,46 @@ struct AccountRow {
     localdisk_max_objects: Option<i64>,
     localdisk_max_object_bytes: Option<i64>,
     created_at_ms: i64,
+    storage_identity: Option<String>,
+    layout: Option<i64>,
+    provider_account: Option<String>,
+    settings: Option<String>,
+}
+
+/// Every account column of [`AccountRow`], followed by `$tail`.
+macro_rules! select_accounts {
+    ($tail:literal) => {
+        concat!(
+            "SELECT a.id, a.host_id, a.label, a.lifecycle, a.backend, a.localdisk_root, \
+             a.localdisk_quota_bytes, a.localdisk_max_objects, a.localdisk_max_object_bytes, \
+             a.created_at_ms, s.storage_identity, s.layout, s.provider_account, t.settings \
+             FROM accounts a LEFT JOIN account_storage s ON s.account_id = a.id \
+             LEFT JOIN account_settings t ON t.account_id = a.id ",
+            $tail
+        )
+    };
+}
+
+impl AccountRow {
+    fn plugin_config(&self) -> PluginConfig {
+        let (Some(identity), Some(layout), Some(settings)) =
+            (&self.storage_identity, self.layout, &self.settings)
+        else {
+            return PluginConfig::Missing;
+        };
+        let Ok(layout) = u32::try_from(layout) else {
+            return PluginConfig::Invalid("layout is out of range");
+        };
+        let Some(settings) = settings_from_text(settings) else {
+            return PluginConfig::Invalid("settings are not in canonical form");
+        };
+        PluginConfig::Stored(StoredConfig {
+            storage_identity: identity.clone(),
+            layout,
+            settings,
+            provider_account: self.provider_account.clone(),
+        })
+    }
 }
 
 impl TryFrom<AccountRow> for Account {
@@ -251,14 +342,18 @@ impl TryFrom<AccountRow> for Account {
     fn try_from(row: AccountRow) -> Result<Self, RegistryError> {
         let lifecycle = Lifecycle::parse(&row.lifecycle)
             .ok_or_else(|| RegistryError::Corrupt(format!("lifecycle {:?}", row.lifecycle)))?;
-        let backend = match (row.backend.as_str(), row.localdisk_root) {
-            ("localdisk", Some(root)) => AccountBackend::LocalDisk(LocalDiskConfig {
+        let backend = match &row.localdisk_root {
+            // The schema gives a root to localdisk accounts and to no others.
+            Some(root) => AccountBackend::LocalDisk(LocalDiskConfig {
                 root: PathBuf::from(root),
                 quota_bytes: from_sql(row.localdisk_quota_bytes, "quota")?,
                 max_objects: from_sql(row.localdisk_max_objects, "object limit")?,
                 max_object_bytes: from_sql(row.localdisk_max_object_bytes, "object size limit")?,
             }),
-            (other, _) => return Err(RegistryError::Corrupt(format!("backend {other:?}"))),
+            None => AccountBackend::Plugin {
+                plugin_id: row.backend.clone(),
+                config: row.plugin_config(),
+            },
         };
         Ok(Self {
             id: AccountId(row.id),
@@ -286,16 +381,32 @@ async fn account_by_id(
     conn: &mut SqliteConnection,
     id: AccountId,
 ) -> Result<Account, RegistryError> {
-    sqlx::query_as::<_, AccountRow>(
-        "SELECT id, host_id, label, lifecycle, backend, localdisk_root, \
-         localdisk_quota_bytes, localdisk_max_objects, localdisk_max_object_bytes, created_at_ms \
-         FROM accounts WHERE id = ?",
-    )
-    .bind(id.0)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(RegistryError::AccountNotFound(id))?
-    .try_into()
+    sqlx::query_as::<_, AccountRow>(select_accounts!("WHERE a.id = ?"))
+        .bind(id.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(RegistryError::AccountNotFound(id))?
+        .try_into()
+}
+
+/// Checks that `host` exists and has no account with this label.
+async fn check_new_account(
+    conn: &mut SqliteConnection,
+    host: HostId,
+    label: &str,
+    key: &str,
+) -> Result<(), RegistryError> {
+    host_by_id(conn, host).await?;
+    let taken: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE host_id = ? AND label_key = ?")
+            .bind(host.0)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match taken {
+        Some(_) => Err(RegistryError::AccountExists(host, label.to_owned())),
+        None => Ok(()),
+    }
 }
 
 /// Host and account registry over a [`MetadataStore`].
@@ -430,17 +541,7 @@ impl Registry {
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
-                host_by_id(conn, host).await?;
-                let taken: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM accounts WHERE host_id = ? AND label_key = ?",
-                )
-                .bind(host.0)
-                .bind(&key)
-                .fetch_optional(&mut *conn)
-                .await?;
-                if taken.is_some() {
-                    return Err(RegistryError::AccountExists(host, label.to_owned()));
-                }
+                check_new_account(conn, host, label, &key).await?;
                 let roots: Vec<(i64, String)> = sqlx::query_as(
                     "SELECT id, localdisk_root FROM accounts WHERE localdisk_root IS NOT NULL",
                 )
@@ -476,6 +577,84 @@ impl Registry {
         .await
     }
 
+    /// Adds an account of a plugin outside the core, with the plugin's
+    /// current layout. It is opened at the next start (ADR 0012 section 12).
+    /// Localdisk accounts have [`Self::add_localdisk_account`], which also
+    /// protects their roots.
+    pub async fn add_plugin_account(
+        &self,
+        host: HostId,
+        label: &str,
+        plugin: &dyn BackendPlugin,
+        config: &AccountConfig,
+    ) -> Result<Account, RegistryError> {
+        let key = label_key(label)?;
+        let info = plugin.info();
+        crate::plugins::check_plugin_id(info.id, false).map_err(|reason| {
+            RegistryError::InvalidPluginId {
+                id: info.id.to_owned(),
+                reason,
+            }
+        })?;
+        let valid = plugin
+            .validate(config)
+            .map_err(RegistryError::InvalidConfiguration)?;
+        let settings = settings_to_text(&valid.settings)?;
+        let now = now_ms()?;
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                check_new_account(conn, host, label, &key).await?;
+                let same: Option<i64> = sqlx::query_scalar(
+                    "SELECT account_id FROM account_storage \
+                     WHERE plugin_id = ? AND storage_identity = ?",
+                )
+                .bind(info.id)
+                .bind(&valid.storage_identity)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(other) = same {
+                    return Err(RegistryError::StorageInUse {
+                        other: AccountId(other),
+                    });
+                }
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO accounts (host_id, label, label_key, backend, created_at_ms) \
+                     VALUES (?, ?, ?, ?, ?) RETURNING id",
+                )
+                .bind(host.0)
+                .bind(label)
+                .bind(&key)
+                .bind(info.id)
+                .bind(now)
+                .fetch_one(&mut *conn)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO account_storage (account_id, plugin_id, storage_identity, \
+                     layout) VALUES (?, ?, ?, ?)",
+                )
+                .bind(id)
+                .bind(info.id)
+                .bind(&valid.storage_identity)
+                .bind(i64::from(info.layout))
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO account_settings (account_id, settings, updated_at_ms) \
+                     VALUES (?, ?, ?)",
+                )
+                .bind(id)
+                .bind(&settings)
+                .bind(now)
+                .execute(&mut *conn)
+                .await?;
+                account_by_id(conn, AccountId(id)).await
+            },
+        )
+        .await
+    }
+
     /// Accounts of one host in creation order.
     pub async fn accounts(&self, host: HostId) -> Result<Vec<Account>, RegistryError> {
         in_transaction(
@@ -483,11 +662,9 @@ impl Registry {
             BEGIN_READ,
             async |conn: &mut SqliteConnection| {
                 host_by_id(conn, host).await?;
-                let rows = sqlx::query_as::<_, AccountRow>(
-                    "SELECT id, host_id, label, lifecycle, backend, localdisk_root, \
-                 localdisk_quota_bytes, localdisk_max_objects, localdisk_max_object_bytes, \
-                 created_at_ms FROM accounts WHERE host_id = ? ORDER BY id",
-                )
+                let rows = sqlx::query_as::<_, AccountRow>(select_accounts!(
+                    "WHERE a.host_id = ? ORDER BY a.id"
+                ))
                 .bind(host.0)
                 .fetch_all(&mut *conn)
                 .await?;
@@ -541,7 +718,9 @@ impl Registry {
 
     /// Opens the backend of a localdisk account.
     pub async fn open_localdisk(&self, account: &Account) -> Result<LocalDisk, RegistryError> {
-        let AccountBackend::LocalDisk(config) = &account.backend;
+        let AccountBackend::LocalDisk(config) = &account.backend else {
+            return Err(RegistryError::NotLocalDisk(account.id));
+        };
         Ok(LocalDisk::open(config.clone()).await?)
     }
 }
@@ -558,6 +737,21 @@ mod tests {
             assert!(label_key(bad).is_err(), "{bad:?}");
         }
         assert!(label_key(&"é".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn settings_text_is_canonical() {
+        let settings = Settings::new()
+            .with("b", "1 & 2 = \u{e4}\n")
+            .with("a", "")
+            .with("c d", "+");
+        let text = settings_to_text(&settings).unwrap_or_default();
+        assert_eq!(text, "a=&b=1+%26+2+%3D+%C3%A4%0A&c+d=%2B");
+        assert_eq!(settings_from_text(&text), Some(settings));
+        assert_eq!(settings_from_text(""), Some(Settings::new()));
+        for bad in ["b=1&a=2", "a=1&a=2", "a", "a=%20", "a=1&", "{}"] {
+            assert_eq!(settings_from_text(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
