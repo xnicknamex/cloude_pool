@@ -62,6 +62,47 @@ pub enum MetadataError {
     SnapshotDestinationExists(PathBuf),
     #[error("path is not valid UTF-8 and cannot be passed to SQLite: {}", .0.display())]
     NonUtf8Path(PathBuf),
+    #[error("cannot make {} private to its owner: {source}", .path.display())]
+    Permissions {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Makes the database readable and writable by its owner only: it holds the
+/// password hash, credential verifiers, and every file name. A missing
+/// database is created, so that SQLite never creates it with the process's
+/// default mode; SQLite gives its `-wal` and `-shm` files the database's
+/// mode. Files of an earlier version are tightened.
+#[cfg(unix)]
+fn make_private(database: &Path) -> Result<(), MetadataError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let error = |path: &Path, source| MetadataError::Permissions {
+        path: path.to_path_buf(),
+        source,
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(database)
+        .map_err(|e| error(database, e))?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        let mode = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata.permissions().mode(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(error(&path, e)),
+        };
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| error(&path, e))?;
+        }
+    }
+    Ok(())
 }
 
 /// An open, migrated metadata database owned by this process.
@@ -82,11 +123,14 @@ pub struct MetadataStore {
 impl MetadataStore {
     /// Opens (creating if missing) the database in the locked state
     /// directory and applies all pending migrations before any reader is
-    /// opened. The store keeps the lock until [`MetadataStore::close`].
+    /// opened. On Unix the database is made private to its owner first. The
+    /// store keeps the lock until [`MetadataStore::close`].
     pub async fn open(
         state: StateLock,
         read_connections: ReadConnections,
     ) -> Result<Self, MetadataError> {
+        #[cfg(unix)]
+        make_private(state.metadata_path())?;
         let base = SqliteConnectOptions::new()
             .filename(state.metadata_path())
             .journal_mode(SqliteJournalMode::Wal)

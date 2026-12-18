@@ -244,6 +244,9 @@ enum Violation {
     StaleListing,
     /// `put` replies with one byte less than it stored.
     WrongPutReply,
+    /// The provider account has a new id at each call.
+    UnstableProviderAccount,
+    EmptyProviderAccount,
 }
 
 /// Localdisk with one contract violation, to show the suite catches it.
@@ -265,6 +268,21 @@ impl Backend for Broken {
 
     fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
         self.inner.quota()
+    }
+
+    fn provider_account(&self) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async move {
+            Ok(match self.violation {
+                Violation::UnstableProviderAccount => {
+                    let mut calls = self.unseen.lock().unwrap();
+                    let id = format!("call-{}", calls.len());
+                    calls.insert(id.clone());
+                    Some(id)
+                }
+                Violation::EmptyProviderAccount => Some(String::new()),
+                _ => None,
+            })
+        })
     }
 
     fn put<'a>(
@@ -429,6 +447,8 @@ async fn the_suite_catches_each_violation() {
         (Violation::LargeWrites, "get wrote"),
         (Violation::StaleListing, "(consistent_listing: true)"),
         (Violation::WrongPutReply, "reported length"),
+        (Violation::UnstableProviderAccount, "provider account"),
+        (Violation::EmptyProviderAccount, "provider account"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let broken = Arc::new(Broken {

@@ -47,6 +47,9 @@ pub const XML_BODY_LIMIT: usize = 64 * 1024;
 /// Entries per listing page of a depth-1 PROPFIND; the reply is streamed
 /// page by page.
 const LIST_PAGE: u32 = 500;
+/// A page holds fewer entries when the property names a client asked for
+/// would take more than this in it.
+const PAGE_ECHO_BYTES: usize = 1024 * 1024;
 /// Suggested wait after a temporary unavailability.
 const RETRY_AFTER_SECS: &str = "30";
 /// `Retry-After` when every download slot stayed busy.
@@ -695,6 +698,9 @@ impl Ctx<'_> {
             return xml_response(StatusCode::MULTI_STATUS, ms.finish());
         }
         // Depth 1: the members follow page by page as the body streams.
+        let page_len = u32::try_from(PAGE_ECHO_BYTES / want.echo_bytes().max(1))
+            .unwrap_or(LIST_PAGE)
+            .clamp(1, LIST_PAGE);
         let head = ms.take();
         let dav = Arc::clone(self.dav);
         let dir = self.path.clone();
@@ -704,7 +710,7 @@ impl Ctx<'_> {
             let want = want.clone();
             async move {
                 let cursor = state?;
-                let page = match dav.ns.list_dir(&dir, cursor.as_ref(), LIST_PAGE).await {
+                let page = match dav.ns.list_dir(&dir, cursor.as_ref(), page_len).await {
                     Ok(page) => page,
                     Err(e) => {
                         let error = std::io::Error::other(e.to_string());

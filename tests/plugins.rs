@@ -89,6 +89,29 @@ fn invalid_and_duplicate_ids_are_recorded_and_not_added() {
     assert!(matches!(&errors[2], PluginSetError::InvalidId { id, .. } if id == "Test.Example"));
 }
 
+#[test]
+fn a_set_can_be_restricted_to_compiled_plugins_only() {
+    let mut set = PluginSet::builtin();
+    set.add(&GOOD);
+    assert!(set.is_enabled("localdisk") && set.is_enabled("test.example"));
+    assert!(!set.is_enabled("test.other"), "not compiled");
+
+    let error = set.enable_only(&["localdisk", "test.other"]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "plugin \"test.other\" is not in this build, which contains localdisk, test.example"
+    );
+    assert!(
+        set.is_enabled("test.example"),
+        "a refused list changes nothing"
+    );
+
+    set.enable_only(&["test.example"]).unwrap();
+    assert!(set.is_enabled("test.example") && !set.is_enabled("localdisk"));
+    assert!(set.get("localdisk").is_some(), "disabled, still compiled");
+    assert_eq!(set.ids().collect::<Vec<_>>(), ["localdisk", "test.example"]);
+}
+
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }

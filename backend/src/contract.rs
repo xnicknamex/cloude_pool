@@ -15,7 +15,7 @@
 //! It checks exact round trips, ranges and range errors, G1 for absent
 //! objects, immutability, that short and long bodies publish nothing (G2),
 //! bounded buffers, pagination and limits, that a dropped put publishes no
-//! partial object, and G6. G3 and G5 are asserted only where the backend
+//! partial object, that a reported provider account is stable, and G6. G3 and G5 are asserted only where the backend
 //! claims them; otherwise the suite waits up to [`SETTLE`] for objects and
 //! listings to appear. G4 needs an ambiguous put, which only fault
 //! injection can produce, so `run` does not check it: a plugin with a
@@ -166,6 +166,17 @@ pub async fn run(backend: &dyn Backend) {
     if let Err(e) = backend.quota().await {
         panic!("quota on a healthy account: {e:?}");
     }
+    let mut identities = Vec::new();
+    for _ in 0..2 {
+        match backend.provider_account().await {
+            Ok(identity) => identities.push(identity),
+            Err(e) => panic!("provider account of a healthy account: {e:?}"),
+        }
+    }
+    assert!(
+        identities[0] == identities[1] && identities[0].as_deref() != Some(""),
+        "the provider account must be stable and not empty: {identities:?}"
+    );
     let mut suite = Suite {
         b: backend,
         caps,

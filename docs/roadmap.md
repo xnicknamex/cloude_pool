@@ -25,8 +25,9 @@ execution evidence. Real cloud use is deliberately late.
 - Two slices, M4-0a and M4-0b, establish the boundary before the M4 UI.
 - M7 verifies external composition with synthetic plugins; M8 builds real
   plugins outside this repository.
-- M4-0a (the SDK, the plugin set, the CLI in the library) is implemented;
-  of M4-0b, migration 0008 is (M4-0b-1); everything after it is not.
+- M4-0a (the SDK, the plugin set, the CLI in the library) and M4-0b (the
+  generic registry and availability) are implemented; everything after
+  them is not.
 
 ## Phase boundary
 
@@ -172,7 +173,7 @@ real locks shared with the admin, and correct availability errors. DAV-6 (a
 reviewed patched dav-server release) no longer applies: the owner chose an
 own handler (ADR 0011).
 
-## M4-0 - Backend plugin boundary (before the M4 UI; M4-0a implemented)
+## M4-0 - Backend plugin boundary (before the M4 UI; implemented)
 
 See [ADR 0012](decisions/0012-hoster-plugins.md) sections 5-14 and 18
 (revision 2 answers an independent code review).
@@ -246,7 +247,8 @@ Gate:
 - a pre-0008 checkpoint restores with the new binary;
 - a start without a plugin differs from a start with it only in cleanup
   that stays pending on the affected accounts. Legitimate recovery still
-  runs: staged versions are abandoned and reservations released. The
+  runs: staged versions are abandoned and reservations released, except
+  for objects that could not be deleted yet. The
   reason is reported, reads are served by other hosts, and nothing is
   placed on those accounts;
 - starting with the plugin again reopens the same accounts, and pending

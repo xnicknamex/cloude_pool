@@ -395,6 +395,68 @@ async fn a_lost_damaged_or_foreign_key_file_is_refused_and_recovered() {
     keyring.load().await.unwrap();
 }
 
+/// The key file may be the last copy of another pool's key, for example
+/// after that pool's database was lost.
+#[tokio::test]
+async fn initialization_and_restore_keep_a_key_file_that_is_not_this_pools() {
+    let other = TestPool::new().await;
+    Keyring::new(&other.store).initialize().await.unwrap();
+    let foreign = std::fs::read(other.dir.path().join(KEYFILE_NAME)).unwrap();
+    let place = |dir: &Path, bytes: &[u8]| {
+        let keyfile = dir.join(KEYFILE_NAME);
+        // Copied for its owner-only mode.
+        std::fs::copy(other.dir.path().join(KEYFILE_NAME), &keyfile).unwrap();
+        std::fs::write(&keyfile, bytes).unwrap();
+        keyfile
+    };
+
+    let t = TestPool::new().await;
+    let keyring = Keyring::new(&t.store);
+    for bytes in [&foreign[..], &foreign[..30]] {
+        let keyfile = place(t.dir.path(), bytes);
+        assert!(matches!(
+            keyring.initialize().await,
+            Err(KeyError::KeyfileOccupied(_))
+        ));
+        assert_eq!(std::fs::read(&keyfile).unwrap(), bytes);
+        assert!(matches!(
+            keyring.load().await,
+            Err(KeyError::NotInitialized)
+        ));
+    }
+    remove(&t.dir.path().join(KEYFILE_NAME));
+
+    // This pool's own file without a keyring row: an initialization that
+    // ended before its commit. The next one replaces it.
+    let failed = keyring
+        .initialize_showing(|_| Err(std::io::Error::other("no terminal")))
+        .await;
+    assert!(matches!(failed, Err(KeyError::RecoveryKeyNotShown(_))));
+    assert!(t.dir.path().join(KEYFILE_NAME).exists());
+    keyring.initialize().await.unwrap();
+    keyring.load().await.unwrap();
+
+    let mut w = World::new().await;
+    w.open(256).await;
+    w.configure(true, &[]).await;
+    w.backups().backup_now().await.unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let keyfile = place(state.path(), &foreign);
+    let result = restore(
+        StateLock::acquire(&Config::new(state.path()).unwrap()).unwrap(),
+        ReadConnections::default(),
+        &w.recovery,
+        &[w.local_source().await],
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(BackupError::Key(KeyError::KeyfileOccupied(_)))
+    ));
+    assert_eq!(std::fs::read(&keyfile).unwrap(), foreign);
+    assert!(!state.path().join("metadata.sqlite3").exists());
+}
+
 // ---------------------------------------------------------------- settings
 
 #[tokio::test]
@@ -920,6 +982,33 @@ fn run_bin(args: &[&std::ffi::OsStr], stdin: Option<&str>) -> std::process::Outp
     }
     drop(input);
     child.wait_with_output().unwrap()
+}
+
+/// The recovery key is shown once. If it cannot be shown, the command must
+/// be repeatable.
+#[test]
+fn init_keys_creates_no_keys_when_the_recovery_key_cannot_be_shown() {
+    let state = tempfile::tempdir().unwrap();
+    let args: [&std::ffi::OsStr; 3] = [
+        "init-keys".as_ref(),
+        "--state-dir".as_ref(),
+        state.path().as_os_str(),
+    ];
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no keys were created"));
+
+    let out = run_bin(&args, None);
+    assert!(out.status.success(), "{out:?}");
+    RecoveryKey::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
 }
 
 #[tokio::test]

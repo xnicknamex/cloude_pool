@@ -101,7 +101,7 @@ pub async fn serve(
             }
             Err(error) => {
                 // Typically out of file descriptors: back off briefly.
-                eprintln!("error: accepting a connection: {error}");
+                super::log_error("accepting a connection", &error);
                 tokio::select! {
                     biased;
                     () = &mut shutdown => break,

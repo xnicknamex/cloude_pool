@@ -171,7 +171,8 @@ impl Pool {
                     fps,
                 )?;
                 rows::insert_content(conn, version, &identity).await?;
-                let mut unavailable = HashSet::new();
+                let mut unavailable: HashSet<AccountId> =
+                    self.backends.unconfirmed(conn).await?.into_iter().collect();
                 for &host in hosts {
                     let accounts: Vec<i64> =
                         sqlx::query_scalar("SELECT id FROM accounts WHERE host_id = ?")

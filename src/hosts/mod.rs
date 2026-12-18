@@ -15,6 +15,6 @@ pub use cloude_pool_backend::{
 pub use faulty::{Condition, Faults, FaultyBackend};
 pub use localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 pub use registry::{
-    Account, AccountBackend, AccountId, Host, HostId, Lifecycle, MAX_LABEL_CHARS, Registry,
-    RegistryError,
+    Account, AccountBackend, AccountId, Host, HostId, Lifecycle, MAX_LABEL_CHARS, PluginConfig,
+    Registry, RegistryError, StoredConfig,
 };

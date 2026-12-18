@@ -2153,3 +2153,107 @@ async fn on_the_wire_an_idle_kept_alive_connection_is_closed() {
     let ended = tokio::time::timeout(Duration::from_secs(10), conn).await;
     assert!(ended.is_ok(), "the idle connection is closed by the server");
 }
+
+// ------------------------------------------------- limits on element names
+
+/// A PROPFIND, PROPPATCH, or LOCK body that binds `ns` and uses it for
+/// `count` elements.
+fn named(method: &str, ns: &str, count: usize) -> String {
+    let names: String = (0..count).map(|i| format!("<Z:p{i}/>")).collect();
+    match method {
+        "PROPFIND" => format!(
+            r#"<D:propfind xmlns:D="DAV:" xmlns:Z="{ns}"><D:prop>{names}</D:prop></D:propfind>"#
+        ),
+        "PROPPATCH" => format!(
+            r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="{ns}"><D:set><D:prop>{names}</D:prop></D:set></D:propertyupdate>"#
+        ),
+        _ => LOCKINFO.replace(
+            "</D:lockinfo>",
+            &format!(r#"<Z:x xmlns:Z="{ns}">{names}</Z:x></D:lockinfo>"#),
+        ),
+    }
+}
+
+/// A short body must not buy a reply or a tree many times its size by
+/// repeating one long namespace.
+#[tokio::test]
+async fn a_long_namespace_repeated_by_many_elements_is_refused() {
+    let app = App::new().await;
+    app.put("/dav/f", b"x").await;
+    let ns = "n".repeat(4000);
+    for method in ["PROPFIND", "PROPPATCH", "LOCK"] {
+        let send = |ns: &str, count| {
+            app.send(
+                app.req(method, "/dav/f")
+                    .header("depth", "0")
+                    .body(Body::from(named(method, ns, count)))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(send(&ns, 600).await.status, 413, "{method}");
+        let reply = send("urn:z", 100).await;
+        assert!(reply.status.is_success(), "{method}: {}", reply.text());
+    }
+}
+
+/// Names that take much room in the reply make the pages of a listing
+/// shorter; the listing stays complete.
+#[tokio::test]
+async fn a_listing_with_many_unknown_properties_is_complete() {
+    let app = App::new().await;
+    for i in 0..60 {
+        app.t.ns.create_dir(&p(&format!("/d{i:02}"))).await.unwrap();
+    }
+    // `>` takes four bytes in the reply, so 60 entries exceed one page.
+    let body = named("PROPFIND", &">".repeat(70), 200);
+    let response = app
+        .raw(
+            app.req("PROPFIND", "/dav/")
+                .header("depth", "1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), 207);
+    let mut stream = response.into_body().into_data_stream();
+    let (mut text, mut largest) = (Vec::new(), 0);
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.unwrap();
+        largest = largest.max(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    assert!(text.len() > 3 << 20, "{}", text.len());
+    assert!(largest < 2 << 20, "a chunk of {largest} bytes");
+    let text = String::from_utf8(text).unwrap();
+    for i in 0..60 {
+        let href = format!("<D:href>/dav/d{i:02}/</D:href>");
+        assert_eq!(text.matches(&href).count(), 1, "{href}");
+    }
+}
+
+#[tokio::test]
+async fn element_names_xml_does_not_allow_are_refused() {
+    let app = App::new().await;
+    app.put("/dav/f", b"x").await;
+    let lock = LOCKINFO.replace(
+        "</D:lockinfo>",
+        "<D:owner><a&b>me</a&b></D:owner></D:lockinfo>",
+    );
+    let find = r#"<propfind xmlns="DAV:"><prop><a&b/></prop></propfind>"#.to_owned();
+    for (method, body) in [("LOCK", lock), ("PROPFIND", find)] {
+        let reply = app
+            .send(
+                app.req(method, "/dav/f")
+                    .header("depth", "0")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status, 400, "{method}");
+    }
+    assert_eq!(
+        app.put("/dav/f", b"y").await.status,
+        204,
+        "no lock was made"
+    );
+}

@@ -66,6 +66,8 @@ struct FaultState {
     gets: Option<Vec<(ObjectName, Range<u64>)>>,
     /// While `Some`, reported instead of the inner backend's capabilities.
     capabilities: Option<Capabilities>,
+    /// While `Some`, reported instead of the inner backend's.
+    provider_account: Option<String>,
 }
 
 /// Shared switchboard for one faulty account. Its mutex guards plain
@@ -105,6 +107,12 @@ impl Faults {
     /// this models a backend that does not promise what localdisk does.
     pub fn set_capabilities(&self, capabilities: Option<Capabilities>) {
         self.lock().capabilities = capabilities;
+    }
+
+    /// Reports `identity` as the provider account, or the inner backend's
+    /// again with `None`.
+    pub fn set_provider_account(&self, identity: Option<&str>) {
+        self.lock().provider_account = identity.map(str::to_owned);
     }
 
     /// Delays every operation by `latency` on the clock.
@@ -375,6 +383,17 @@ impl<B: Backend> Backend for FaultyBackend<B> {
 
     fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
         Box::pin(self.quota_inner())
+    }
+
+    fn provider_account(&self) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async move {
+            self.gate(Op::Check).await?;
+            let replaced = self.faults.lock().provider_account.clone();
+            match replaced {
+                Some(identity) => Ok(Some(identity)),
+                None => self.inner.provider_account().await,
+            }
+        })
     }
 
     fn put<'a>(

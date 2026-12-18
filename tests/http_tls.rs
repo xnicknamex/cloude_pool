@@ -663,6 +663,51 @@ async fn the_binary_serves_https_after_the_owner_exists() {
     result
 }
 
+/// A supervisor may close the pipes it started the server with.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_server_outlives_its_closed_output_pipes() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().as_os_str();
+    let init = ["init-owner".as_ref(), "--state-dir".as_ref(), s];
+    let init = [&init[..], &["--username".as_ref(), USER.as_ref()]].concat();
+    let out = run_bin(&init, &format!("{PASSWORD}\n{PASSWORD}\n"));
+    assert!(out.status.success());
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+        .args(["serve".as_ref(), "--state-dir".as_ref(), s])
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let addr: SocketAddr = lines
+        .find_map(|line| {
+            let line = line.unwrap();
+            let rest = line.strip_prefix("listening on https://")?;
+            Some(rest.trim_end_matches('/').parse().unwrap())
+        })
+        .unwrap();
+    drop(lines);
+    let reply = https_get(addr, trust(&cert_path(state.path())), "/login", None)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    // It prints `stopped` on the way out.
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
 /// Everything the `serve` process writes while it handles logins, devices,
 /// DAV requests, refusals, and shutdown, checked for every secret it saw.
 #[tokio::test]
@@ -964,7 +1009,6 @@ async fn the_server_log_contains_no_secrets() {
 /// migrates it, and then served: its file reads back through `/dav`.
 #[tokio::test]
 async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
-    use base64::Engine;
     use cloude_pool::auth::Capability;
     use cloude_pool::backup::{BackupOptions, Backups};
     use cloude_pool::hosts::{Backend, LocalDiskConfig, Registry};
@@ -1063,44 +1107,200 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
         .unwrap();
     store.close().await;
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
-        .args(["serve".as_ref(), "--state-dir".as_ref(), s])
-        .args(["--listen", "127.0.0.1:0"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let served = tokio::time::timeout(Duration::from_secs(60), async {
-        let addr: SocketAddr = tokio::task::spawn_blocking(move || {
-            BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-                .find_map(|l| Some(l.strip_prefix("listening on https://")?.to_owned()))
-        })
-        .await
-        .unwrap()?
-        .trim_end_matches('/')
-        .parse()
-        .unwrap();
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("{USER}:{}", device.password.to_text().as_str()));
-        https(
-            addr,
-            trust(&cert_path(state.path())),
-            "GET",
-            "/dav/kept.txt",
-            &[("authorization", &format!("Basic {basic}"))],
-            String::new(),
-        )
-        .await
-        .ok()
-    })
-    .await;
-    child.kill().unwrap();
-    let _ = child.wait();
-    let reply = served.expect("in time").expect("a reply");
+    let server = ServeChild::start(state.path()).await;
+    let reply = server
+        .dav("GET", "/dav/kept.txt", &device.password.to_text(), "")
+        .await;
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, content);
+}
+
+/// `serve` as a child process, killed when the test ends.
+struct ServeChild {
+    child: std::process::Child,
+    addr: SocketAddr,
+    roots: rustls::RootCertStore,
+    /// What it printed up to the listening address.
+    lines: Vec<String>,
+}
+
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl ServeChild {
+    async fn start(state: &Path) -> Self {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
+            .args(["serve".as_ref(), "--state-dir".as_ref(), state.as_os_str()])
+            .args(["--listen", "127.0.0.1:0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut lines = Vec::new();
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let address = line
+                    .strip_prefix("listening on https://")
+                    .map(|rest| rest.trim_end_matches('/').parse().unwrap());
+                lines.push(line);
+                if address.is_some() {
+                    return (address, lines);
+                }
+            }
+            (None, lines)
+        });
+        // A child that fails ends its output, so this does not wait for it.
+        let (addr, lines) = read.await.unwrap();
+        let Some(addr) = addr else {
+            let _ = child.kill();
+            panic!("the server did not start: {lines:?}");
+        };
+        Self {
+            child,
+            addr,
+            roots: trust(&cert_path(state)),
+            lines,
+        }
+    }
+
+    async fn dav(&self, method: &str, path: &str, password: &str, body: &str) -> bytes_body::Reply {
+        use base64::Engine;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{password}"));
+        let basic = format!("Basic {basic}");
+        let headers = [("authorization", basic.as_str())];
+        let request = https(
+            self.addr,
+            self.roots.clone(),
+            method,
+            path,
+            &headers,
+            body.to_owned(),
+        );
+        tokio::time::timeout(Duration::from_secs(60), request)
+            .await
+            .expect("a reply in time")
+            .unwrap()
+    }
+}
+
+/// One account's folder is gone and another host's plugin is not in this
+/// binary: `serve` starts, names both, and works with what is left.
+#[tokio::test]
+async fn the_binary_serves_with_unavailable_accounts_and_names_them() {
+    use cloude_pool::auth::Capability;
+    use cloude_pool::hosts::{LocalDiskConfig, Registry};
+    use cloude_pool::keys::Keyring;
+    use cloude_pool::namespace::CommitPrecondition;
+    use cloude_pool::plugins::{AccountConfig, PluginSet};
+    use cloude_pool::storage::placement::CapacityLedger;
+    use cloude_pool::storage::pool::{BackendSet, Pool, PoolOptions};
+    use common::plugin::FOLDER;
+
+    let roots = tempfile::tempdir().unwrap();
+    let t = TestPool::new().await;
+    let clock = Arc::new(SystemWallClock) as Arc<dyn WallClock>;
+    let auth = Auth::new(&t.store, clock, AuthPolicy::default()).unwrap();
+    auth.create_owner(USER, &Password::new(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let device = auth
+        .create_device("mount", Capability::ReadWrite, None)
+        .await
+        .unwrap();
+    let password = device.password.to_text();
+    let (keys, _) = Keyring::new(&t.store).initialize().await.unwrap();
+    let registry = Registry::new(&t.store);
+    let disks = registry.create_host("disks", "local").await.unwrap().id;
+    let folders = registry.create_host("folders", "local").await.unwrap().id;
+    let mut accounts = Vec::new();
+    for i in 0..5 {
+        let disk = roots.path().join(format!("d{i}"));
+        let folder = roots.path().join(format!("f{i}"));
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut config = LocalDiskConfig::new(disk);
+        config.quota_bytes = Some(1 << 30);
+        config.max_objects = Some(1000);
+        config.max_object_bytes = Some(1 << 28);
+        let account = registry
+            .add_localdisk_account(disks, &format!("d{i}"), config)
+            .await
+            .unwrap();
+        accounts.push(account.id);
+        let config = AccountConfig::new()
+            .with("root", folder.to_str().unwrap())
+            .with("quota_bytes", (1u64 << 30).to_string())
+            .with("max_objects", "1000")
+            .with("max_object_bytes", (1u64 << 28).to_string());
+        let account = registry
+            .add_plugin_account(folders, &format!("f{i}"), &FOLDER, &config)
+            .await
+            .unwrap();
+        accounts.push(account.id);
+    }
+    let mut plugins = PluginSet::builtin();
+    plugins.add(&FOLDER);
+    let set = BackendSet::open(&registry, &plugins).await.unwrap();
+    for account in accounts {
+        let backend = set.get(account).unwrap();
+        let quota = backend.quota().await.unwrap();
+        CapacityLedger::new(&t.store)
+            .record(account, &quota, &backend.capabilities())
+            .await
+            .unwrap();
+    }
+    let (pool, _) = Pool::open(&t.store, keys, set, PoolOptions::default())
+        .await
+        .unwrap();
+    for (path, hosts) in [
+        ("/both.txt", &[disks, folders][..]),
+        ("/folders.txt", &[folders]),
+    ] {
+        let version = pool
+            .write(hosts, path.len() as u64, &mut path.as_bytes())
+            .await
+            .unwrap()
+            .version;
+        pool.commit(version, &common::p(path), CommitPrecondition::Any)
+            .await
+            .unwrap();
+    }
+    drop((pool, auth));
+    let TestPool { dir, store, .. } = t;
+    store.close().await;
+    std::fs::rename(roots.path().join("d0"), roots.path().join("moved")).unwrap();
+
+    let server = ServeChild::start(dir.path()).await;
+    let reported: Vec<&String> = server
+        .lines
+        .iter()
+        .filter(|l| l.contains(" is unavailable: "))
+        .collect();
+    assert_eq!(reported.len(), 6, "{:?}", server.lines);
+    assert!(
+        reported
+            .iter()
+            .any(|l| l.starts_with("account \"d0\" of host \"disks\" is unavailable: it could not"))
+    );
+    for i in 0..5 {
+        let line = format!(
+            "account \"f{i}\" of host \"folders\" is unavailable: \
+             plugin \"test.folder\" is not in this build"
+        );
+        assert!(reported.contains(&&line), "{reported:?}");
+    }
+    let reply = server.dav("GET", "/dav/both.txt", &password, "").await;
+    assert_eq!((reply.status.as_u16(), &*reply.body), (200, "/both.txt"));
+    // The file exists; its only copy cannot be reached now.
+    let reply = server.dav("GET", "/dav/folders.txt", &password, "").await;
+    assert_eq!(reply.status, 503);
+    let reply = server.dav("PUT", "/dav/new.txt", &password, "new").await;
+    assert_eq!(reply.status, 201);
+    let reply = server.dav("GET", "/dav/new.txt", &password, "").await;
+    assert_eq!((reply.status.as_u16(), &*reply.body), (200, "new"));
 }

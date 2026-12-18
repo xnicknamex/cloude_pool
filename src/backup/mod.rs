@@ -222,7 +222,8 @@ async fn fresh_dir(dir: &Path) -> Result<(), BackupError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(BackupError::Staging(e)),
     }
-    tokio::fs::create_dir(dir)
+    // The snapshot in it is plaintext metadata.
+    crate::state::create_private_dir(dir)
         .await
         .map_err(BackupError::Staging)
 }
@@ -497,11 +498,14 @@ impl Backups {
                     .await
                     .map(|disk| Arc::new(disk) as Arc<dyn Backend>)
                     .map_err(|e| e.to_string()),
-                Destination::Account(account) => self
-                    .backends
-                    .get(account)
-                    .cloned()
-                    .ok_or_else(|| "account has no opened backend".to_owned()),
+                Destination::Account(account) => {
+                    self.backends.get(account).cloned().ok_or_else(|| {
+                        match self.backends.unavailable().get(&account) {
+                            Some(reason) => format!("account is unavailable: {reason}"),
+                            None => "account has no opened backend".to_owned(),
+                        }
+                    })
+                }
             }
         }
     }
@@ -603,7 +607,7 @@ impl Backups {
             self.options.frames_per_part,
         )?;
         let parts = identity.stripe_count();
-        let copy_ids: Vec<i64> = in_transaction(
+        let (copy_ids, unconfirmed) = in_transaction(
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
@@ -615,7 +619,8 @@ impl Backups {
                 .bind(to_i64(seq)?)
                 .execute(&mut *conn)
                 .await?;
-                let mut ids = Vec::new();
+                let unconfirmed = self.backends.unconfirmed(conn).await?;
+                let mut ids: Vec<i64> = Vec::new();
                 for destination in &destinations {
                     let (account, dir) = match destination {
                         Destination::Account(a) => (Some(a.get()), None),
@@ -632,7 +637,7 @@ impl Backups {
                     .await?;
                     ids.push(id);
                 }
-                Ok::<_, BackupError>(ids)
+                Ok::<_, BackupError>((ids, unconfirmed))
             },
         )
         .await?;
@@ -643,6 +648,10 @@ impl Backups {
         let mut live: Vec<(usize, Arc<dyn Backend>)> = Vec::new();
         let mut failed: Vec<(usize, String)> = Vec::new();
         for (i, destination) in destinations.iter().enumerate() {
+            if matches!(destination, Destination::Account(a) if unconfirmed.contains(a)) {
+                failed.push((i, "its provider account is not confirmed".to_owned()));
+                continue;
+            }
             let backend = match self.destination_backend(destination).await {
                 Ok(backend) => backend,
                 Err(reason) => {

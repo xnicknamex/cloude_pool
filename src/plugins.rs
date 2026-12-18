@@ -32,6 +32,11 @@ pub enum PluginSetError {
     InvalidId { id: String, reason: &'static str },
     #[error("plugin id {0:?} is registered more than once")]
     Duplicate(String),
+    #[error("plugin {id:?} is not in this build, which contains {}", .compiled.join(", "))]
+    NotCompiled {
+        id: String,
+        compiled: Vec<&'static str>,
+    },
 }
 
 /// Checks a plugin id: lowercase labels `[a-z0-9]+(-[a-z0-9]+)*` joined by
@@ -66,9 +71,12 @@ pub fn check_plugin_id(id: &str, builtin: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The plugins of one build, in registration order.
+/// The plugins of one build, in registration order. All are enabled unless
+/// [`PluginSet::enable_only`] restricts them.
 pub struct PluginSet {
     plugins: Vec<&'static dyn BackendPlugin>,
+    /// Ids enabled for this run; `None` means all.
+    enabled: Option<Vec<String>>,
     errors: Vec<PluginSetError>,
 }
 
@@ -76,6 +84,7 @@ impl fmt::Debug for PluginSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PluginSet")
             .field("ids", &self.ids().collect::<Vec<_>>())
+            .field("enabled", &self.enabled)
             .field("errors", &self.errors)
             .finish()
     }
@@ -86,6 +95,7 @@ impl PluginSet {
     pub fn builtin() -> Self {
         let mut set = Self {
             plugins: Vec::new(),
+            enabled: None,
             errors: Vec::new(),
         };
         set.insert(&LOCALDISK, true);
@@ -122,6 +132,30 @@ impl PluginSet {
         }
     }
 
+    /// Enables only `ids` for this run (decision D4). The other compiled
+    /// plugins are disabled: their accounts are unavailable, not gone. An id
+    /// that is not compiled is an error and changes nothing.
+    pub fn enable_only<S: AsRef<str>>(&mut self, ids: &[S]) -> Result<(), PluginSetError> {
+        let ids = ids.iter().map(S::as_ref);
+        if let Some(id) = ids.clone().find(|id| self.get(id).is_none()) {
+            return Err(PluginSetError::NotCompiled {
+                id: id.to_owned(),
+                compiled: self.ids().collect(),
+            });
+        }
+        self.enabled = Some(ids.map(str::to_owned).collect());
+        Ok(())
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.get(id).is_some()
+            && self
+                .enabled
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|e| e == id))
+    }
+
+    /// A compiled plugin, enabled or not.
     pub fn get(&self, id: &str) -> Option<&'static dyn BackendPlugin> {
         self.plugins.iter().copied().find(|p| p.info().id == id)
     }

@@ -1,5 +1,177 @@
 # Verification record
 
+## Audit fixes - PROPFIND size, key file, file modes, XML names, closed pipes (2026-12-17)
+
+**Scope.** Five findings of a read-only code audit, approved by the owner.
+The other findings are planned, not fixed. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/http/dav/`:** element names of an XML body take at most 16 KiB,
+  counting the namespace for each element (413). Before, a 7.7 KB PROPFIND
+  got 2.4 MB per entry. Pages of a listing shrink when the requested names
+  are long. Names and characters that XML does not allow get 400; before,
+  `a&b` was written back, also from a stored lock owner.
+- **`src/keys.rs`, `src/backup/restore.rs`:** `init-keys` and `restore`
+  refuse to replace a key file that is damaged or another pool's.
+- **`src/cli.rs`:** `init-keys` shows the recovery key before the commit; if
+  it cannot be shown, no keys exist.
+- **`src/metadata.rs`, `src/state.rs`:** on Unix the database is 0600, also
+  an existing one, and the staging directories are 0700.
+- **`src/http/mod.rs`, `src/cli.rs`:** a closed output pipe no longer panics
+  the running server.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **390 passed, 0 failed, 33 ignored** (before: 380) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 14 mutants, each removing or weakening one of the
+changes. **All killed.**
+
+**Not run:** CI, Windows, and the rclone mount tests. No test makes
+`accept()` fail with a closed pipe; the shutdown line is tested instead.
+
+## M4-0b-3 - plugin allowlist, plugin listing, provider accounts (2026-12-17)
+
+**Scope.** Issue #3, ADR 0012 sections 8 and 10, decisions D4 and D6. It
+completes M4-0b.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **SDK (`backend/`):** `PluginInfo::provider_account`,
+  `Backend::provider_account` (default `None`), and a check of it in
+  `contract::run`.
+- **`src/hosts/registry.rs`:** `confirm_provider_account`.
+- **`src/storage/pool/`, `src/backup/mod.rs`:** accounts that wait for
+  their confirmation get neither shards nor backups.
+- **`src/cli.rs`:** `serve --plugins`, the `plugins` command, and a line
+  per account that waits for its confirmation.
+- `src/hosts/faulty.rs`: `Faults::set_provider_account`.
+- No migration and no new dependency.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **380 passed, 0 failed, 33 ignored** (M4-0b-2: 378), plus `plugin_startup`: 9 of 9 cases (before: 5) |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New tests:**
+- `tests/availability.rs`: six accounts of a plugin that needs the
+  confirmation, two of them in one provider account. No data and no backup
+  before it; an unreachable provider, no identity, and an empty identity
+  confirm nothing; four confirmed accounts are too few and the fifth counts
+  at once; the second account of one provider account is refused and stays
+  empty; a confirmed identity cannot change; all of it survives a restart.
+- `tests/plugin_startup.rs`, the real command line in a synthetic
+  deployment: the listing; an unknown id in `--plugins` (exit 2, state
+  directory untouched); accounts per plugin; `serve` with and without
+  `--plugins`, naming disabled, missing, and unconfirmed accounts.
+- `tests/backend.rs`: two broken backends for the new suite check.
+  `src/cli.rs`: argument parsing.
+
+**Mutation check.** 17 mutants in the SDK suite, the registry, placement,
+backups, the fault wrapper, and the command line. One did not compile and
+was replaced. **All killed.**
+
+**M4-0b as a whole** (issues #1-#3). Each point of the gate in
+`docs/roadmap.md` has a passing test on Linux:
+- migration 0008: `tests/migration_0008.rs`, and the pre-0008 checkpoint in
+  `tests/http_tls.rs`;
+- the start without a plugin, and its return: `tests/availability.rs`;
+- unavailable is never `NotFound` or absent: `tests/availability.rs`, and
+  the 503 in `tests/http_tls.rs`.
+
+**Not run:** CI and Windows for M4-0b-2 and M4-0b-3 (pending when this was
+written); the rclone mount tests. No real provider was contacted.
+
+## M4-0b-2 - accounts opened one by one, with reasons (2026-12-17)
+
+**Scope.** Issue #2, ADR 0012 sections 12 and 14; finding F5 and the
+registry half of F4.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/hosts/registry.rs`:** `AccountBackend::Plugin` with a stored,
+  missing, or invalid configuration. An unknown plugin id or a damaged
+  configuration no longer fails account listings. New:
+  `add_plugin_account`.
+- **`src/storage/pool/mod.rs`:** `BackendSet::open` opens each account on
+  its own and records an `AccountUnavailable` reason.
+- **`src/plugins.rs`:** `PluginSet::enable_only` and `is_enabled`.
+- **`src/cli.rs`:** `serve` prints each unavailable account.
+  **`src/backup/mod.rs`:** a failed backup destination names the reason.
+- No migration and no new dependency.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **378 passed, 0 failed, 33 ignored** (M4-0b-1: 368), plus `plugin_startup`: 5 of 5 cases |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit` | exit 0 |
+
+**New tests** (`tests/common/plugin.rs` is the second, test-only plugin):
+- `tests/availability.rs` (7):
+  - the two-start comparison of ADR 0012 section 14: the same interrupted
+    write and checkpoint, started without and with the plugin. Both
+    abandon the write and fail the checkpoint. The only tables that differ
+    are `shard_objects`, `checkpoint_copies`, and `capacity_reservations`,
+    and in the compared rows only for the plugin's accounts. Starting
+    again with the plugin gives every table the same rows as the start
+    that had it all along;
+  - one account per reason, next to accounts that open; a repaired one
+    opens again; a missing or a disabled plugin gives all its accounts one
+    reason;
+  - files on other hosts are read; a file only on unavailable accounts is
+    still listed and fails with `NotEnoughShards`; new data goes to opened
+    accounts only; the same data is served when the plugin returns;
+  - accounts disabled by the owner are still opened, read, and cleaned;
+  - new accounts and settings count from the next start;
+  - an account is stored completely or not at all; a backup names the
+    reason.
+- `tests/http_tls.rs`: the real binary serves with one folder gone and
+  another host's plugin missing. It names all six accounts, serves and
+  stores files, and answers 503 for the file it cannot reach.
+- `tests/plugins.rs`: the enabled subset. `src/hosts/registry.rs`: the
+  settings text.
+
+**Correction to ADR 0012 section 14.** The criterion there did not mention
+reservations. A start without the plugin keeps the reservations of the
+objects it could not delete; they still take up space.
+
+**Mutation check.** 21 mutants in the registry, the set, the plugin set,
+the pool and backup cleanup, placement, and the command line; each was
+checked to compile. **All killed** in the first run.
+
+**Known gap (existed before):** a localdisk account whose mount point
+exists but is not mounted at startup opens as an empty account (ADR 0012
+section 14).
+
+**Not run:** CI and Windows (pending when this was written); the rclone
+mount tests; the `plugin disabled` case through the binary (no option sets
+it before issue #3).
+
 ## M4-0b-1 - migration 0008, plugin accounts in the schema (2026-12-17)
 
 **Scope.** Issue #1, ADR 0012 section 11: the schema part of M4-0b. No
@@ -59,8 +231,10 @@ one alive, the `COALESCE` for a database without accounts; a test was
 added, and the rerun killed it together with one further mutant. **All
 killed.** A mutant counts as killed when any of the focused tests fails.
 
-**Not run:** CI and Windows (pending when this was written; see the pull
-request of issue #1); the rclone mount tests (no rclone configured in this
+**CI:** run 50054090333 of `16e9ae9` (pull request #17) passed every job; 368
+tests passed on each of `ubuntu-latest` and `windows-latest`.
+
+**Not run:** Windows outside CI; the rclone mount tests (no rclone configured in this
 run); a process killed in the middle of the
 script (the failure tests close the connection instead).
 

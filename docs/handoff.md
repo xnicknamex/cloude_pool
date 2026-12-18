@@ -1,7 +1,9 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-17: M4-0b-1 (migration 0008, issue #1) implemented on
-Linux. Before that (2026-12-16): planned work and its progress moved to GitHub
+Updated 2026-12-17: M4-0b-2 (accounts opened one by one with reasons,
+issue #2) and M4-0b-3 (`--plugins`, the plugin listing, provider-account
+confirmation, issue #3) implemented on Linux, which completes M4-0b. Before that M4-0b-1 (migration 0008, issue
+#1; merged in `c6bff2b`, CI green on Linux and Windows). Before that (2026-12-16): planned work and its progress moved to GitHub
 (milestone M4, issues #1-#16; section 6). Before that, the M4-0a
 follow-up (`397780a`: G1 in localdisk, the G4 suite check, a
 late-consistency fixture, a startup binary test; CI green on Linux and
@@ -36,14 +38,16 @@ is written down here for the first time.
 | M3-5 preconditions and stall limits | Implemented 2026-12-10; server tests pass on Linux and natively on Windows (owner run); 16 Linux and 13 Windows mount client cases pass; committed in `20c7586` | ADR 0011 section 5 | same |
 | Hoster plugin architecture | Owner decisions D1-D6 accepted; design in ADR 0012 revision 2 | ADR 0012 | `docs/verification.md` (concept revision) |
 | M4-0a SDK and composition | Implemented 2026-12-10 (`1619d9f`), follow-up 2026-12-16 (`397780a`); CI of `397780a` green on Linux and Windows | ADR 0012 section 18 | `docs/verification.md` |
-| M4-0b-1 migration 0008 | Implemented 2026-12-17, Linux only so far | ADR 0012 section 11 | `docs/verification.md` |
+| M4-0b-1 migration 0008 | Implemented 2026-12-17 (`16e9ae9`); CI green on Linux and Windows | ADR 0012 section 11 | `docs/verification.md` |
+| M4-0b-2 account opening with reasons | Implemented 2026-12-17, Linux only so far | ADR 0012 section 14 | `docs/verification.md` |
+| M4-0b-3 plugin allowlist, listing, provider accounts | Implemented 2026-12-17, Linux only so far | ADR 0012 sections 8, 10 | `docs/verification.md` |
 
-This table records finished work. What is planned or in progress (M4-0b
+This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
 
-State after M4-0b-1 (2026-12-17, Linux): the same command as below gives
-368 passed, 0 failed, 33 ignored, plus the 5 `plugin_startup` cases; fmt,
+State after M4-0b-3 (2026-12-17, Linux): the same command as below gives
+380 passed, 0 failed, 33 ignored, plus the 9 `plugin_startup` cases; fmt,
 clippy, deny, and audit pass.
 
 State after the M4-0a follow-up (`397780a`, 2026-12-16):
@@ -74,8 +78,11 @@ What exists for a plugin author (M4-0a): the SDK crate `backend/`
 (`cloude_pool_backend`: the `Backend` contract, the plugin descriptor and
 factory, and `contract::run` behind the `contract` feature). A deployment
 binary is `cloude_pool::cli::run(plugins)` with its plugins added to
-`PluginSet::builtin()`. Accounts of a plugin other than localdisk cannot
-be created or opened yet (M4-0b); the schema accepts them since 0008.
+`PluginSet::builtin()`. Accounts of other plugins are created through
+`Registry::add_plugin_account` (no command or page yet) and opened at the
+next start. A plugin that declares `PluginInfo::with_provider_account`
+also implements `Backend::provider_account`; its accounts get data once
+`Registry::confirm_provider_account` has succeeded.
 
 What exists for a user: the `cloude_pool` binary with `init-owner`,
 `reset-password`, `init-keys`, `restore`, and `serve`. The latter serves
@@ -183,11 +190,13 @@ push, no deletion of remote data, synthetic data and temporary folders only.
   (closed only by the owner), `owner-decision`, `known-limit` (accepted,
   not scheduled). Before starting a slice, assign it
   (`gh issue edit <n> --add-assignee @me`) so no second agent starts it;
-  M4-0a was built twice in parallel before this rule. One branch and one
-  PR per issue; the PR closes the issue and summarizes the verification,
-  the full record still goes in `docs/verification.md`. Pushing the
-  branch and opening the PR follow the rule above (when the owner asks);
-  merging stays with the owner.
+  M4-0a was built twice in parallel before this rule. **One
+  commit per issue, not one PR per issue** (owner, 2026-12-17; the issue
+  texts still say one PR): each issue is its own commit, with `Closes #n`
+  in its message, and several may share one branch. The full record goes
+  in `docs/verification.md`. Pushing the branch and opening a PR follow
+  the rule above (when the owner asks); merging stays with the owner. CI
+  runs on pull requests and on `main`, not on a pushed branch alone.
 - Status lives in the issues, not in these documents: do not add "not
   started" or "next" lists here; close or comment on the issue instead.
 - Report at the end of a slice: what now exists, owner decisions applied,
@@ -239,6 +248,9 @@ Since M4-0a the repository is a workspace (core plus `backend/`); without
   requests. At `-v`, rclone logs its internal retries only at debug level,
   so assert on server state rather than on log lines. Check `close()`
   errors with `cp`, not `std::fs::write`.
+- `tests/common/plugin.rs` holds the test-only plugins with localdisk's
+  behavior: `test.folder`, and `test.identified`, which needs a confirmed
+  provider account.
 - `tests/common/schema.rs` takes a database filled through the library
   back to schema version 7, for upgrade tests. A later migration must be
   undone there too; the helper compares the result with what 0001-0007
@@ -330,8 +342,8 @@ data. What a new machine needs:
    the Windows host and `CLOUDE_POOL_RCLONE_WINDOWS` naming rclone.exe by
    its WSL path.
 7. **Check the machine** with the full gate from section 4. Expected after
-   M4-0b-1: fmt and clippy clean, 368 passed, 0 failed, 33
-   ignored, and `plugin_startup` prints 5 cases ok;
+   M4-0b-3: fmt and clippy clean, 380 passed, 0 failed, 33
+   ignored, and `plugin_startup` prints 9 cases ok;
    deny and audit pass; with rclone, the 29 mount tests pass (16 without
    the Windows ones, which `--skip windows::` leaves out). A different count means something differs; find out what
    before building on it.
@@ -349,8 +361,7 @@ data. What a new machine needs:
 Planned work is on GitHub: milestone
 [M4 - Plugin registry and admin browser](https://github.com/xnicknamex/cloude_pool/milestone/1).
 - Take the lowest-numbered open `slice` issue whose dependencies are
-  closed, and assign it first (section 3). #1 is M4-0b-1 (migration
-  0008); #2 and #3 complete M4-0b.
+  closed, and assign it first (section 3). #1-#3 were M4-0b.
 - #4 is an owner decision (how the admin UI is built) that blocks the UI
   slices #5-#8; ask it before starting them.
 - #9 is the M4 gate; the owner closes it.

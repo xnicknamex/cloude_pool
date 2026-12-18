@@ -23,6 +23,10 @@ pub const DAV: &str = "DAV:";
 const MAX_DEPTH: usize = 32;
 /// Most elements accepted in a request body.
 const MAX_ELEMENTS: usize = 2000;
+/// Most bytes of element names accepted, counting the namespace of every
+/// element. A short body can bind one long namespace and use it in every
+/// element, and replies repeat it for each property of each entry.
+const MAX_NAME_BYTES: usize = 16 * 1024;
 
 /// Why a request body is not acceptable XML.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -78,19 +82,22 @@ impl Element {
 
 /// Parses a whole request body.
 pub fn parse(body: &str) -> Result<Element, XmlError> {
+    if !body.chars().all(is_xml_char) {
+        return Err(XmlError::Malformed("a character XML does not allow".into()));
+    }
     let mut reader = NsReader::from_str(body);
     let config = reader.config_mut();
     config.trim_text(true);
     config.check_end_names = true;
     let mut stack: Vec<Element> = Vec::new();
     let mut root = None;
-    let mut elements = 0usize;
+    let mut limits = Limits::default();
     loop {
         let (resolved, event) = reader
             .read_resolved_event()
             .map_err(|e| XmlError::Malformed(e.to_string()))?;
         let ns = match resolved {
-            ResolveResult::Bound(ns) => Some(ns.as_ref().to_owned()),
+            ResolveResult::Bound(ns) => Some(ns),
             ResolveResult::Unbound => None,
             ResolveResult::Unknown(prefix) => {
                 return Err(XmlError::Malformed(format!("unknown prefix {prefix:?}")));
@@ -101,28 +108,12 @@ pub fn parse(body: &str) -> Result<Element, XmlError> {
                 return Err(XmlError::Malformed("content after the root element".into()));
             }
             Event::Start(start) => {
-                elements += 1;
-                if elements > MAX_ELEMENTS || stack.len() >= MAX_DEPTH {
-                    return Err(XmlError::TooLarge);
-                }
-                stack.push(Element {
-                    ns,
-                    local: start.local_name().as_ref().to_owned(),
-                    text: String::new(),
-                    children: Vec::new(),
-                });
+                let ns = ns.as_ref().map(AsRef::as_ref);
+                stack.push(limits.element(ns, start.local_name().as_ref(), stack.len())?);
             }
             Event::Empty(start) => {
-                elements += 1;
-                if elements > MAX_ELEMENTS || stack.len() >= MAX_DEPTH {
-                    return Err(XmlError::TooLarge);
-                }
-                let element = Element {
-                    ns,
-                    local: start.local_name().as_ref().to_owned(),
-                    text: String::new(),
-                    children: Vec::new(),
-                };
+                let ns = ns.as_ref().map(AsRef::as_ref);
+                let element = limits.element(ns, start.local_name().as_ref(), stack.len())?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),
                     None => root = Some(element),
@@ -150,6 +141,7 @@ pub fn parse(body: &str) -> Result<Element, XmlError> {
                     reference
                         .resolve_char_ref()
                         .map_err(|e| XmlError::Malformed(e.to_string()))?
+                        .filter(|c| is_xml_char(*c))
                         .map(String::from)
                 } else {
                     resolve_predefined_entity(&reference.into_inner()).map(str::to_owned)
@@ -167,6 +159,64 @@ pub fn parse(body: &str) -> Result<Element, XmlError> {
         return Err(XmlError::Malformed("unclosed element".into()));
     }
     root.ok_or(XmlError::Malformed("no root element".into()))
+}
+
+/// What the elements of a body have used of its limits.
+#[derive(Default)]
+struct Limits {
+    elements: usize,
+    name_bytes: usize,
+}
+
+impl Limits {
+    /// A new element below `depth` others, if the limits allow it and its
+    /// name can be written back.
+    fn element(
+        &mut self,
+        ns: Option<&str>,
+        local: &str,
+        depth: usize,
+    ) -> Result<Element, XmlError> {
+        self.elements += 1;
+        self.name_bytes += ns.map_or(0, str::len) + local.len();
+        if self.elements > MAX_ELEMENTS || self.name_bytes > MAX_NAME_BYTES || depth >= MAX_DEPTH {
+            return Err(XmlError::TooLarge);
+        }
+        // quick-xml does not check names; `a&b` or `a<b` would be written
+        // back into replies as broken XML.
+        if !is_local_name(local) {
+            return Err(XmlError::Malformed("invalid element name".into()));
+        }
+        Ok(Element {
+            ns: ns.map(str::to_owned),
+            local: local.to_owned(),
+            text: String::new(),
+            children: Vec::new(),
+        })
+    }
+}
+
+/// XML 1.0 `Char`: what a document may contain at all.
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+}
+
+/// An `NCName` (Namespaces in XML): an XML 1.0 name without a colon.
+fn is_local_name(name: &str) -> bool {
+    let start = |c: char| {
+        matches!(c, 'A'..='Z' | 'a'..='z' | '_'
+            | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
+            | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}'
+            | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+    };
+    let rest = |c: char| {
+        start(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}'
+                | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+    };
+    let mut chars = name.chars();
+    chars.next().is_some_and(start) && chars.all(rest)
 }
 
 fn append_text(stack: &mut [Element], text: &str) -> Result<(), XmlError> {
@@ -214,6 +264,17 @@ pub enum PropFind {
     Prop(Vec<PropName>),
 }
 
+impl PropFind {
+    /// Bytes the requested names take in one entry's reply, at most: those
+    /// of properties it does not have are written back.
+    pub fn echo_bytes(&self) -> usize {
+        match self {
+            Self::AllProp | Self::PropName => 0,
+            Self::Prop(names) => names.iter().map(|n| n.empty_element().len()).sum(),
+        }
+    }
+}
+
 /// Parses a PROPFIND body; an empty body means `allprop`.
 pub fn propfind(body: &str) -> Result<PropFind, XmlError> {
     if body.trim().is_empty() {
@@ -234,7 +295,17 @@ pub fn propfind(body: &str) -> Result<PropFind, XmlError> {
         return Ok(PropFind::PropName);
     }
     match root.child_dav("prop") {
-        Some(prop) => Ok(PropFind::Prop(names_of(prop))),
+        Some(prop) => {
+            // Each property once, however often it is named: a repeated
+            // `lockdiscovery` would repeat a lock owner's text.
+            let mut names: Vec<PropName> = Vec::new();
+            for name in names_of(prop) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Ok(PropFind::Prop(names))
+        }
         None => Err(XmlError::Unexpected(
             "DAV:propfind needs allprop, propname, or prop",
         )),
@@ -465,6 +536,60 @@ mod tests {
             propfind(r#"<propfind xmlns="urn:other"><allprop/></propfind>"#),
             Err(XmlError::Unexpected(_))
         ));
+    }
+
+    #[test]
+    fn a_long_namespace_counts_for_every_element_that_uses_it() {
+        let body = |ns: usize, props: usize| {
+            format!(
+                r#"<D:propfind xmlns:D="DAV:" xmlns:Z="{}"><D:prop>{}</D:prop></D:propfind>"#,
+                "n".repeat(ns),
+                (0..props).map(|i| format!("<Z:p{i}/>")).collect::<String>()
+            )
+        };
+        assert_eq!(propfind(&body(4000, 600)), Err(XmlError::TooLarge));
+        assert_eq!(propfind(&body(MAX_NAME_BYTES, 1)), Err(XmlError::TooLarge));
+        let PropFind::Prop(names) = propfind(&body(30, 100)).unwrap() else {
+            panic!("named properties");
+        };
+        assert_eq!(names.len(), 100);
+    }
+
+    #[test]
+    fn a_property_named_twice_is_asked_for_once() {
+        let want = propfind(
+            r#"<propfind xmlns="DAV:"><prop><getetag/><lockdiscovery/><getetag/></prop></propfind>"#,
+        );
+        assert_eq!(
+            want,
+            Ok(PropFind::Prop(vec![
+                PropName::dav("getetag"),
+                PropName::dav("lockdiscovery")
+            ]))
+        );
+    }
+
+    #[test]
+    fn only_names_and_characters_xml_allows_are_accepted() {
+        for name in ["a&b", "a<b", "1x", "-x", "Z:p:q", "a\u{d7}"] {
+            let body = format!(r#"<a xmlns:Z="urn:z"><{name}/></a>"#);
+            assert!(
+                matches!(parse(&body), Err(XmlError::Malformed(_))),
+                "{name}"
+            );
+        }
+        for name in ["a", "_x", "a-b.c1", "größe", "名前", "Z:p"] {
+            let body = format!(r#"<a xmlns:Z="urn:z"><{name}/></a>"#);
+            assert!(parse(&body).is_ok(), "{name}");
+        }
+        assert!(parse("<a>x\u{1}</a>").is_err());
+        assert!(parse("<a>&#1;</a>").is_err());
+        assert_eq!(parse("<a>&#65;</a>").unwrap().text, "A");
+        // An owner stored before names were checked is shown as text.
+        assert_eq!(
+            safe_owner("<a&b>x</a&b>"),
+            "&lt;a&amp;b&gt;x&lt;/a&amp;b&gt;"
+        );
     }
 
     #[test]

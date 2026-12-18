@@ -345,3 +345,43 @@ async fn an_m1a_database_upgrades_in_place() {
     registry.create_host("first", "local").await.unwrap();
     store.close().await;
 }
+
+/// The database holds the password hash, credential verifiers, and every
+/// file name; a snapshot of it is staged in plaintext for each backup.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_database_is_private_to_its_owner() {
+    use cloude_pool::backup::{BackupOptions, Backups};
+    use cloude_pool::keys::Keyring;
+    use cloude_pool::storage::pool::{BackendSet, Pool, PoolOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &std::path::Path| {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        mode & 0o777
+    };
+    let t = TestPool::new().await;
+    t.ns.create_dir(&p("/d")).await.unwrap();
+    let database = common::metadata_path(t.dir.path());
+    let wal = t.dir.path().join("metadata.sqlite3-wal");
+    assert_eq!((mode(&database), mode(&wal)), (0o600, 0o600));
+
+    // A database of an earlier version is tightened when it is opened.
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let t = t.restart().await;
+    assert_eq!(mode(&database), 0o600);
+    assert_eq!(names(&t.ns, "/").await, ["d"]);
+
+    // So are the directories that hold shards and snapshots for a while.
+    let (keys, _) = Keyring::new(&t.store).initialize().await.unwrap();
+    let set = BackendSet::new();
+    Pool::open(&t.store, keys.clone(), set.clone(), PoolOptions::default())
+        .await
+        .unwrap();
+    Backups::open(&t.store, keys, set, BackupOptions::default())
+        .await
+        .unwrap();
+    for staging in ["staging", "backup-staging"] {
+        assert_eq!(mode(&t.dir.path().join(staging)), 0o700, "{staging}");
+    }
+}
