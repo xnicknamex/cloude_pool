@@ -1,8 +1,10 @@
 # Rust architecture and target layout
 
 Status: target design; M1a, M1b, M2, and M3 (M3-1 to M3-5) implemented; the
-M3 gate was accepted by the owner on 2026-12-10. The hoster plugin architecture of
-[ADR 0012](decisions/0012-hoster-plugins.md) is proposed, not implemented.
+M3 gate was accepted by the owner on 2026-12-10. Of the hoster plugin
+architecture of [ADR 0012](decisions/0012-hoster-plugins.md), M4-0a (SDK,
+`PluginSet`, localdisk as the built-in plugin) and M4-0b (generic account
+registry) are implemented; the deployment crate and external plugins are not.
 Rust is accepted in
 [ADR 0002](decisions/0002-language.md). The Cargo package, metadata store, and
 namespace exist (see [ADR 0003](decisions/0003-namespace-foundation.md)), as does
@@ -130,7 +132,7 @@ health -> hosts trait + metadata
 localdisk (built in) -> SDK + its local I/O
 probe -> hosts trait                                  # M8 only
 
-# Proposed with ADR 0012 (not implemented):
+# ADR 0012 (SDK and core since M4-0a; no deployment crate or plugin yet):
 cloude_pool_backend (SDK) -> tokio io-util, thiserror  # nothing of ours
 cloude_pool (core)        -> SDK; re-exports it from hosts
 external plugin crate     -> SDK + its own provider client; never core, never other plugins

@@ -926,6 +926,110 @@ async fn an_interrupted_backup_is_failed_and_its_objects_deleted_at_reopen() {
     assert_eq!(w.backups().backup_now().await.unwrap().seq, 2);
 }
 
+/// A failure on this side (here: a part cannot be staged) ends the backup
+/// at once as failed, and what it uploaded is deleted without a reopen.
+#[tokio::test]
+async fn a_backup_that_fails_locally_is_failed_and_cleaned_up_at_once() {
+    let mut w = World::new().await;
+    w.open(1).await;
+    w.populate().await;
+    let account = w.backup_accounts[0];
+    w.configure(true, &[account]).await;
+    for i in 0..100 {
+        w.pool
+            .ns
+            .create_dir(&p(&format!("/dir-with-a-long-name-{i:04}")))
+            .await
+            .unwrap();
+    }
+    // The second part of checkpoint 1 cannot be created in staging.
+    let blocker = w.pool.dir.path().join("backup-staging/part-1-1");
+    std::fs::create_dir(&blocker).unwrap();
+    let result = w.backups().backup_now().await;
+    assert!(matches!(result, Err(BackupError::Staging(_))), "{result:?}");
+    assert_eq!(checkpoint_states(&w).await, [(1, "failed".into())]);
+    for dir in [w.local_objects(), w.account_objects(account)] {
+        assert!(backup_objects(&dir, "cpb-").is_empty(), "{}", dir.display());
+    }
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(w.backups().backup_now().await.unwrap().seq, 2);
+}
+
+/// The checkpoint a store was restored from was recorded without its copies
+/// (they come after the snapshot). Once retired, its parts are deleted.
+#[tokio::test]
+async fn a_restored_checkpoint_is_deleted_once_it_is_retired() {
+    let mut w = World::new().await;
+    w.open(256).await;
+    w.populate().await;
+    let account = w.backup_accounts[0];
+    w.configure(true, &[account]).await;
+    w.backups().set_keep_last(1).await.unwrap();
+    w.backups().backup_now().await.unwrap();
+    let (_dir, store, report) = restore_into(&w.recovery, &[w.local_source().await])
+        .await
+        .unwrap();
+    assert_eq!(report.checkpoint, 1);
+    let keys = Keyring::new(&store).load().await.unwrap();
+    let registry = Registry::new(&store);
+    let mut set = BackendSet::new();
+    let disk = registry
+        .open_localdisk(&registry.account(account).await.unwrap())
+        .await
+        .unwrap();
+    set.insert(account, Arc::new(disk));
+    let (b, _) = Backups::open(&store, keys, set, BackupOptions::default())
+        .await
+        .unwrap();
+    let report = b.backup_now().await.unwrap();
+    assert_eq!((report.seq, report.retired), (2, vec![1]));
+    assert_eq!(report.cleanup.remaining, 0);
+    for dir in [w.local_objects(), w.account_objects(account)] {
+        let parts = backup_objects(&dir, "cpb-");
+        assert!(parts.iter().all(|n| n.contains("-c2-")), "{parts:?}");
+        assert!(!parts.is_empty());
+    }
+}
+
+/// Envelopes that cannot be read are not reported as a wrong recovery key,
+/// and a source that cannot be listed is named once.
+#[tokio::test]
+async fn unreadable_envelopes_and_sources_are_reported_as_such() {
+    let mut w = World::new().await;
+    w.open(256).await;
+    w.populate().await;
+    w.configure(true, &[]).await;
+    w.backups().backup_now().await.unwrap();
+    async fn faulty(w: &World) -> FaultyBackend<cloude_pool::hosts::LocalDisk> {
+        let config = LocalDiskConfig::new(w.local.path());
+        let disk = cloude_pool::hosts::LocalDisk::open(config).await.unwrap();
+        FaultyBackend::new(disk, Arc::clone(&w.clock) as Arc<dyn Clock>)
+    }
+
+    let corrupt = faulty(&w).await;
+    corrupt.faults().set_corrupt_reads(true);
+    let result = restore_into(&w.recovery, &[Arc::new(corrupt) as Arc<dyn Backend>]).await;
+    match result {
+        Err(BackupError::EnvelopesUnreadable(sources)) => {
+            assert!(!sources.is_empty());
+            assert!(sources.iter().all(|(i, _)| *i == 0));
+        }
+        other => panic!("{:?}", other.map(|r| r.2)),
+    }
+
+    let down = faulty(&w).await;
+    down.faults().set(Condition::Unavailable, None);
+    let sources = [w.local_source().await, Arc::new(down) as Arc<dyn Backend>];
+    let (_dir, _store, report) = restore_into(&w.recovery, &sources).await.unwrap();
+    assert_eq!(
+        report.unreadable_sources.len(),
+        1,
+        "{:?}",
+        report.unreadable_sources
+    );
+    assert_eq!(report.unreadable_sources[0].0, 1);
+}
+
 #[tokio::test]
 async fn restore_refuses_wrong_keys_missing_backups_and_existing_state() {
     let mut w = World::new().await;

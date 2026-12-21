@@ -1,5 +1,228 @@
 # Verification record
 
+## Small fixes after the code audit (2026-12-21)
+
+**Scope.** Step 4 of the plan after the code audit: findings 6, 11, 16,
+17, 18, and 20. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **6, `src/storage/pool/{read,rows}.rs`:** a read loads only the shard
+  rows of the stripes its range covers. SQLite still walks the version's
+  primary-key entries (`host_id` precedes `stripe`); marked `shortcut:`
+  with the index to add if large files read slowly.
+- **11, `src/hosts/localdisk.rs`:** a listing's cursor comes from the
+  page's last name, so a page whose objects were all deleted meanwhile no
+  longer ends the listing.
+- **18, `src/storage/pool/write.rs`:** a shard absent after every attempt
+  keeps the last attempt's error instead of none.
+- **20, `src/keys.rs`, `src/storage/format/keys.rs`:** the key read from
+  the key file, opened from an envelope, or generated reaches `DataKey`
+  through `Zeroizing` (`DataKey::from_secret`), without a plain copy. A
+  move can still leave bytes on the stack.
+- **16:** outdated text in `src/storage/pool/mod.rs`,
+  `docs/architecture.md`, `docs/rust-implementation.md`, and a misplaced
+  doc comment in `src/hosts/faulty.rs`.
+- **17:** paths in logged namespace and pool errors are kept on purpose,
+  as the owner's own names; `tests/log_sites.rs` says so, and
+  `BackendError` repeats the ADR 0012 rule that plugin error texts carry
+  no secret.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **405 passed, 0 failed, 33 ignored**, twice (before: 404) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:** `a_page_emptied_during_the_listing_keeps_its_cursor`
+(localdisk, with a test hook that deletes the page's objects after the
+directory read); `an_unfound_ambiguous_upload_is_retried_only_under_settled_absence`
+now also fails every attempt and checks the kept cause.
+
+**Mutation check.** 4 mutants: stripe range one short, stripe range
+starting late, cursor from the remaining objects, cause dropped. **All
+killed.**
+
+**Not run:** CI, Windows, and the rclone mount tests. That a read loads
+fewer rows, and that keys are wiped, have no test: one is a cost, the
+other not observable from a test.
+
+## WebDAV: revoked downloads, ETag conditions, lock loading, namespaces (2026-12-21)
+
+**Scope.** Step 3 of the plan after the code audit: findings 13, 15, and
+19, and a double-escaped namespace found while fixing finding 1. No
+migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/http/dav/body.rs`, `src/auth/mod.rs`:** a download checks its
+  credential every `DavOptions::revocation_check` (60 s) and ends once it
+  is revoked or past its absolute expiry (`Grant::ended`). An owner
+  session's idle limit does not count.
+- **`src/http/dav/mod.rs`:** `If-Match` and `If-None-Match` read every
+  header line; `If-None-Match` compares weakly. PROPFIND loads the live
+  locks only for `allprop` or `lockdiscovery`.
+- **`src/http/dav/xml.rs`:** a namespace is unescaped when parsed, so it
+  is written back escaped once (`urn:a&amp;b`, not `urn:a&amp;amp;b`).
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **404 passed, 0 failed, 33 ignored**, twice (before: 398) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:**
+- `tests/dav.rs`: a device revoked mid-download ends the body with an
+  error, short of its length, while a valid device downloads everything;
+  an owner session's download continues past the idle limit and ends at
+  logout; a weak tag on a second `If-None-Match` line gives 304 on GET and
+  412 on PUT, and the file is unchanged.
+- Unit tests: header lines and comparisons; a namespace with `&amp;` and a
+  character reference; which PROPFIND bodies need the locks.
+
+**Mutation check.** 10 mutants: the revocation check never ends a
+download; an owner session always counts as ended; its idle limit counts;
+only the first header line is read; no weak comparison; weak comparison
+for `If-Match` too; the namespace is not unescaped; `allprop` or
+`lockdiscovery` gets no locks. **All killed.** The two session mutants
+first survived, before the session test existed.
+
+**Not run:** CI, Windows, and the rclone mount tests. No test shows that
+a PROPFIND without `lockdiscovery` skips the lock query; that is a cost,
+not a behavior.
+
+## Backup fixes; a flaky test of the previous step (2026-12-21)
+
+**Scope.** Step 2 of the plan after the code audit: findings 7, 8, and 9.
+No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/backup/restore.rs`:** the restored checkpoint gets copy rows
+  (`planned`) for the destinations configured in its snapshot, so
+  retention deletes its parts. Before, they stayed forever (reproduced in
+  the audit). Envelopes that cannot be read give `EnvelopesUnreadable`
+  instead of `WrongRecoveryKey`. A source that cannot be listed is
+  reported once, not twice.
+- **`src/backup/mod.rs`:** a backup that fails on this side marks its
+  checkpoint `failed` and deletes what it uploaded at once, instead of
+  leaving it `writing` until the next open.
+- **`src/storage/pool/write.rs`:** the blocking encoder of a dropped write
+  removes its own stripe files when it fails.
+
+**The flaky test.** `on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+(previous entry) failed 2 of 10 runs. It waited for the version to be
+abandoned, but the cleanup deletes the objects after that: the failing
+runs saw 6 live shard rows and 5 reservations. It now waits up to 20 s
+for the whole end state. The race of the encoder's late stripe files was
+also real; the encoder change above removes it. After both: 30 of 30
+runs passed.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **398 passed, 0 failed, 33 ignored**, twice (before: 395) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests (`tests/backup.rs`):** a backup whose second part cannot be
+staged fails at once and leaves no part at either destination, and the
+next one works; a restored checkpoint is retired by the next backup and
+its parts are deleted at the local directory and the account; corrupt
+reads with the right recovery key give `EnvelopesUnreadable`; an
+unavailable second source is reported once.
+
+**Mutation check.** 5 mutants: the failed backup is not marked, or not
+cleaned up; restore records no copies; unreadable envelopes are reported
+as a wrong key; a source is named twice. **All killed.** The encoder
+change has no test of its own: the late file appears only in a race.
+
+**Not run:** CI, Windows, and the rclone mount tests.
+
+## Dropped uploads and write slots (2026-12-21)
+
+**Scope.** Step 1 of the plan after the code audit: findings 2 and 4.
+Issue #12 (known limit). No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/storage/pool/dropped.rs`** (new): `StagedGuard` and
+  `Pool::abandon_dropped`. Write and copy guard what they stage; staging
+  files of a write are named by version.
+- **`src/http/dav/mod.rs`:** PUT guards its version until the commit;
+  `Dav::cleanup`; write slots shared by PUT and COPY
+  (`DavOptions::max_concurrent_writes`, 16, and `write_permit_wait`, 30 s).
+- **`src/cli.rs`:** `serve` runs `Dav::cleanup` beside the listener.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **395 passed, 0 failed, 33 ignored** (before: 390) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:**
+- `tests/dav.rs`: a client that drops its connection during a COPY and then
+  during a PUT, on loopback TLS. Each time, without a restart: no staged
+  version, no live shard row of an abandoned version, no reservation, no
+  staging file; the source is unchanged. Before this change the same run
+  left both versions staged and six staging files. Also: a second PUT and
+  a COPY get 503 while one write holds the only slot, and MKCOL does not
+  wait.
+- `tests/pool.rs`: a write dropped mid-stripe is abandoned without a
+  restart, and the next call finds nothing; a guard dropped after a commit,
+  or after an abandonment, deletes nothing; a commit dropped while it
+  waits for SQLite's write lock, held by another connection, leaves its
+  guarded version to the cleanup, and the writer connection works
+  afterwards. That is a PUT whose client goes away during the final
+  transaction.
+
+**Mutation check.** 8 mutants: the guard hands nothing over; a committed
+version is treated as abandoned; staging files are kept; write guards
+nothing; PUT or COPY takes no slot; the cleanup does nothing;
+`Pool::guard_staged` guards nothing. **All killed.** The slot mutants
+first hung the test; it now fails within 10 s. The line in the PUT
+handler that takes the guard is not mutated: over the wire, a drop
+cannot be placed between the upload and the commit reliably, because no
+await separates them. The pool test covers the same sequence.
+
+**Test helper.** `keys_initialize_once_and_load_after_restart` failed
+once with `AlreadyLocked` when it reopened its state directory, then
+passed 15 times in a row. Likely cause: the backup tests that start the
+binary run beside it, and a child process keeps a copy of every open file,
+including the lock file, until it runs the binary. `tests/common`
+now waits up to a second for the lock. The server starts no processes.
+
+**Not run:** CI, Windows, and the rclone mount tests. `serve` running
+`Dav::cleanup` is not tested through the binary; the tests run it beside
+the router as `serve` does.
+
 ## Audit fixes - PROPFIND size, key file, file modes, XML names, closed pipes (2026-12-17)
 
 **Scope.** Five findings of a read-only code audit, approved by the owner.

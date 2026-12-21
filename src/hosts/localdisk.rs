@@ -72,6 +72,10 @@ pub struct LocalDisk {
     /// Test hook: the next put fails right after publishing its object.
     #[cfg(test)]
     fail_after_publish: std::sync::atomic::AtomicBool,
+    /// Test hook: the next listing deletes its page's objects after reading
+    /// the directory, as a concurrent delete would.
+    #[cfg(test)]
+    delete_listed: std::sync::atomic::AtomicBool,
 }
 
 fn limit(value: Option<u64>) -> Limit {
@@ -190,6 +194,8 @@ impl LocalDisk {
             next_staging_id: AtomicU64::new(0),
             #[cfg(test)]
             fail_after_publish: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            delete_listed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -395,6 +401,20 @@ impl LocalDisk {
         names.sort();
         let more = names.len() > limit;
         names.truncate(limit);
+        // From the page's last name, not its last object: if every object
+        // on the page was deleted meanwhile, the rest must still be listed.
+        let next = match (more, names.last()) {
+            (true, Some(last)) => Some(ListCursor::new(last.as_str())),
+            _ => None,
+        };
+        #[cfg(test)]
+        if self.delete_listed.swap(false, Ordering::AcqRel) {
+            for name in &names {
+                fs::remove_file(self.object_path(name))
+                    .await
+                    .map_err(account_io_error)?;
+            }
+        }
         let mut objects = Vec::with_capacity(names.len());
         for name in names {
             match self.head_inner(&name).await {
@@ -404,10 +424,6 @@ impl LocalDisk {
                 Err(e) => return Err(e),
             }
         }
-        let next = match (more, objects.last()) {
-            (true, Some(last)) => Some(ListCursor::new(last.name.as_str())),
-            _ => None,
-        };
         Ok(ListPage { objects, next })
     }
 
@@ -677,5 +693,30 @@ mod tests {
         disk.put(&ObjectName::new("next").unwrap(), 1, &mut body)
             .await
             .unwrap();
+    }
+
+    /// A page whose objects were all deleted during the listing still
+    /// carries a cursor, so the objects after it are listed.
+    #[tokio::test]
+    async fn a_page_emptied_during_the_listing_keeps_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = LocalDisk::open(LocalDiskConfig::new(dir.path()))
+            .await
+            .unwrap();
+        for name in ["a", "b", "c"] {
+            let mut body: &[u8] = &[1];
+            disk.put(&ObjectName::new(name).unwrap(), 1, &mut body)
+                .await
+                .unwrap();
+        }
+        disk.delete_listed.store(true, Ordering::Release);
+        let page = disk.list("", None, 2).await.unwrap();
+        assert!(page.objects.is_empty());
+        assert!(page.next.is_some(), "no cursor past the emptied page");
+        let cursor = page.next.unwrap();
+        let rest = disk.list("", Some(&cursor), 2).await.unwrap();
+        let names: Vec<&str> = rest.objects.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["c"]);
+        assert!(rest.next.is_none());
     }
 }

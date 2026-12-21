@@ -723,6 +723,16 @@ impl Namespace {
     }
 
     /// Every live lock, for the admin view.
+    /// [`Namespace::live_locks`] if `wanted`; otherwise none, without a
+    /// query.
+    pub async fn live_locks_if(&self, wanted: bool) -> Result<Vec<LockInfo>, NamespaceError> {
+        if wanted {
+            self.live_locks().await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     pub async fn live_locks(&self) -> Result<Vec<LockInfo>, NamespaceError> {
         let now = self.now()?;
         in_transaction(

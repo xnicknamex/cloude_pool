@@ -23,9 +23,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use futures_util::stream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use self::body::{BodyReader, ReadStream};
+use self::body::{BodyReader, ReadStream, Revocation};
 pub use self::failed::{FAILED_UPLOAD_WINDOW, MAX_FAILED_UPLOADS};
 use self::failed::{FailedUploads, PutAttempt};
 use self::href::{HrefError, href};
@@ -69,6 +69,16 @@ pub struct DavOptions {
     /// The longest a GET waits for one of those reads; then 503 with
     /// `Retry-After`.
     pub read_permit_wait: Duration,
+    /// PUTs and COPYs at once; further ones wait. Each write stages up to
+    /// k+m shard objects of one stripe, about 160 MiB at the default
+    /// profile and stripe size (ADR 0007), and runs its transfers.
+    pub max_concurrent_writes: usize,
+    /// The longest a PUT or COPY waits for one of those writes; then 503
+    /// with `Retry-After`.
+    pub write_permit_wait: Duration,
+    /// How often a running download checks that its credential was not
+    /// revoked; once it was, the download ends.
+    pub revocation_check: Duration,
     /// The longest a client may pause sending a request body (PUT, and the
     /// XML bodies of PROPFIND, PROPPATCH, LOCK); then 408 and the
     /// connection is closed. A PUT abandons what it staged.
@@ -80,6 +90,9 @@ impl Default for DavOptions {
         Self {
             max_concurrent_reads: 16,
             read_permit_wait: Duration::from_secs(30),
+            max_concurrent_writes: 16,
+            write_permit_wait: Duration::from_secs(30),
+            revocation_check: Duration::from_secs(60),
             body_idle: Duration::from_secs(60),
         }
     }
@@ -94,6 +107,10 @@ pub struct Dav {
     clock: Arc<dyn WallClock>,
     reads: Arc<Semaphore>,
     read_permit_wait: Duration,
+    writes: Arc<Semaphore>,
+    write_permit_wait: Duration,
+    reader: sqlx::SqlitePool,
+    revocation_check: Duration,
     body_idle: Duration,
     failed: Arc<FailedUploads>,
 }
@@ -119,8 +136,29 @@ impl Dav {
             clock,
             reads: Arc::new(Semaphore::new(options.max_concurrent_reads.max(1))),
             read_permit_wait: options.read_permit_wait,
+            writes: Arc::new(Semaphore::new(options.max_concurrent_writes.max(1))),
+            write_permit_wait: options.write_permit_wait,
+            reader: store.reader().clone(),
+            revocation_check: options.revocation_check,
             body_idle: options.body_idle,
             failed: Arc::new(FailedUploads::default()),
+        }
+    }
+
+    /// Abandons, while the server runs, the uploads and copies of handlers
+    /// that were dropped before they finished, for example because their
+    /// client went away (`Pool::abandon_dropped`). Run it beside the server;
+    /// it never ends. Dropping it is safe: the next start abandons what is
+    /// left.
+    pub fn cleanup(&self) -> impl Future<Output = ()> + Send + 'static {
+        let pool = Arc::clone(&self.pool);
+        async move {
+            loop {
+                pool.dropped_handed_over().await;
+                if let Err(e) = pool.abandon_dropped().await {
+                    super::log_error("abandoning dropped uploads", &e);
+                }
+            }
         }
     }
 
@@ -155,6 +193,7 @@ impl Dav {
         let ctx = Ctx {
             dav: &self,
             path,
+            grant: &grant,
             actor: &actor,
             holder: grant.lock_holder(),
             if_pin,
@@ -267,6 +306,7 @@ enum IfOutcome {
 struct Ctx<'a> {
     dav: &'a Arc<Dav>,
     path: NamespacePath,
+    grant: &'a Grant,
     actor: &'a Actor<'a>,
     /// The request's credential, as the owner of its locks.
     holder: LockHolder,
@@ -306,14 +346,10 @@ impl Ctx<'_> {
             return internal_error("file without a current version", &node.id);
         };
         let headers = request.headers();
-        if let Some(header_value) = headers.get(header::IF_MATCH)
-            && !etag_list_matches(header_value, Some(etag))
-        {
+        if condition(headers, &header::IF_MATCH, Some(etag)) == Some(false) {
             return status(StatusCode::PRECONDITION_FAILED);
         }
-        if let Some(header_value) = headers.get(header::IF_NONE_MATCH)
-            && etag_list_matches(header_value, Some(etag))
-        {
+        if condition(headers, &header::IF_NONE_MATCH, Some(etag)) == Some(true) {
             let mut response = status(StatusCode::NOT_MODIFIED);
             set_etag(&mut response, etag);
             return response;
@@ -335,21 +371,28 @@ impl Ctx<'_> {
         let length = range.end - range.start;
 
         let body = if with_body && length > 0 {
-            let acquire = Arc::clone(&self.dav.reads).acquire_owned();
-            let permit = match tokio::time::timeout(self.dav.read_permit_wait, acquire).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return status(StatusCode::SERVICE_UNAVAILABLE),
-                Err(_) => {
-                    let mut response = plain(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "too many downloads at once",
-                    );
-                    insert(&mut response, header::RETRY_AFTER, BUSY_RETRY_AFTER_SECS);
-                    return response;
-                }
+            let permit = match slot(
+                &self.dav.reads,
+                self.dav.read_permit_wait,
+                "too many downloads at once",
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(response) => return response,
             };
-            let mut stream =
-                ReadStream::new(Arc::clone(&self.dav.pool), version, range.clone(), permit);
+            let revocation = Revocation {
+                reader: self.dav.reader.clone(),
+                grant: self.grant.clone(),
+                every: self.dav.revocation_check,
+            };
+            let mut stream = ReadStream::new(
+                Arc::clone(&self.dav.pool),
+                version,
+                range.clone(),
+                permit,
+                revocation,
+            );
             // The first window is verified before any header is sent, so a
             // version that cannot be read now gets a status, not a cut body.
             match stream.next().await {
@@ -397,6 +440,21 @@ impl Ctx<'_> {
     }
 
     // ------------------------------------------------------------ PUT
+
+    /// The live locks, if `want` shows lock discovery; else none.
+    async fn locks_for(&self, want: &PropFind) -> Result<Vec<LockInfo>, NamespaceError> {
+        self.dav.ns.live_locks_if(want.wants_locks()).await
+    }
+
+    /// One of the write slots shared by PUT and COPY.
+    async fn write_slot(&self) -> Result<OwnedSemaphorePermit, Response> {
+        slot(
+            &self.dav.writes,
+            self.dav.write_permit_wait,
+            "too many uploads and copies at once",
+        )
+        .await
+    }
 
     async fn put(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
@@ -476,11 +534,18 @@ impl Ctx<'_> {
             Ok(hosts) => hosts,
             Err(response) => return response,
         };
+        let _slot = match self.write_slot().await {
+            Ok(permit) => permit,
+            Err(response) => return response,
+        };
         let staged = match self.dav.pool.write(&hosts, len, body).await {
             Ok(staged) => staged,
             Err(_) if body.timed_out() => return request_timeout(),
             Err(e) => return pool_error(e, &self.path),
         };
+        // From here until the commit or abandonment, a dropped handler
+        // leaves the version to `Dav::cleanup`.
+        let guard = self.dav.pool.guard_staged(staged.version);
         match self
             .dav
             .pool
@@ -488,6 +553,7 @@ impl Ctx<'_> {
             .await
         {
             Ok(node) => {
+                guard.disarm();
                 attempt.succeeded();
                 let mut response = status(if current.is_some() {
                     StatusCode::NO_CONTENT
@@ -500,8 +566,10 @@ impl Ctx<'_> {
                 response
             }
             Err(e) => {
-                // Best effort; recovery at the next open repeats it.
-                let _ = self.dav.pool.abandon(staged.version).await;
+                // If this fails, the guard hands the version to the cleanup.
+                if self.dav.pool.abandon(staged.version).await.is_ok() {
+                    guard.disarm();
+                }
                 pool_error(e, &self.path)
             }
         }
@@ -516,12 +584,13 @@ impl Ctx<'_> {
             return plain(StatusCode::BAD_REQUEST, "DELETE needs Depth: infinity");
         }
         let mut pin = self.if_pin;
-        if let Some(header_value) = request.headers().get(header::IF_MATCH) {
+        if request.headers().contains_key(header::IF_MATCH) {
             let node = match self.stat(&self.path).await {
                 Ok(node) => node,
                 Err(response) => return response,
             };
-            if !etag_list_matches(header_value, node.as_ref().and_then(|n| n.etag)) {
+            let etag = node.as_ref().and_then(|n| n.etag);
+            if condition(request.headers(), &header::IF_MATCH, etag) != Some(true) {
                 return status(StatusCode::PRECONDITION_FAILED);
             }
             pin = match join_pins(pin, node.as_ref().map(NodePin::of)) {
@@ -614,8 +683,8 @@ impl Ctx<'_> {
             Err(response) => return response,
         };
         let mut pin = self.if_pin;
-        if let Some(header_value) = headers.get(header::IF_MATCH) {
-            if !etag_list_matches(header_value, source.etag) {
+        if headers.contains_key(header::IF_MATCH) {
+            if condition(headers, &header::IF_MATCH, source.etag) != Some(true) {
                 return status(StatusCode::PRECONDITION_FAILED);
             }
             pin = match join_pins(pin, Some(NodePin::of(&source))) {
@@ -638,6 +707,10 @@ impl Ctx<'_> {
         } else {
             let hosts = match self.dav.write_hosts().await {
                 Ok(hosts) => hosts,
+                Err(response) => return response,
+            };
+            let _slot = match self.write_slot().await {
+                Ok(permit) => permit,
                 Err(response) => return response,
             };
             self.dav
@@ -687,7 +760,7 @@ impl Ctx<'_> {
             Ok(None) => return status(StatusCode::NOT_FOUND),
             Err(response) => return response,
         };
-        let locks = match self.dav.ns.live_locks().await {
+        let locks = match self.locks_for(&want).await {
             Ok(locks) => locks,
             Err(e) => return namespace_error(e, &self.path),
         };
@@ -717,7 +790,8 @@ impl Ctx<'_> {
                         return Some((Err(error), None));
                     }
                 };
-                let locks = match dav.ns.live_locks().await {
+                let wanted = want.wants_locks();
+                let locks = match dav.ns.live_locks_if(wanted).await {
                     Ok(locks) => locks,
                     Err(e) => return Some((Err(std::io::Error::other(e.to_string())), None)),
                 };
@@ -873,6 +947,23 @@ const LIVE_PROPS: [&str; 9] = [
     "resourcetype",
     "supportedlock",
 ];
+
+/// A permit of `slots`, or 503 with `Retry-After` after `wait`.
+async fn slot(
+    slots: &Arc<Semaphore>,
+    wait: Duration,
+    busy: &'static str,
+) -> Result<OwnedSemaphorePermit, Response> {
+    match tokio::time::timeout(wait, Arc::clone(slots).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(status(StatusCode::SERVICE_UNAVAILABLE)),
+        Err(_) => {
+            let mut response = plain(StatusCode::SERVICE_UNAVAILABLE, busy);
+            insert(&mut response, header::RETRY_AFTER, BUSY_RETRY_AFTER_SECS);
+            Err(response)
+        }
+    }
+}
 
 fn write_response(
     ms: &mut Multistatus,
@@ -1061,19 +1152,32 @@ fn join_pins(a: Option<NodePin>, b: Option<NodePin>) -> Option<Option<NodePin>> 
     }
 }
 
-/// Whether an `If-Match`/`If-None-Match` value matches `etag`: `*` matches
-/// any existing file; otherwise one of the listed strong tags must be equal.
-fn etag_list_matches(value: &HeaderValue, etag: Option<ETag>) -> bool {
-    let Ok(text) = value.to_str() else {
-        return false;
+/// Whether the `If-Match` or `If-None-Match` header `name` matches `etag`,
+/// or `None` without that header. Every line of the header counts (RFC
+/// 9110 section 5.3). `*` matches any existing file; otherwise one listed
+/// tag must equal the current one. `If-Match` compares strongly, so a weak
+/// tag never matches; `If-None-Match` compares weakly, so `W/"x"` matches
+/// `"x"` (RFC 9110 sections 13.1.1, 13.1.2). A line that is not text
+/// matches nothing.
+fn condition(headers: &HeaderMap, name: &header::HeaderName, etag: Option<ETag>) -> Option<bool> {
+    let mut lines = headers.get_all(name).iter().peekable();
+    lines.peek()?;
+    let Some(current) = etag.map(|etag| etag.to_string()) else {
+        return Some(false);
     };
-    let Some(etag) = etag else {
-        return false;
-    };
-    let current = etag.to_string();
-    text.split(',')
-        .map(str::trim)
-        .any(|candidate| candidate == "*" || candidate == current)
+    let weak = name == header::IF_NONE_MATCH;
+    Some(lines.any(|line| {
+        line.to_str().is_ok_and(|text| {
+            text.split(',').map(str::trim).any(|tag| {
+                let tag = if weak {
+                    tag.strip_prefix("W/").unwrap_or(tag)
+                } else {
+                    tag
+                };
+                tag == "*" || tag == current
+            })
+        })
+    }))
 }
 
 /// The commit precondition of a PUT. `If-Match` and `If-None-Match` are
@@ -1085,8 +1189,8 @@ fn put_precondition(
 ) -> Result<CommitPrecondition, Response> {
     let refused = || Err(status(StatusCode::PRECONDITION_FAILED));
     let mut precondition = CommitPrecondition::Any;
-    if let Some(value) = headers.get(header::IF_NONE_MATCH) {
-        if etag_list_matches(value, current) {
+    if let Some(matches) = condition(headers, &header::IF_NONE_MATCH, current) {
+        if matches {
             return refused();
         }
         precondition = match current {
@@ -1094,8 +1198,8 @@ fn put_precondition(
             None => CommitPrecondition::MustNotExist,
         };
     }
-    if let Some(value) = headers.get(header::IF_MATCH) {
-        if !etag_list_matches(value, current) {
+    if let Some(matches) = condition(headers, &header::IF_MATCH, current) {
+        if !matches {
             return refused();
         }
         if let Some(etag) = current {
@@ -1411,9 +1515,40 @@ mod tests {
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {
-            map.insert(*name, HeaderValue::from_str(value).unwrap());
+            map.append(*name, HeaderValue::from_str(value).unwrap());
         }
         map
+    }
+
+    #[test]
+    fn conditions_read_every_line_and_compare_as_the_rfc_says() {
+        let c = |pairs: &[(&'static str, &str)], name: &header::HeaderName| {
+            condition(&headers(pairs), name, Some(etag()))
+        };
+        let (im, inm) = (&header::IF_MATCH, &header::IF_NONE_MATCH);
+        assert_eq!(c(&[], im), None);
+        // The matching tag on a second line.
+        let lines = [("if-match", "\"1.1\""), ("if-match", "\"7.1000\"")];
+        assert_eq!(c(&lines, im), Some(true));
+        let lines = [
+            ("if-none-match", "\"1.1\""),
+            ("if-none-match", "\"7.1000\""),
+        ];
+        assert_eq!(c(&lines, inm), Some(true));
+        // Weak tags: never for If-Match, as their strong form for If-None-Match.
+        assert_eq!(c(&[("if-match", "W/\"7.1000\"")], im), Some(false));
+        assert_eq!(c(&[("if-none-match", "W/\"7.1000\"")], inm), Some(true));
+        assert_eq!(c(&[("if-none-match", "W/\"1.1\"")], inm), Some(false));
+        // Nothing matches a missing file, not even `*`.
+        assert_eq!(
+            condition(&headers(&[("if-match", "*")]), im, None),
+            Some(false)
+        );
+        assert_eq!(
+            put_precondition(&headers(&[("if-none-match", "W/\"7.1000\"")]), Some(etag()))
+                .map_err(|r| r.status()),
+            Err(StatusCode::PRECONDITION_FAILED)
+        );
     }
 
     #[test]

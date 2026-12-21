@@ -52,9 +52,25 @@ pub async fn open_at(state_dir: &Path) -> (MetadataStore, Namespace) {
     open_with(state_dir, ReadConnections::default()).await
 }
 
+/// Takes the state lock, waiting up to a second for it. Tests that start
+/// the binary run beside this one, and a child process holds a copy of
+/// every open file until it executes the binary, including the lock file
+/// of a store that was just closed here.
+pub async fn acquire(config: &Config) -> StateLock {
+    for _ in 0..50 {
+        match StateLock::acquire(config) {
+            Err(cloude_pool::state::StateLockError::AlreadyLocked(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            result => return result.expect("state lock"),
+        }
+    }
+    StateLock::acquire(config).expect("state lock")
+}
+
 pub async fn open_with(state_dir: &Path, readers: ReadConnections) -> (MetadataStore, Namespace) {
     let config = Config::new(state_dir).expect("valid config");
-    let lock = StateLock::acquire(&config).expect("state lock");
+    let lock = acquire(&config).await;
     let store = MetadataStore::open(lock, readers)
         .await
         .expect("open store");

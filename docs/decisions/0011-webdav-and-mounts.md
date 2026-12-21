@@ -233,8 +233,8 @@ versions or shards (docs/namespace-and-mirrors.md section 7).
    allowed, creates the directories, and commits every file with the
    complete-host rule. A copied directory therefore appears whole or not
    at all.
-4. Any failure abandons every staged version; recovery at the next open
-   repeats what cannot be done at once.
+4. Any failure abandons every staged version; `Dav::cleanup` (section 5)
+   or recovery at the next open repeats what cannot be done at once.
 5. A source file changed during the copy is copied as snapshotted. Depth 0
    copies a directory without its members.
 
@@ -312,7 +312,17 @@ locks; a shared `LOCK` gets 412. Dead properties are not stored.
 
 Live properties: `creationdate`, `displayname`, `getcontentlength`,
 `getcontenttype` (always `application/octet-stream`), `getetag`,
-`getlastmodified`, `lockdiscovery`, `resourcetype`, `supportedlock`.
+`getlastmodified`, `lockdiscovery`, `resourcetype`, `supportedlock`. The
+live locks are loaded only for `allprop` or a named `lockdiscovery`
+(2026-12-21).
+
+**ETag conditions (2026-12-21).** `If-Match` and `If-None-Match` count
+every line of the header, not only the first. `If-Match` compares
+strongly, so a weak tag never matches; `If-None-Match` compares weakly,
+so `W/"x"` matches `"x"` (RFC 9110 section 13.1). Before, a weak tag in
+`If-None-Match` on PUT did not stop the overwrite. A namespace in a
+request body is kept as its text (`&amp;` is `&`), and written back
+escaped once.
 Directories have no length, type, or ETag. The lock owner is parsed from
 the request and re-serialized when shown; text that does not parse is shown
 escaped.
@@ -340,6 +350,12 @@ escaped.
 - The body is a stream that drives `Pool::read` itself through a 64 KiB
   pipe. No task is spawned, a slow client slows the read, and a dropped
   response cancels it.
+- **Revocation (2026-12-21):** every `DavOptions::revocation_check`
+  (60 s), the download checks its credential. Once it is revoked or past
+  its absolute expiry, the body ends with an error. An owner session's
+  idle limit does not end a download in progress. The check runs only
+  while the client reads; a client that stopped reading is ended by the
+  stall limit (section 5).
 - The first window is read and verified before any header is sent, so
   content that cannot be read now gets a status (DAV-5), not a cut body.
 - A failure after the headers ends the body with an error. Hyper then
@@ -396,10 +412,8 @@ unchanged; the pool tests pass unchanged.
 **Open points:**
 - **A PUT whose connection drops mid-upload:** on loopback TLS the broken
   body reached `Pool::write`, which abandoned its staged version while the
-  server ran (tested). If the handler's future is dropped instead (for
-  example, aborted after the shutdown drain timeout), the staged version
-  stays until the next `Pool::open`, whose recovery abandons it and deletes
-  its objects. Nothing reconciles staged uploads while the server runs.
+  server ran (tested). If the handler's future is dropped instead, see
+  "Dropped handlers" in section 5 (settled 2026-12-21, issue #12).
 - **Settled in M3-5 (section 5):**
   - stalled bodies and stalled downloads on `/dav`;
   - the read-slot wait;
@@ -648,6 +662,34 @@ the existing tokio dependency; `Cargo.lock` is unchanged.
 | `DavOptions::body_idle` | 60 s | `BodyReader` (PUT) and the XML bodies of PROPFIND, PROPPATCH, LOCK | 408 with `Connection: close`. A PUT's staged version is abandoned in the request, through the existing broken-body path. |
 | `Limits::write_stall` | 120 s | `StallGuard` around each accepted socket (`src/http/stall.rs`) | The connection ends. A download is dropped, which cancels its read and frees its slot. |
 | `DavOptions::read_permit_wait` | 30 s | GET waiting for one of the 16 read slots | 503 with `Retry-After: 5` |
+| `DavOptions::write_permit_wait` | 30 s | PUT and COPY waiting for one of the 16 write slots (`max_concurrent_writes`) | 503 with `Retry-After: 5`, after the lingering close of a refused upload |
+
+**Write slots (2026-12-21).** A write stages up to k+m shard objects of one
+stripe, about 160 MiB at the defaults (ADR 0007), and runs its transfers.
+Before, only the 256 connections bounded uploads: about 40 GiB of staging
+at worst. Now 16 PUTs and COPYs run at once, about 2.5 GiB. MOVE, MKCOL,
+DELETE, and PROPPATCH transfer nothing and take no slot. The slot is held
+until the commit or the abandonment ends, and freed when the handler is
+dropped.
+
+**Dropped handlers (2026-12-21, issue #12).** hyper drops a handler when
+its connection goes away: a client that gives up while the server still
+uploads, or the abort after the shutdown drain. Before, the staged version,
+its reserved capacity, its uploaded objects, and its stripe files in
+staging stayed until the next start.
+- A `StagedGuard` names the versions a PUT or COPY has staged and not yet
+  committed or abandoned. Dropped, it hands their ids to the pool; dropping
+  is never a rollback.
+- `Dav::cleanup`, which `serve` runs beside the listener, then abandons
+  each version that is still staged, in the write transaction, deletes its
+  objects, and removes its staging files, named by version. A version that
+  was committed meanwhile is left alone, so a client that gives up just
+  after the commit keeps its file.
+- A dropped write's blocking encoder, which outlives the request, removes
+  its own stripe files.
+- Still left for the next start: a handler dropped while its first
+  transaction commits, before the guard knows the version; and work
+  handed over during shutdown.
 
 - **Only waiting counts as idle.** `body_idle` counts only time spent
   waiting for the client's data. Time in which the write path does not ask

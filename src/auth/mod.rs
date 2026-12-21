@@ -226,6 +226,29 @@ impl Grant {
         matches!(self.principal, Principal::Owner(_))
     }
 
+    /// Whether the credential was revoked or reached its absolute expiry
+    /// (or the clock is unavailable). Unlike `still_valid`, an owner
+    /// session's idle limit does not count: a download in progress is use.
+    pub(crate) async fn ended(&self, conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+        let Some(now) = self.clock.unix_ms() else {
+            return Ok(true);
+        };
+        let live: Option<i64> = match self.principal {
+            Principal::Owner(id) => {
+                sqlx::query_scalar(
+                    "SELECT 1 FROM sessions WHERE id = ? AND revoked_at_ms IS NULL \
+                     AND absolute_expiry_ms > ?",
+                )
+                .bind(id.get())
+                .bind(now)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
+            Principal::Device(_) => return Ok(!self.still_valid(conn).await?),
+        };
+        Ok(live.is_none())
+    }
+
     async fn still_valid(&self, conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
         let Some(now) = self.clock.unix_ms() else {
             return Ok(false);

@@ -1,6 +1,8 @@
 //! SQL for version content and shard rows. Every function runs inside a
 //! transaction the caller owns.
 
+use std::ops::RangeInclusive;
+
 use sqlx::SqliteConnection;
 
 use super::{HostCopy, PoolError, ShardState};
@@ -215,17 +217,25 @@ impl RawShardRow {
     }
 }
 
-/// Stored shards of a version, ordered by stripe, index, then host.
+/// Stored shards of a version in `stripes`, ordered by stripe, index, then
+/// host.
+// shortcut: SQLite still walks the version's primary-key entries, since
+// `host_id` precedes `stripe` in the key; only matching rows are decoded.
+// Add an index on (version_id, stripe) if large files read slowly.
 pub(super) async fn stored_shards(
     conn: &mut SqliteConnection,
     version: FileVersionId,
+    stripes: RangeInclusive<u64>,
 ) -> Result<Vec<ShardRow>, PoolError> {
+    let (first, last) = stripes.into_inner();
     let rows: Vec<RawShardRow> = sqlx::query_as(
         "SELECT host_id, stripe, shard_index, account_id, object_name, object_len \
          FROM shard_objects WHERE version_id = ? AND state = 'stored' \
-         ORDER BY stripe, shard_index, host_id",
+         AND stripe BETWEEN ? AND ? ORDER BY stripe, shard_index, host_id",
     )
     .bind(version.get())
+    .bind(i64::try_from(first).map_err(|_| PoolError::Corrupt(format!("stripe {first}")))?)
+    .bind(i64::try_from(last).map_err(|_| PoolError::Corrupt(format!("stripe {last}")))?)
     .fetch_all(&mut *conn)
     .await?;
     rows.into_iter().map(RawShardRow::into_row).collect()

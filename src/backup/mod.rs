@@ -159,6 +159,10 @@ pub enum BackupError {
     StateNotEmpty(PathBuf),
     #[error("no key envelope was found at any source")]
     NoBackupFound,
+    /// Envelopes were found, but none could be read; the recovery key was
+    /// not tried. Sources by position.
+    #[error("key envelopes were found but none could be read: {0:?}")]
+    EnvelopesUnreadable(Vec<(usize, String)>),
     #[error("no checkpoint could be restored: {skipped:?}")]
     NoUsableCheckpoint { skipped: Vec<(u64, String)> },
     #[error("the recovery key opens envelopes of more than one pool")]
@@ -565,7 +569,13 @@ impl Backups {
             .write_checkpoint(seq, salt, &snapshot, destinations)
             .await;
         let _ = tokio::fs::remove_file(&snapshot).await;
-        let (plaintext_len, parts, stored, failed) = result?;
+        let (plaintext_len, parts, stored, failed) = match result {
+            Ok(written) => written,
+            Err(e) => {
+                self.fail_checkpoint(seq).await;
+                return Err(e);
+            }
+        };
         let (retired, cleanup) = self.retire().await?;
         Ok(BackupReport {
             seq,
@@ -728,6 +738,28 @@ impl Backups {
             .map(|(i, reason)| (destinations[i].clone(), reason))
             .collect();
         Ok((len, parts, stored, failed))
+    }
+
+    /// Marks a checkpoint that failed locally as failed and deletes what it
+    /// uploaded. Best effort: [`Backups::open`] repeats both.
+    async fn fail_checkpoint(&self, seq: u64) {
+        let marked = in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                sqlx::query(
+                    "UPDATE checkpoints SET state = 'failed' WHERE seq = ? AND state = 'writing'",
+                )
+                .bind(to_i64(seq)?)
+                .execute(&mut *conn)
+                .await?;
+                Ok::<_, BackupError>(())
+            },
+        )
+        .await;
+        if marked.is_ok() {
+            let _ = self.cleanup().await;
+        }
     }
 
     /// Retires complete checkpoints beyond `keep_last`, then deletes the

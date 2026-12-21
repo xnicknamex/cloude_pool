@@ -141,7 +141,6 @@ impl Faults {
         self.lock().lose_put_replies = n;
     }
 
-    /// The next `n` puts report an unknown outcome without storing.
     /// The next `n` puts store their object and then report
     /// [`BackendError::AlreadyExists`], as a provider client does when its
     /// own retry of a put that had already succeeded meets the object.
@@ -149,6 +148,7 @@ impl Faults {
         self.lock().existing_put_replies = n;
     }
 
+    /// The next `n` puts report an unknown outcome without storing.
     pub fn fail_puts_before_store(&self, n: u32) {
         self.lock().fail_puts_before_store = n;
     }
