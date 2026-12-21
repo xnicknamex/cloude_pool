@@ -137,6 +137,11 @@ plus backup/restore, are M1b-5.
   Deletes on unreachable accounts are retried by `Pool::cleanup_abandoned`
   and at the next open. Only objects named by the pool's own rows are ever
   deleted.
+- **`Pool::abandon_dropped`** (2026-12-21): abandons, while the pool stays
+  open, the versions that a dropped writer's `StagedGuard` handed over and
+  that are still staged, and removes their staging files. A committed
+  version is never touched. ADR 0011 section 5 describes how the server
+  runs it.
 - **`Pool::open`:**
   - can run once per `MetadataStore` (`AlreadyOpen`), so its recovery never
     races a live write in the same process;

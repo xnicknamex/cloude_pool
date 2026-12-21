@@ -12,7 +12,8 @@
 //! write never touches the previous version.
 //!
 //! **Cancellation is not rollback.** Dropping a write leaves a staged version
-//! and rows that name every object it may have created. [`Pool::abandon`]
+//! and rows that name every object it may have created. [`Pool::abandon`],
+//! [`Pool::abandon_dropped`] for a writer whose [`StagedGuard`] was dropped,
 //! or the recovery in [`Pool::open`] deletes exactly those objects.
 //!
 //! **Read:** [`Pool::read`] serves any committed version (current or
@@ -23,6 +24,7 @@
 //! and another index or copy is tried.
 
 mod copy;
+mod dropped;
 mod read;
 mod rows;
 mod write;
@@ -55,6 +57,7 @@ use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
 use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPolicy};
 
 pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
+pub use dropped::StagedGuard;
 pub use write::StagedWrite;
 
 /// Most transfers one operation runs at once.
@@ -445,6 +448,7 @@ pub struct Pool {
     staging: PathBuf,
     options: PoolOptions,
     next_staging: AtomicU64,
+    dropped: Arc<dropped::Dropped>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -522,6 +526,7 @@ impl Pool {
             staging,
             options,
             next_staging: AtomicU64::new(0),
+            dropped: Arc::default(),
         };
         let report = pool.recover().await?;
         Ok((pool, report))

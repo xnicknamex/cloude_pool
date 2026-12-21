@@ -23,7 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use futures_util::stream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use self::body::{BodyReader, ReadStream};
 pub use self::failed::{FAILED_UPLOAD_WINDOW, MAX_FAILED_UPLOADS};
@@ -69,6 +69,13 @@ pub struct DavOptions {
     /// The longest a GET waits for one of those reads; then 503 with
     /// `Retry-After`.
     pub read_permit_wait: Duration,
+    /// PUTs and COPYs at once; further ones wait. Each write stages up to
+    /// k+m shard objects of one stripe, about 160 MiB at the default
+    /// profile and stripe size (ADR 0007), and runs its transfers.
+    pub max_concurrent_writes: usize,
+    /// The longest a PUT or COPY waits for one of those writes; then 503
+    /// with `Retry-After`.
+    pub write_permit_wait: Duration,
     /// The longest a client may pause sending a request body (PUT, and the
     /// XML bodies of PROPFIND, PROPPATCH, LOCK); then 408 and the
     /// connection is closed. A PUT abandons what it staged.
@@ -80,6 +87,8 @@ impl Default for DavOptions {
         Self {
             max_concurrent_reads: 16,
             read_permit_wait: Duration::from_secs(30),
+            max_concurrent_writes: 16,
+            write_permit_wait: Duration::from_secs(30),
             body_idle: Duration::from_secs(60),
         }
     }
@@ -94,6 +103,8 @@ pub struct Dav {
     clock: Arc<dyn WallClock>,
     reads: Arc<Semaphore>,
     read_permit_wait: Duration,
+    writes: Arc<Semaphore>,
+    write_permit_wait: Duration,
     body_idle: Duration,
     failed: Arc<FailedUploads>,
 }
@@ -119,8 +130,27 @@ impl Dav {
             clock,
             reads: Arc::new(Semaphore::new(options.max_concurrent_reads.max(1))),
             read_permit_wait: options.read_permit_wait,
+            writes: Arc::new(Semaphore::new(options.max_concurrent_writes.max(1))),
+            write_permit_wait: options.write_permit_wait,
             body_idle: options.body_idle,
             failed: Arc::new(FailedUploads::default()),
+        }
+    }
+
+    /// Abandons, while the server runs, the uploads and copies of handlers
+    /// that were dropped before they finished, for example because their
+    /// client went away (`Pool::abandon_dropped`). Run it beside the server;
+    /// it never ends. Dropping it is safe: the next start abandons what is
+    /// left.
+    pub fn cleanup(&self) -> impl Future<Output = ()> + Send + 'static {
+        let pool = Arc::clone(&self.pool);
+        async move {
+            loop {
+                pool.dropped_handed_over().await;
+                if let Err(e) = pool.abandon_dropped().await {
+                    super::log_error("abandoning dropped uploads", &e);
+                }
+            }
         }
     }
 
@@ -335,18 +365,15 @@ impl Ctx<'_> {
         let length = range.end - range.start;
 
         let body = if with_body && length > 0 {
-            let acquire = Arc::clone(&self.dav.reads).acquire_owned();
-            let permit = match tokio::time::timeout(self.dav.read_permit_wait, acquire).await {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return status(StatusCode::SERVICE_UNAVAILABLE),
-                Err(_) => {
-                    let mut response = plain(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "too many downloads at once",
-                    );
-                    insert(&mut response, header::RETRY_AFTER, BUSY_RETRY_AFTER_SECS);
-                    return response;
-                }
+            let permit = match slot(
+                &self.dav.reads,
+                self.dav.read_permit_wait,
+                "too many downloads at once",
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(response) => return response,
             };
             let mut stream =
                 ReadStream::new(Arc::clone(&self.dav.pool), version, range.clone(), permit);
@@ -397,6 +424,16 @@ impl Ctx<'_> {
     }
 
     // ------------------------------------------------------------ PUT
+
+    /// One of the write slots shared by PUT and COPY.
+    async fn write_slot(&self) -> Result<OwnedSemaphorePermit, Response> {
+        slot(
+            &self.dav.writes,
+            self.dav.write_permit_wait,
+            "too many uploads and copies at once",
+        )
+        .await
+    }
 
     async fn put(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
@@ -476,11 +513,18 @@ impl Ctx<'_> {
             Ok(hosts) => hosts,
             Err(response) => return response,
         };
+        let _slot = match self.write_slot().await {
+            Ok(permit) => permit,
+            Err(response) => return response,
+        };
         let staged = match self.dav.pool.write(&hosts, len, body).await {
             Ok(staged) => staged,
             Err(_) if body.timed_out() => return request_timeout(),
             Err(e) => return pool_error(e, &self.path),
         };
+        // From here until the commit or abandonment, a dropped handler
+        // leaves the version to `Dav::cleanup`.
+        let guard = self.dav.pool.guard_staged(staged.version);
         match self
             .dav
             .pool
@@ -488,6 +532,7 @@ impl Ctx<'_> {
             .await
         {
             Ok(node) => {
+                guard.disarm();
                 attempt.succeeded();
                 let mut response = status(if current.is_some() {
                     StatusCode::NO_CONTENT
@@ -500,8 +545,10 @@ impl Ctx<'_> {
                 response
             }
             Err(e) => {
-                // Best effort; recovery at the next open repeats it.
-                let _ = self.dav.pool.abandon(staged.version).await;
+                // If this fails, the guard hands the version to the cleanup.
+                if self.dav.pool.abandon(staged.version).await.is_ok() {
+                    guard.disarm();
+                }
                 pool_error(e, &self.path)
             }
         }
@@ -638,6 +685,10 @@ impl Ctx<'_> {
         } else {
             let hosts = match self.dav.write_hosts().await {
                 Ok(hosts) => hosts,
+                Err(response) => return response,
+            };
+            let _slot = match self.write_slot().await {
+                Ok(permit) => permit,
                 Err(response) => return response,
             };
             self.dav
@@ -873,6 +924,23 @@ const LIVE_PROPS: [&str; 9] = [
     "resourcetype",
     "supportedlock",
 ];
+
+/// A permit of `slots`, or 503 with `Retry-After` after `wait`.
+async fn slot(
+    slots: &Arc<Semaphore>,
+    wait: Duration,
+    busy: &'static str,
+) -> Result<OwnedSemaphorePermit, Response> {
+    match tokio::time::timeout(wait, Arc::clone(slots).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(status(StatusCode::SERVICE_UNAVAILABLE)),
+        Err(_) => {
+            let mut response = plain(StatusCode::SERVICE_UNAVAILABLE, busy);
+            insert(&mut response, header::RETRY_AFTER, BUSY_RETRY_AFTER_SECS);
+            Err(response)
+        }
+    }
+}
 
 fn write_response(
     ms: &mut Multistatus,

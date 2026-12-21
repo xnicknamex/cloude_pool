@@ -10,7 +10,7 @@
 
 use sqlx::SqliteConnection;
 
-use super::{Pool, PoolError, check_fence, commit_checked_in};
+use super::{Pool, PoolError, StagedGuard, check_fence, commit_checked_in};
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
 use crate::namespace::{
@@ -107,17 +107,19 @@ impl Pool {
         )
         .await?;
 
+        // Dropped before the end, it hands what is staged to the cleanup.
+        let mut guard = self.empty_guard();
         let mut staged: Vec<FileVersionId> = Vec::new();
         let mut bytes = 0u64;
         for entry in &source.entries {
             if let Some((version, size)) = entry.file {
-                match self.copy_content(version, size, hosts).await {
+                match self.copy_content(version, size, hosts, &mut guard).await {
                     Ok(copy) => {
                         staged.push(copy);
                         bytes += size;
                     }
                     Err(e) => {
-                        self.abandon_all(&staged).await;
+                        self.abandon_all(&staged, &mut guard).await;
                         return Err(e);
                     }
                 }
@@ -172,8 +174,9 @@ impl Pool {
             },
         )
         .await;
-        if published.is_err() {
-            self.abandon_all(&staged).await;
+        match published {
+            Ok(_) => guard.disarm(),
+            Err(_) => self.abandon_all(&staged, &mut guard).await,
         }
         published
     }
@@ -184,6 +187,7 @@ impl Pool {
         version: FileVersionId,
         size: u64,
         hosts: &[HostId],
+        guard: &mut StagedGuard,
     ) -> Result<FileVersionId, PoolError> {
         let (sink, body) = tokio::io::duplex(COPY_PIPE_BYTES);
         let read = async move {
@@ -193,9 +197,12 @@ impl Pool {
             drop(sink);
             result
         };
+        let write_guard = &mut *guard;
         let write = async move {
             let mut body = body;
-            let result = self.write(hosts, size, &mut body).await;
+            let result = self
+                .write_guarded(hosts, size, &mut body, write_guard)
+                .await;
             // A read still sending into a dead write gets a broken pipe.
             drop(body);
             result
@@ -204,7 +211,7 @@ impl Pool {
             (Ok(_), Ok(staged)) => Ok(staged.version),
             (Err(e), Ok(staged)) => {
                 // Not expected: a failed read leaves the body short.
-                self.abandon_all(&[staged.version]).await;
+                self.abandon_all(&[staged.version], guard).await;
                 Err(e)
             }
             // The read failure is the cause; the write saw a short body.
@@ -215,12 +222,13 @@ impl Pool {
 
     /// Abandons staged versions after a failed copy. Objects that cannot be
     /// deleted now are retried by [`Pool::cleanup_abandoned`] and at the next
-    /// open; a version that cannot be abandoned now is abandoned at the next
-    /// open.
-    async fn abandon_all(&self, versions: &[FileVersionId]) {
+    /// open; a version that cannot be abandoned now stays in `guard`, for
+    /// [`Pool::abandon_dropped`].
+    async fn abandon_all(&self, versions: &[FileVersionId], guard: &mut StagedGuard) {
         for &version in versions {
-            // Best effort: recovery at the next open repeats it.
-            let _ = self.abandon(version).await;
+            if self.abandon(version).await.is_ok() {
+                guard.release(version);
+            }
         }
     }
 }

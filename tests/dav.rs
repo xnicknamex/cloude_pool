@@ -48,6 +48,17 @@ struct App {
     options: DavOptions,
     /// Basic credentials of a read-write device.
     rw: String,
+    _cleanup: Cleanup,
+}
+
+/// `Dav::cleanup`, run beside the router as `serve` runs it, and stopped
+/// with the app.
+struct Cleanup(tokio::task::JoinHandle<()>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl App {
@@ -83,7 +94,7 @@ impl App {
                 .unwrap();
         }
         let clock = Arc::new(FakeClock::new(START_MS));
-        let (auth, router, faults) = serve(&t, &clock, options).await;
+        let (auth, router, faults, cleanup) = serve(&t, &clock, options).await;
         auth.create_owner(USER, &Password::new(PASSWORD).unwrap())
             .await
             .unwrap();
@@ -96,6 +107,7 @@ impl App {
             faults,
             options,
             rw: String::new(),
+            _cleanup: cleanup,
         };
         app.rw = app.device(Capability::ReadWrite).await;
         app
@@ -113,7 +125,7 @@ impl App {
             ..
         } = self;
         let t = t.restart().await;
-        let (auth, router, faults) = serve(&t, &clock, options).await;
+        let (auth, router, faults, cleanup) = serve(&t, &clock, options).await;
         Self {
             t,
             _roots,
@@ -123,6 +135,7 @@ impl App {
             faults,
             options,
             rw,
+            _cleanup: cleanup,
         }
     }
 
@@ -235,7 +248,7 @@ async fn serve(
     t: &TestPool,
     clock: &Arc<FakeClock>,
     options: DavOptions,
-) -> (Auth, Router, Vec<Arc<Faults>>) {
+) -> (Auth, Router, Vec<Arc<Faults>>, Cleanup) {
     let wall = Arc::clone(clock) as Arc<dyn WallClock>;
     let auth = Auth::new(&t.store, Arc::clone(&wall), AuthPolicy::default()).unwrap();
     let registry = Registry::new(&t.store);
@@ -260,9 +273,10 @@ async fn serve(
         .await
         .unwrap();
     let dav = Dav::new(&t.store, pool, Arc::clone(&wall), options);
+    let cleanup = Cleanup(tokio::spawn(dav.cleanup()));
     let limiter = LoginLimiter::new(LoginLimits::default(), Arc::clone(clock) as Arc<dyn Clock>);
     let router = router(auth.clone(), wall, limiter, Some(dav));
-    (auth, router, faults)
+    (auth, router, faults, cleanup)
 }
 
 struct Reply {
@@ -1731,6 +1745,62 @@ async fn concurrent_downloads_are_bounded() {
     assert_eq!(second.body, bytes);
 }
 
+#[tokio::test]
+async fn concurrent_uploads_and_copies_are_bounded() {
+    let app = App::with(DavOptions {
+        max_concurrent_writes: 1,
+        write_permit_wait: Duration::from_millis(300),
+        ..DavOptions::default()
+    })
+    .await;
+    app.put("/dav/src", b"source").await;
+    // Uploads wait for a fake clock that does not move yet.
+    app.all_faults(|f| f.set_latency(Duration::from_secs(10)));
+    let held = tokio::spawn({
+        let router = app.router.clone();
+        let request = app
+            .req("PUT", "/dav/held")
+            .header(header::CONTENT_LENGTH, 4)
+            .body(Body::from("held"))
+            .unwrap();
+        async move { router.oneshot(request).await.unwrap().status() }
+    });
+    while app.versions_in("staged").await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Without the bound these would wait for the held upload: fail, not hang.
+    let refused = tokio::time::timeout(Duration::from_secs(10), app.put("/dav/other", b"x"))
+        .await
+        .expect("a refusal, not a wait");
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.header("retry-after"), Some("5"));
+    assert_eq!(refused.text(), "too many uploads and copies at once");
+    let copy = app.send(
+        app.req("COPY", "/dav/src")
+            .header("destination", "/dav/copy")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let copy = tokio::time::timeout(Duration::from_secs(10), copy)
+        .await
+        .expect("a refusal, not a wait");
+    assert_eq!(copy.status, StatusCode::SERVICE_UNAVAILABLE);
+    // MOVE and MKCOL transfer nothing and take no slot.
+    assert_eq!(
+        app.simple("MKCOL", "/dav/d").await.status,
+        StatusCode::CREATED
+    );
+
+    app.all_faults(|f| f.set_latency(Duration::ZERO));
+    app.clock.advance(Duration::from_secs(10));
+    assert_eq!(held.await.unwrap(), StatusCode::CREATED);
+    assert_eq!(
+        app.put("/dav/other", b"x").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(app.get("/dav/held").await.body, b"held");
+}
+
 // ---------------------------------------------------------------- on the wire
 
 /// The router behind the real HTTPS listener on loopback, with a hyper
@@ -1993,6 +2063,7 @@ fn stall_options() -> DavOptions {
         max_concurrent_reads: 1,
         read_permit_wait: STALL,
         body_idle: STALL,
+        ..DavOptions::default()
     }
 }
 
@@ -2256,4 +2327,72 @@ async fn element_names_xml_does_not_allow_are_refused() {
         204,
         "no lock was made"
     );
+}
+
+/// A client that goes away while the server still uploads its file or its
+/// copy: the handler is dropped with the connection, and what it staged is
+/// abandoned while the server runs, not at the next start.
+#[tokio::test]
+async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind() {
+    let app = App::with(stall_options()).await;
+    let bytes = data(2 * STRIPE as u64, 93);
+    app.put("/dav/src", &bytes).await;
+    let wire = wire::Wire::start_with(&app, stall_limits()).await;
+    let staging = app.t.dir.path().join("staging");
+    for (round, method) in [(1, "COPY"), (2, "PUT")] {
+        // Transfers wait for a fake clock that does not move yet.
+        app.all_faults(|f| f.set_latency(Duration::from_secs(10)));
+        let (mut sender, conn) = wire.connect().await;
+        let mut request = Request::builder()
+            .method(method)
+            .header("host", wire.host())
+            .header("authorization", &app.rw);
+        let body = if method == "PUT" {
+            request = request.uri("/dav/new");
+            Bytes::from(bytes.clone())
+        } else {
+            request = request
+                .uri("/dav/src")
+                .header("destination", format!("https://{}/dav/dst", wire.host()));
+            Bytes::new()
+        };
+        let request = request.body(http_body_util::Full::new(body)).unwrap();
+        let pending = tokio::spawn(async move { sender.send_request(request).await });
+        while app.versions_in("staged").await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pending.abort();
+        conn.abort();
+        let _ = pending.await;
+        let _ = conn.await;
+        app.all_faults(|f| f.set_latency(Duration::ZERO));
+
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            while app.versions_in("abandoned").await < round {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(done.await.is_ok(), "{method}: the staged version stayed");
+        assert_eq!(app.versions_in("staged").await, 0, "{method}");
+        let raw = raw_pool(&metadata_path(app.t.dir.path())).await;
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM shard_objects s JOIN file_versions v ON v.id = s.version_id \
+             WHERE v.state = 'abandoned' AND s.state IN ('planned', 'stored')",
+        )
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+        let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capacity_reservations")
+            .fetch_one(&raw)
+            .await
+            .unwrap();
+        raw.close().await;
+        assert_eq!((live, reserved), (0, 0), "{method}");
+        let left: Vec<_> = std::fs::read_dir(&staging).unwrap().collect();
+        assert!(left.is_empty(), "{method}: staging files {left:?}");
+    }
+    assert_eq!(app.get("/dav/src").await.body, bytes);
+    for path in ["/dav/dst", "/dav/new"] {
+        assert_eq!(app.simple("GET", path).await.status, StatusCode::NOT_FOUND);
+    }
 }

@@ -522,15 +522,24 @@ async fn serve_store(
         crate::http::LoginLimits::default(),
         Arc::new(crate::clock::SystemClock::new()),
     );
+    let cleanup = dav.as_ref().map(crate::http::dav::Dav::cleanup);
     let app = crate::http::router(auth, clock, limiter, dav);
-    crate::http::server::serve(
+    let server = crate::http::server::serve(
         listener,
         loaded.config,
         app,
         crate::http::server::Limits::default(),
         shutdown_signal(),
-    )
-    .await;
+    );
+    // The cleanup ends with the server; the next start finishes its work.
+    match cleanup {
+        Some(cleanup) => tokio::select! {
+            biased;
+            () = server => {}
+            () = cleanup => {}
+        },
+        None => server.await,
+    }
     say!(stdout, "stopped");
     Ok(())
 }

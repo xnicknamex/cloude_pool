@@ -11,7 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::rows::{self, to_u64};
-use super::{HostCopy, Pool, PoolError, ShardFailure, ShardState, now_ms, remove_staging};
+use super::{
+    HostCopy, Pool, PoolError, ShardFailure, ShardState, StagedGuard, now_ms, remove_staging,
+};
 use crate::hosts::{AccountId, Backend, BackendError, Body, HostId, ObjectName};
 use crate::metadata::{BEGIN_WRITE, in_transaction};
 use crate::namespace::{self, FileVersionId};
@@ -67,12 +69,32 @@ impl Pool {
     /// Returns once every stripe has been uploaded to every placed host, or
     /// fails if no host can be complete. A failure after staging abandons
     /// the version and deletes its objects ([`PoolError::WriteAborted`]).
-    /// Nothing becomes visible until [`Pool::commit`].
+    /// Nothing becomes visible until [`Pool::commit`]. If this future is
+    /// dropped, [`Pool::abandon_dropped`] abandons what it staged; so does
+    /// a failed abandonment. A caller that may be dropped before it commits
+    /// guards the returned version with [`Pool::guard_staged`].
     pub async fn write(
         &self,
         hosts: &[HostId],
         len: u64,
         body: Body<'_>,
+    ) -> Result<StagedWrite, PoolError> {
+        let mut guard = self.empty_guard();
+        let result = self.write_guarded(hosts, len, body, &mut guard).await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    /// [`Pool::write`] that records the version in `guard` from the moment
+    /// it is staged until it is abandoned; on success it stays there.
+    pub(super) async fn write_guarded(
+        &self,
+        hosts: &[HostId],
+        len: u64,
+        body: Body<'_>,
+        guard: &mut StagedGuard,
     ) -> Result<StagedWrite, PoolError> {
         let now = now_ms()?;
         if len == 0 {
@@ -84,6 +106,7 @@ impl Pool {
                 },
             )
             .await?;
+            guard.push(version);
             return match ensure_ended(body, 0).await {
                 Ok(()) => Ok(StagedWrite {
                     version,
@@ -91,10 +114,11 @@ impl Pool {
                     blocked: Vec::new(),
                     failures: Vec::new(),
                 }),
-                Err(cause) => self.abort(version, cause).await,
+                Err(cause) => self.abort(version, cause, guard).await,
             };
         }
         let (version, identity, placements, blocked) = self.begin(hosts, len, now).await?;
+        guard.push(version);
         let result = async {
             let failures = self.upload(version, &identity, &placements, body).await?;
             let hosts = self.host_copies(version).await?;
@@ -117,12 +141,20 @@ impl Pool {
         .await;
         match result {
             Ok(staged) => Ok(staged),
-            Err(cause) => self.abort(version, cause).await,
+            Err(cause) => self.abort(version, cause, guard).await,
         }
     }
 
-    async fn abort<T>(&self, version: FileVersionId, cause: PoolError) -> Result<T, PoolError> {
+    async fn abort<T>(
+        &self,
+        version: FileVersionId,
+        cause: PoolError,
+        guard: &mut StagedGuard,
+    ) -> Result<T, PoolError> {
         let cleanup = self.abandon(version).await.ok();
+        if cleanup.is_some() {
+            guard.release(version);
+        }
         Err(PoolError::WriteAborted {
             version,
             cause: Box::new(cause),
@@ -246,7 +278,9 @@ impl Pool {
         let mut last_attempted: HashMap<HostId, u64> = HashMap::new();
         for stripe in 0..identity.stripe_count() {
             let plain = identity.stripe_plaintext_range(stripe)?;
-            let paths: Vec<PathBuf> = (0..shards).map(|_| self.staging_path("w")).collect();
+            // Named by version, for `Pool::abandon_dropped`.
+            let kind = format!("{}-w", version.get());
+            let paths: Vec<PathBuf> = (0..shards).map(|_| self.staging_path(&kind)).collect();
             let encoded = self
                 .encode(
                     Arc::clone(&keys),
@@ -465,7 +499,8 @@ impl Pool {
         keys: &Arc<VersionKeys>,
         upload: &Upload,
     ) -> Result<bool, PoolError> {
-        let path = self.staging_path("v");
+        // Named like the shard's own file, so by version too.
+        let path = upload.path.with_extension("v");
         let verdict = match fetch(backend, &upload.name, upload.len, &path).await {
             Err(e) => Err(e),
             Ok(Err(_)) => Ok(false),

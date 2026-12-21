@@ -1118,6 +1118,149 @@ async fn a_cancelled_write_leaves_intent_that_recovery_cleans_up() {
     assert_eq!(w.reserved_rows().await, 0);
 }
 
+/// The same dropped write, cleaned up while the pool stays open.
+#[tokio::test]
+async fn a_dropped_write_is_abandoned_without_a_restart() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open(PoolOptions {
+        frames_per_stripe: Some(SMALL_STRIPES),
+        parallel_transfers: 5,
+        ..PoolOptions::default()
+    })
+    .await;
+    let kept = data(5000, 3);
+    w.put_file("/kept", &[host], &kept).await;
+    let objects_before = w.stored_objects();
+    let slow = w.accounts(host)[3];
+    w.faults[&slow].set_latency(Duration::from_secs(3600));
+    let bytes = data(MIB + 4, 15);
+    let mut body = &bytes[..];
+    let hosts = [host];
+    let write = w.pool().write(&hosts, bytes.len() as u64, &mut body);
+    let uploading = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if w.stored_objects() >= objects_before + 4 {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = uploading => {}
+        result = write => panic!("write finished early: {result:?}"),
+    }
+    assert_eq!(count_files(&w.staging_dir()), 5);
+    w.faults[&slow].set_latency(Duration::ZERO);
+
+    let handed_over = tokio::time::timeout(Duration::from_secs(5), w.pool().dropped_handed_over());
+    assert!(
+        handed_over.await.is_ok(),
+        "the dropped write was not handed over"
+    );
+    let report = w.pool().abandon_dropped().await.unwrap();
+    assert_eq!(report.remaining, 0);
+    assert_eq!(w.version_states().await, (0, 1, 1));
+    assert_eq!(w.stored_objects(), objects_before);
+    assert_eq!(count_files(&w.staging_dir()), 0);
+    assert_eq!(w.reserved_rows().await, 0);
+    assert_eq!(w.read_path("/kept").await, kept);
+    // Nothing is handed over twice.
+    assert_eq!(
+        w.pool().abandon_dropped().await.unwrap(),
+        CleanupReport::default()
+    );
+}
+
+/// A guard dropped after its version was committed, or dropped again after
+/// the version was abandoned, changes nothing.
+#[tokio::test]
+async fn a_guard_never_abandons_a_committed_version() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open_small().await;
+    let bytes = data(3000, 4);
+    let version = w.write(&[host], &bytes).await.unwrap();
+    let guard = w.pool().guard_staged(version);
+    w.pool()
+        .commit(version, &p("/f"), CommitPrecondition::Any)
+        .await
+        .unwrap();
+    drop(guard);
+    let objects = w.stored_objects();
+    assert_eq!(
+        w.pool().abandon_dropped().await.unwrap(),
+        CleanupReport::default()
+    );
+    assert_eq!(w.version_states().await, (0, 1, 0));
+    assert_eq!(w.stored_objects(), objects);
+    assert_eq!(w.read_path("/f").await, bytes);
+
+    // Abandoned by its writer, then handed over by a guard as well.
+    let other = w.write(&[host], &bytes).await.unwrap();
+    let guard = w.pool().guard_staged(other);
+    w.pool().abandon(other).await.unwrap();
+    drop(guard);
+    assert_eq!(w.pool().abandon_dropped().await.unwrap().removed, 0);
+    assert_eq!(w.stored_objects(), objects);
+
+    // Disarmed after the commit: nothing is handed over. The wake-up of the
+    // last guard is still pending; take it first.
+    tokio::time::timeout(Duration::from_secs(5), w.pool().dropped_handed_over())
+        .await
+        .expect("the last guard handed its version over");
+    let third = w.write(&[host], &bytes).await.unwrap();
+    let guard = w.pool().guard_staged(third);
+    w.pool()
+        .commit(third, &p("/g"), CommitPrecondition::Any)
+        .await
+        .unwrap();
+    guard.disarm();
+    let handed_over =
+        tokio::time::timeout(Duration::from_millis(100), w.pool().dropped_handed_over());
+    assert!(handed_over.await.is_err());
+}
+
+/// What a PUT does after its upload: guard the version, then commit. The
+/// commit is dropped while it waits for SQLite's write lock, as a handler is
+/// when its client goes away during the final transaction. The guard hands
+/// the version over, and nothing of it stays.
+#[tokio::test]
+async fn a_commit_dropped_while_it_waits_leaves_its_version_to_the_cleanup() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open_small().await;
+    let bytes = data(3000, 5);
+    let version = w.write(&[host], &bytes).await.unwrap();
+    let guard = w.pool().guard_staged(version);
+
+    // Another writer holds SQLite's write lock.
+    let raw = raw_pool(&w.metadata_path()).await;
+    let mut holder = raw.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let path = p("/f");
+    let commit = w.pool().commit(version, &path, CommitPrecondition::Any);
+    let waited = tokio::time::timeout(Duration::from_millis(300), commit).await;
+    assert!(waited.is_err(), "the commit did not wait for the lock");
+    drop(guard);
+    sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
+    drop(holder);
+    raw.close().await;
+
+    let report = w.pool().abandon_dropped().await.unwrap();
+    assert_eq!(report.remaining, 0);
+    assert_eq!(w.version_states().await, (0, 0, 1));
+    assert_eq!(w.stored_objects(), 0);
+    assert_eq!(w.reserved_rows().await, 0);
+    assert!(w.names("/").await.is_empty());
+    // The writer connection works after the dropped transaction.
+    w.put_file("/g", &[host], &bytes).await;
+    assert_eq!(w.read_path("/g").await, bytes);
+}
+
 #[tokio::test]
 async fn cleanup_waits_for_unreachable_accounts_and_finishes_later() {
     let mut w = World::new().await;

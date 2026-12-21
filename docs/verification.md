@@ -1,5 +1,69 @@
 # Verification record
 
+## Dropped uploads and write slots (2026-12-21)
+
+**Scope.** Step 1 of the plan after the code audit: findings 2 and 4.
+Issue #12 (known limit). No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/storage/pool/dropped.rs`** (new): `StagedGuard` and
+  `Pool::abandon_dropped`. Write and copy guard what they stage; staging
+  files of a write are named by version.
+- **`src/http/dav/mod.rs`:** PUT guards its version until the commit;
+  `Dav::cleanup`; write slots shared by PUT and COPY
+  (`DavOptions::max_concurrent_writes`, 16, and `write_permit_wait`, 30 s).
+- **`src/cli.rs`:** `serve` runs `Dav::cleanup` beside the listener.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **395 passed, 0 failed, 33 ignored** (before: 390) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:**
+- `tests/dav.rs`: a client that drops its connection during a COPY and then
+  during a PUT, on loopback TLS. Each time, without a restart: no staged
+  version, no live shard row of an abandoned version, no reservation, no
+  staging file; the source is unchanged. Before this change the same run
+  left both versions staged and six staging files. Also: a second PUT and
+  a COPY get 503 while one write holds the only slot, and MKCOL does not
+  wait.
+- `tests/pool.rs`: a write dropped mid-stripe is abandoned without a
+  restart, and the next call finds nothing; a guard dropped after a commit,
+  or after an abandonment, deletes nothing; a commit dropped while it
+  waits for SQLite's write lock, held by another connection, leaves its
+  guarded version to the cleanup, and the writer connection works
+  afterwards. That is a PUT whose client goes away during the final
+  transaction.
+
+**Mutation check.** 8 mutants: the guard hands nothing over; a committed
+version is treated as abandoned; staging files are kept; write guards
+nothing; PUT or COPY takes no slot; the cleanup does nothing;
+`Pool::guard_staged` guards nothing. **All killed.** The slot mutants
+first hung the test; it now fails within 10 s. The line in the PUT
+handler that takes the guard is not mutated: over the wire, a drop
+cannot be placed between the upload and the commit reliably, because no
+await separates them. The pool test covers the same sequence.
+
+**Test helper.** `keys_initialize_once_and_load_after_restart` failed
+once with `AlreadyLocked` when it reopened its state directory, then
+passed 15 times in a row. Likely cause: the backup tests that start the
+binary run beside it, and a child process keeps a copy of every open file,
+including the lock file, until it runs the binary. `tests/common`
+now waits up to a second for the lock. The server starts no processes.
+
+**Not run:** CI, Windows, and the rclone mount tests. `serve` running
+`Dav::cleanup` is not tested through the binary; the tests run it beside
+the router as `serve` does.
+
 ## Audit fixes - PROPFIND size, key file, file modes, XML names, closed pipes (2026-12-17)
 
 **Scope.** Five findings of a read-only code audit, approved by the owner.
