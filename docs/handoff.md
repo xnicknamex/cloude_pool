@@ -157,6 +157,9 @@ Recorded in the ADRs (each ADR's status block lists them):
       or `--plugins` (restart) always needs a restart, by design.
     - D6: one pool account per provider account, pool-wide; no placement
       before the provider identity is confirmed.
+- Admin UI (issue #4, 2026-12-21): server-rendered with compile-time
+  templates (askama, escaping by default) and one embedded stylesheet
+  (CSP `style-src 'self'`); no scripts (ADR 0010 section 7).
 - rclone for the M3 mount tests may be downloaded from the official release
   (rclone.org or its GitHub releases) into a user-local folder, after
   verifying the published SHA-256, and used only against loopback with local

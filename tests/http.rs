@@ -132,6 +132,12 @@ fn assert_security_headers(reply: &Reply) {
     }
     let csp = reply.headers["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("default-src 'none'"), "{csp}");
+    // Styles from this origin only; no script source at all.
+    assert!(csp.contains("style-src 'self';"), "{csp}");
+    assert!(
+        !csp.contains("script-src") && !csp.contains("unsafe"),
+        "{csp}"
+    );
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     assert!(!reply.headers.contains_key("access-control-allow-origin"));
 }
@@ -237,6 +243,25 @@ async fn public_routes_reveal_nothing_and_everything_else_is_denied() {
         page.headers[header::CONTENT_TYPE],
         "text/html; charset=utf-8"
     );
+
+    // The one stylesheet is public (the login page uses it); pages carry no
+    // scripts and load nothing from elsewhere.
+    assert!(
+        page.body
+            .contains(r#"<link rel="stylesheet" href="/static/admin.css">"#)
+    );
+    assert!(!page.body.contains("<script") && !page.body.contains("style="));
+    let css = send(
+        &app,
+        request("GET", "/static/admin.css")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(css.status, StatusCode::OK);
+    assert_eq!(css.headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
+    assert!(!css.body.contains("url(") && !css.body.contains("@import"));
+    assert_security_headers(&css);
 
     let root = send(&app, request("GET", "/").body(Body::empty()).unwrap()).await;
     assert_eq!(root.status, StatusCode::SEE_OTHER);
@@ -799,7 +824,9 @@ async fn admin_forms_manage_devices_and_sessions_and_escape_labels() {
     assert!(
         overview
             .body
-            .contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;quotes&quot;")
+            .contains("&#60;script&#62;alert(&#39;x&#39;)&#60;/script&#62; &#38; &#34;quotes&#34;"),
+        "{}",
+        overview.body
     );
     assert!(overview.body.contains("active (this browser)"));
 

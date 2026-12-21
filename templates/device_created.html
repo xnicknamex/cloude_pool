@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card narrow">
+<h1>Device credential created</h1>
+<p>Device <strong>{{ label }}</strong> ({{ capability }}). Use these with a WebDAV client.
+The app password is shown <strong>only now</strong>; it cannot be retrieved later.</p>
+<dl class="secret">
+<dt>Username</dt><dd><code>{{ username }}</code></dd>
+<dt>App password</dt><dd><code>{{ password }}</code></dd>
+</dl>
+<p><a href="/admin/">Done</a></p>
+</section>
+{% endblock %}

@@ -1,5 +1,54 @@
 # Verification record
 
+## Admin pages from templates, one stylesheet (issue #4, 2026-12-21)
+
+**Scope.** The owner chose option 2 of issue #4: server-rendered pages
+from compile-time templates, one embedded stylesheet, no scripts. The
+existing pages (sign-in, overview, device created, messages) are ported;
+no behavior changes besides the look. Dependency: askama 0.16.1 (default
+features off), with askama_macros, askama_derive, askama_parser, winnow,
+and rustc-hash new in the lock. No migration.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/html.rs`: `render(status, template)`; `GET /static/admin.css`
+  from `static/admin.css` (`include_str!`). The hand-written `escape`,
+  `page`, `button`, and `csrf_field` are gone, with `escape`'s unit test.
+- `src/http/admin.rs`, `templates/`: one template per page; a macro for
+  the one-button forms.
+- `src/http/mod.rs`: CSP `style-src 'self'`; the stylesheet route is public.
+- ADR 0010 section 7, `docs/rust-implementation.md`, `docs/architecture.md`,
+  `docs/handoff.md`: the decision and the crate.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **404 passed, 0 failed, 33 ignored** (before: 405; `escape`'s unit test removed) |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Tests:** `tests/http.rs` checks the CSP (`style-src 'self'`, no script
+source, no `unsafe`), the stylesheet's type, headers, and that it loads
+nothing (`url(`, `@import`), that the sign-in page links it and has no
+script or inline style, and the escaped hostile device label (askama
+writes numeric entities: `&#60;script&#62;`).
+
+**Mutation check.** 4 mutants: the label rendered `|safe`, no
+`style-src`, a `script-src` added, the stylesheet not linked. **All
+killed.**
+
+**Visual check.** The sign-in and overview pages, rendered by the tests,
+were screenshotted with headless Chrome (light scheme). The dark scheme,
+narrow screens, and other browsers were not looked at.
+
+**Not run:** CI, Windows, and the rclone mount tests.
+
 ## Small fixes after the code audit (2026-12-21)
 
 **Scope.** Step 4 of the plan after the code audit: findings 6, 11, 16,

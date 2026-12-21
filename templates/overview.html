@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<span class="who">Signed in as <strong>{{ owner }}</strong></span>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<p class="note">The full administration interface arrives in a later milestone.</p>
+
+<section class="card">
+<h2>Mount devices</h2>
+<table>
+<thead><tr><th>Id</th><th>Label</th><th>Access</th><th>Created</th><th>Expires</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{% for d in devices %}
+<tr><td>{{ d.id }}</td><td>{{ d.label }}</td><td>{{ d.access }}</td><td>{{ d.created }}</td><td>{{ d.expires }}</td><td>{{ d.last_used }}</td><td>{{ d.status }}</td>
+<td>{% if d.active %}{% call m::button(d.revoke, "Revoke", csrf, "danger") %}{% endcall %}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<h3>New device credential</h3>
+<form method="post" action="/admin/devices">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Label <input name="label" maxlength="64" required></label></p>
+<p><label><input type="radio" name="capability" value="read-only" checked> Read-only</label>
+<label><input type="radio" name="capability" value="read-write"> Read-write</label></p>
+<p><label>Expires after <input name="expires_days" inputmode="numeric" size="5"> days (empty: never)</label></p>
+<p><button type="submit">Create</button></p>
+</form>
+{% call m::button("/admin/devices/revoke-all", "Revoke all devices", csrf, "danger") %}{% endcall %}
+</section>
+
+<section class="card">
+<h2>Browser sessions</h2>
+<table>
+<thead><tr><th>Id</th><th>Signed in</th><th>Last seen</th><th>Ends at the latest</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{% for s in sessions %}
+<tr><td>{{ s.id }}</td><td>{{ s.created }}</td><td>{{ s.last_seen }}</td><td>{{ s.ends }}</td><td>{{ s.status }}</td>
+<td>{% if s.active %}{% call m::button(s.revoke, "End", csrf, "danger") %}{% endcall %}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% call m::button("/admin/sessions/revoke-others", "End all other sessions", csrf, "danger") %}{% endcall %}
+</section>
+{% endblock %}

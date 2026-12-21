@@ -101,11 +101,12 @@ cloude_pool/
       server.rs                  # EXISTS: bounded TLS accept loop, deadlines, drain
       tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
       admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
-      html.rs                    # EXISTS: escaping, page shell
+      html.rs                    # EXISTS: renders askama templates; serves the stylesheet (issue #4)
       dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
         failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
-  web/                           # FUTURE: embedded templates/static assets
+  templates/                     # EXISTS (issue #4): askama page templates, compiled into the binary
+  static/                        # EXISTS (issue #4): admin.css, embedded with include_str!
   migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set

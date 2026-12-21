@@ -46,8 +46,8 @@ const FORM_LIMIT: usize = 16 * 1024;
 /// Browser routes answer within this time or fail.
 const BROWSER_DEADLINE: Duration = Duration::from_secs(30);
 
-const CONTENT_SECURITY_POLICY: &str =
-    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -75,7 +75,8 @@ pub fn router(
     };
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
-        .route("/login", get(admin::login_page).post(admin::login));
+        .route("/login", get(admin::login_page).post(admin::login))
+        .route("/static/admin.css", get(html::stylesheet));
     let owner = Router::new()
         .route("/admin", get(|| async { see_other("/admin/") }))
         .route("/admin/", get(admin::overview))

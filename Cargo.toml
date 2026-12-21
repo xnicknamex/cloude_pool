@@ -39,6 +39,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 
 # A synthetic deployment that runs the real `cli::run` entry point as a
 # child process per case; it has its own `main` (tests/plugin_startup.rs).

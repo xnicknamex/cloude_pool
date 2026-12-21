@@ -1,0 +1,45 @@
+/* The admin pages' only stylesheet, served from /static/admin.css. No
+   external resources: the CSP allows styles from this origin only. */
+:root {
+  --bg: #f6f7f9; --fg: #1d2129; --muted: #5b6372; --card: #fff;
+  --line: #dde1e7; --accent: #2457c5; --danger: #b42318;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14161a; --fg: #e6e8ec; --muted: #9aa3b2; --card: #1c1f25;
+          --line: #2e333c; --accent: #7aa2ff; --danger: #ff7b6e; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 1rem; padding: .75rem 1.5rem;
+         background: var(--card); border-bottom: 1px solid var(--line); }
+header .brand { font-weight: 600; color: var(--fg); text-decoration: none; margin-right: auto; }
+.who { color: var(--muted); }
+main { max-width: 72rem; margin: 0 auto; padding: 1.5rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+        padding: 1rem 1.5rem; margin-bottom: 1.5rem; overflow-x: auto; }
+.narrow { max-width: 32rem; margin: 2rem auto; }
+h1, h2, h3 { line-height: 1.2; }
+h1 { font-size: 1.5rem; } h2 { font-size: 1.25rem; } h3 { font-size: 1.05rem; margin-top: 1.5rem; }
+a { color: var(--accent); }
+.note { color: var(--muted); }
+.alert { padding: .5rem .75rem; border-left: 3px solid var(--danger); font-weight: 600; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--line);
+         vertical-align: middle; }
+th { color: var(--muted); font-weight: 600; font-size: .85rem; }
+td { overflow-wrap: anywhere; }
+input:not([type=radio]) { font: inherit; padding: .35rem .5rem; border: 1px solid var(--line);
+        border-radius: 4px; background: var(--bg); color: var(--fg); }
+button { font: inherit; padding: .35rem .9rem; border-radius: 4px; cursor: pointer;
+         border: 1px solid var(--accent); background: var(--accent); color: var(--card); }
+button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+form.inline { display: inline; margin: 0; }
+.secret { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
+.secret dd { margin: 0; }
+code { font-size: .95rem; overflow-wrap: anywhere; }
+.narrow label { display: block; }
+.narrow input:not([type=radio]) { display: block; width: 100%; margin-top: .25rem; }
+.card > form.inline { display: inline-block; margin-top: .5rem; }
