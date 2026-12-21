@@ -947,6 +947,29 @@ copies are verified before they count toward a complete mirror again.
   separate from owner sessions and device credentials. Device credentials
   never reach account administration.
 
+**As implemented (M4-3, issue #7, 2026-12-21).** `src/http/accounts.rs`
+with `templates/hosts.html`, `host.html`, and `account_form.html`:
+- `/admin/hosts` lists hosts and the plugins of the build (id, version,
+  default failure domain, enabled in this run); a new host's failure
+  domain is prefilled with the first enabled plugin's hint.
+- A host's page lists its accounts: plugin id and version (or "not in
+  this build" / "disabled in this run"), storage identity, provider
+  account, layout, lifecycle, availability in this run (opened, the
+  `AccountUnavailable` reason, "no data until its provider account is
+  confirmed", "takes effect after restart", or no data key yet), and
+  the last capacity check. M6 health does not exist yet.
+- `/admin/hosts/{id}/add/{plugin}` renders the plugin's fields (text,
+  integer, bool and choice as selects, local path); the values go through
+  `Registry::add_account`: the plugin's `validate`, then one transaction.
+  Localdisk accounts keep `add_localdisk_account`'s root checks. A
+  refused form comes back with the values and an error at each field.
+- Enable and disable are the lifecycle changes offered, also for
+  accounts of missing plugins.
+- "Check account" works only on an account opened in this run: it
+  records the backend's quota and capabilities in the capacity ledger
+  and, where the plugin needs one, confirms the provider account. Both
+  take effect at once; nothing else on these pages reaches storage.
+
 ## 16. Security and trust
 
 Build-time plugins are **trusted code**, not sandboxed extensions:

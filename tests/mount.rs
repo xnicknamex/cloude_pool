@@ -326,7 +326,19 @@ async fn open_app(t: &TestPool) -> (Auth, Router) {
         LoginLimits::default(),
         Arc::new(SystemClock::new()) as Arc<dyn Clock>,
     );
-    (auth.clone(), router(auth, wall, limiter, Some(dav)))
+    (
+        auth.clone(),
+        router(
+            auth,
+            wall,
+            limiter,
+            cloude_pool::http::AccountAdmin::new(
+                &t.store,
+                cloude_pool::plugins::PluginSet::builtin(),
+            ),
+            Some(dav),
+        ),
+    )
 }
 
 // ------------------------------------------------------------------ mount

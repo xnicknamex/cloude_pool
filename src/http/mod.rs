@@ -11,6 +11,7 @@
 //!
 //! Every response carries the security headers in [`security_headers`].
 
+mod accounts;
 mod admin;
 pub mod dav;
 mod files;
@@ -35,6 +36,7 @@ use axum::routing::{any, get, post};
 use crate::auth::Auth;
 use crate::clock::WallClock;
 
+pub use accounts::AccountAdmin;
 pub use guard::CSRF_HEADER;
 pub use limit::{ClientAddr, LoginLimiter, LoginLimits};
 
@@ -56,6 +58,7 @@ pub(crate) struct AppState {
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
     dav: Option<Arc<dav::Dav>>,
+    accounts: AccountAdmin,
 }
 
 /// The complete application: every route, guard, and response header.
@@ -66,6 +69,7 @@ pub fn router(
     auth: Auth,
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
+    accounts: AccountAdmin,
     dav: Option<dav::Dav>,
 ) -> Router {
     let state = AppState {
@@ -73,6 +77,7 @@ pub fn router(
         clock,
         limiter,
         dav: dav.map(Arc::new),
+        accounts,
     };
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
@@ -96,6 +101,17 @@ pub fn router(
         .route("/admin/files-do/rename", post(files::rename))
         .route("/admin/files-do/move", post(files::move_entry))
         .route("/admin/files-do/delete", post(files::delete))
+        .route(
+            "/admin/hosts",
+            get(accounts::hosts).post(accounts::create_host),
+        )
+        .route("/admin/hosts/{id}", get(accounts::host))
+        .route(
+            "/admin/hosts/{id}/add/{plugin}",
+            get(accounts::new_account).post(accounts::add_account),
+        )
+        .route("/admin/accounts/{id}/check", post(accounts::check))
+        .route("/admin/accounts/{id}/{action}", post(accounts::set_enabled))
         .route("/admin/{*rest}", any(not_found))
         .route("/logout", post(admin::logout))
         .route("/api", any(not_found))

@@ -523,7 +523,8 @@ async fn serve_store(
         Arc::new(crate::clock::SystemClock::new()),
     );
     let cleanup = dav.as_ref().map(crate::http::dav::Dav::cleanup);
-    let app = crate::http::router(auth, clock, limiter, dav);
+    let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
+    let app = crate::http::router(auth, clock, limiter, accounts, dav);
     let server = crate::http::server::serve(
         listener,
         loaded.config,

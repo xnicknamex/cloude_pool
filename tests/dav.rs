@@ -275,7 +275,13 @@ async fn serve(
     let dav = Dav::new(&t.store, pool, Arc::clone(&wall), options);
     let cleanup = Cleanup(tokio::spawn(dav.cleanup()));
     let limiter = LoginLimiter::new(LoginLimits::default(), Arc::clone(clock) as Arc<dyn Clock>);
-    let router = router(auth.clone(), wall, limiter, Some(dav));
+    let router = router(
+        auth.clone(),
+        wall,
+        limiter,
+        cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
+        Some(dav),
+    );
     (auth, router, faults, cleanup)
 }
 
@@ -1705,7 +1711,13 @@ async fn without_a_data_key_dav_answers_501() {
         .await
         .unwrap();
     let limiter = LoginLimiter::new(LoginLimits::default(), clock as Arc<dyn Clock>);
-    let app = router(auth, wall, limiter, None);
+    let app = router(
+        auth,
+        wall,
+        limiter,
+        cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
+        None,
+    );
     let reply = app
         .oneshot(
             request("GET", "/dav/")

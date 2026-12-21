@@ -1,5 +1,68 @@
 # Verification record
 
+## M4-3: host and account administration (issue #7, 2026-12-21)
+
+**Scope.** Host and account pages built from the compiled plugins'
+descriptors (ADR 0012 section 15, "As implemented (M4-3)"): create hosts,
+add accounts of any enabled plugin after its `validate`, enable and
+disable, and the explicit "check account". No migration, no new
+dependency. `add-local-account` stays as a CLI.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/accounts.rs` (new), `templates/hosts.html`, `host.html`,
+  `account_form.html`; routes in `src/http/mod.rs`; `router` takes an
+  `AccountAdmin` (registry, capacity ledger, plugins); `serve` passes it.
+- `Registry::add_account`: the plugin's `validate`, then one transaction;
+  localdisk keeps `add_localdisk_account`'s root checks.
+- `Pool::backends`, `PluginSet: Clone`.
+- Test plugins `test.form` (every field kind) and `test.quiet` (counts
+  every call) in `tests/common/plugin.rs`.
+
+**Gate (issue #7):**
+- *Installing a plugin creates no account and sends no traffic:*
+  `installing_a_plugin_creates_no_account_and_sends_no_traffic` (the
+  pages list the plugin and render its form; no account exists and the
+  plugin's `validate` and `open` were never called).
+- *A test plugin's fields render and validate without core changes:*
+  `a_test_plugins_fields_render_and_validate_without_core_changes`
+  (inputs per kind, help, required, "fixed once the account exists";
+  every bad value reported at its field, values kept and escaped; storage
+  and label conflicts; after a restart opened, checked, capacity shown).
+- *Device credentials never reach these pages:* the eight new routes in
+  `device_credentials_never_administer`, alone and with a session cookie.
+- Also: localdisk accounts from the form keep root and state-directory
+  protection; accounts of missing or disabled plugins stay listed with
+  their reason, can be disabled and enabled, cannot be checked; a check
+  confirms a provider account (refused while the provider reports none);
+  without a data key accounts are added but not opened.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **419 passed, 0 failed, 33 ignored**, three runs (before: 412) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 11 mutants, all **killed**: an unopened account shown
+opened, unconfirmed ignored, a check that skips the confirmation or does
+not record capacity, "check" offered for unopened accounts, field errors
+dropped, values not kept, the localdisk path bypassed, the location note
+dropped; a disabled plugin still usable and a valid choice not kept on a
+refused form were killed after adding tests for them.
+
+**Visual check.** Hosts, host, and account form pages screenshotted
+with headless Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens (the account table is wide).
+
 ## M4-2: file and version detail, folder summaries (issue #6, 2026-12-21)
 
 **Scope.** A file's page shows its current version, placements per host

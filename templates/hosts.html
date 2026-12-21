@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+{% if hosts.is_empty() %}<p class="note">No hosts yet.</p>{% else %}
+<table>
+<thead><tr><th>Host</th><th>Failure domain</th><th class="num">Accounts</th><th>Created</th></tr></thead>
+<tbody>
+{% for h in hosts %}
+<tr><td><a href="{{ h.href }}">{{ h.label }}</a></td><td>{{ h.failure_domain }}</td><td class="num">{{ h.accounts }}</td><td>{{ h.created }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<h2>New host</h2>
+<form method="post" action="/admin/hosts">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Label <input name="label" required maxlength="64"></label></p>
+<p><label>Failure domain <input name="failure_domain" required maxlength="64" value="{{ hint }}" list="hints"></label></p>
+<datalist id="hints">{% for p in plugins %}<option value="{{ p.hint }}">{{ p.name }}</option>{% endfor %}</datalist>
+<p class="note">Hosts that can fail together share a failure domain. The suggestions are the plugins' defaults.</p>
+<p><button type="submit">Create host</button></p>
+</form>
+</section>
+
+<section class="card">
+<h2>Plugins in this build</h2>
+<table>
+<thead><tr><th>Plugin</th><th>Version</th><th>Name</th><th>Default failure domain</th><th>This run</th></tr></thead>
+<tbody>
+{% for p in plugins %}
+<tr><td>{{ p.id }}</td><td>{{ p.version }}</td><td>{{ p.name }}{% if !p.description.is_empty() %}<br><span class="note">{{ p.description }}</span>{% endif %}</td><td>{{ p.hint }}</td><td{% if !p.enabled %} class="warn"{% endif %}>{% if p.enabled %}enabled{% else %}disabled{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="note">A plugin in the build creates no account and sends no traffic. Accounts are added on a host's page.</p>
+</section>
+{% endblock %}

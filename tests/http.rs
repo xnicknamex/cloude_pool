@@ -66,7 +66,13 @@ async fn app_with(limits: LoginLimits) -> App {
         .await
         .unwrap();
     let limiter = LoginLimiter::new(limits, Arc::clone(&clock) as Arc<dyn Clock>);
-    let router = router(auth.clone(), wall, limiter, None);
+    let router = router(
+        auth.clone(),
+        wall,
+        limiter,
+        cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
+        None,
+    );
     App {
         _t: t,
         clock,
@@ -903,6 +909,14 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/files-do/rename"),
         ("POST", "/admin/files-do/move"),
         ("POST", "/admin/files-do/delete"),
+        ("GET", "/admin/hosts"),
+        ("POST", "/admin/hosts"),
+        ("GET", "/admin/hosts/1"),
+        ("GET", "/admin/hosts/1/add/localdisk"),
+        ("POST", "/admin/hosts/1/add/localdisk"),
+        ("POST", "/admin/accounts/1/enable"),
+        ("POST", "/admin/accounts/1/disable"),
+        ("POST", "/admin/accounts/1/check"),
     ] {
         let reply = send(
             &app,

@@ -496,6 +496,11 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
+    /// The accounts opened for this run, and why the others are not.
+    pub fn backends(&self) -> &BackendSet {
+        &self.backends
+    }
+
     /// Opens the content service, at most once per store, and recovers from
     /// the previous run: clears staging, abandons every version still staged
     /// (no write survives a restart), and deletes the objects of abandoned
