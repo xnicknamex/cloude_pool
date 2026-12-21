@@ -1,5 +1,72 @@
 # Verification record
 
+## M5-1: mirror policy model and effective targets (issue #22, 2026-12-21)
+
+**Scope.** Per-host include/exclude/inherit choices on directories and
+files, effective targets from the root down, the policy generation, and
+writes routed by policy (ADR 0013, owner decisions of #21). Migration
+0010. No backfill, removal, or pages yet (M5-2 to M5-4). No new
+dependency; `Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0010_mirror_policy.sql`: `mirror_choices`,
+  `mirror_settings` (generation, `min_complete_mirrors` 2, `workers` 2);
+  every existing host becomes a root include.
+- `src/namespace/policy.rs` (new): `MirrorChoice`, `mirror_choices`,
+  `set_mirror_choice` (fenced, raises the generation), `mirror_targets`,
+  `mirror_targets_of`, `write_targets`, `mirror_generation`.
+- `NamespaceError::{HostNotFound, NoMirrorTarget}`; a move that takes
+  away a node's last target is refused in its transaction.
+- `Registry::create_host` adds the host as a root include.
+- `/dav` PUT uses the path's targets, COPY the destination parent's;
+  `NoMirrorTarget` is 507.
+- Tests: the schema helpers undo 0010 too; version assertions 9 -> 10.
+
+**Gate (issue #22):**
+- *The section 2 example gives the documented target sets:*
+  `the_documented_example_gives_its_target_sets` (also new-child
+  inheritance, kept exceptions, back to inherit).
+- *A host whose accounts lack their plugin keeps its membership:*
+  `unavailable_accounts_get_no_data_and_their_files_are_not_missing`
+  (without the plugin and with it disabled, the host is still a write
+  target; data goes to the opened accounts only).
+- *Moves between differently-policied directories:*
+  `moves_keep_their_own_choices_and_inherit_the_rest` (own choices kept,
+  last-target move refused with nothing changed, deleted nodes keep their
+  choices).
+- *Unequal host account counts (5/8/13 and an undersized host):*
+  `writes_go_only_to_the_mirror_targets_of_their_path` (13 excluded gets
+  nothing; 5 and 8 complete; the 4-account host cannot take 3+2).
+- Also: `writes_need_a_target_and_choices_are_checked` (no host, missing
+  parent, root exclude, unknown host or path, generation steps),
+  `an_upgraded_pool_keeps_every_host_as_a_target` (version 7 -> 10),
+  `writes_follow_the_mirror_policy_of_their_path` (PUT, COPY, MOVE
+  refused with 507 and nothing created; allowed again after inherit).
+
+**Results:**
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` and the
+  SDK alone: ok.
+- `cargo test --locked --workspace --all-targets`: 430 passed, 0 failed,
+  33 ignored, three runs.
+- `cargo deny --locked --workspace check`: advisories, bans, licenses,
+  sources ok (duplicate-version warnings only, as before).
+- Mutants (each applied alone in a copy, its focused test run): 15 of 15
+  killed: choice order reversed, excludes ignored, the node's own choices
+  skipped, root exclude stored, unknown host accepted, no generation
+  bump, empty targets allowed, new names taking the root's targets, the
+  move check removed or always on, new hosts not targeted, DAV writes to
+  the root's targets, COPY using its own path, migration without root
+  includes.
+
+**Not executed:** CI (Linux, Windows) until pushed; rclone mounts (no
+mount-visible change except 507 for writes with no target, which only a
+library policy change can cause before M5-4); `cargo audit` (no
+dependency change).
+
 ## M4-4: backup settings page and scheduled backups (issue #8, 2026-12-21)
 
 **Scope.** The backup page over the M1b-5 service, a schedule run by the

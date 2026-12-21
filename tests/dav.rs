@@ -21,6 +21,7 @@ use cloude_pool::clock::{Clock, FakeClock, WallClock};
 use cloude_pool::hosts::{Backend, Condition, Faults, FaultyBackend, LocalDiskConfig, Registry};
 use cloude_pool::http::dav::{Dav, DavOptions};
 use cloude_pool::http::{CSRF_HEADER, LoginLimiter, LoginLimits, SESSION_COOKIE, router};
+use cloude_pool::namespace::{Actor, MirrorChoice};
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolKeys, PoolOptions};
@@ -2899,6 +2900,42 @@ async fn browser_listings_are_paginated() {
 
 /// M4-2: a file's page shows its version, placements, and protection; a
 /// folder's page totals its direct children and each file's copies.
+#[tokio::test]
+async fn writes_follow_the_mirror_policy_of_their_path() {
+    let app = App::new().await;
+    let home = Registry::new(&app.t.store).hosts().await.unwrap()[0].id;
+    let ns = &app.t.ns;
+    app.put("/dav/a", b"abc").await;
+    app.mkcol("/dav/x").await;
+    ns.set_mirror_choice(
+        &p("/x"),
+        home,
+        Some(MirrorChoice::Exclude),
+        &Actor::system(),
+    )
+    .await
+    .unwrap();
+
+    // Nowhere to store: refused, and nothing is created.
+    let put = app.put("/dav/x/f", b"abc").await;
+    assert_eq!(put.status, StatusCode::INSUFFICIENT_STORAGE);
+    for method in ["COPY", "MOVE"] {
+        let reply = app.transfer(method, "/dav/a", "/dav/x/a", None).await;
+        assert_eq!(reply.status, StatusCode::INSUFFICIENT_STORAGE, "{method}");
+    }
+    assert!(ns.stat(&p("/x/f")).await.is_err());
+    assert!(ns.stat(&p("/x/a")).await.is_err());
+    assert!(ns.stat(&p("/a")).await.is_ok());
+
+    ns.set_mirror_choice(&p("/x"), home, None, &Actor::system())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.put("/dav/x/f", b"abc").await.status,
+        StatusCode::CREATED
+    );
+}
+
 #[tokio::test]
 async fn browser_pages_show_placements_and_folder_totals() {
     let app = App::new().await;

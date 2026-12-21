@@ -10,6 +10,7 @@
 
 pub mod locks;
 pub mod path;
+mod policy;
 
 use std::fmt;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub use locks::{
 };
 use locks::{Scope, drop_locks_in_subtree, require_unlocked};
 pub use path::{Name, NamespacePath, PathError};
+pub use policy::MirrorChoice;
 
 /// Largest page [`Namespace::list_dir`] returns.
 pub const MAX_LIST_LIMIT: u32 = 1000;
@@ -359,6 +361,11 @@ pub enum NamespaceError {
     NotPermitted(&'static str),
     #[error("change refused: {0}")]
     Fenced(#[from] FenceRejected),
+    #[error("host {0:?} does not exist")]
+    HostNotFound(crate::hosts::HostId),
+    /// The mirror policy names no host for a new version at this path.
+    #[error("{0}: the mirror policy names no host to store it on")]
+    NoMirrorTarget(NamespacePath),
     #[error("the operation would touch more than {limit} nodes")]
     TooManyNodes { limit: usize },
     #[error("random number generator: {0}")]
@@ -758,6 +765,7 @@ impl Namespace {
                     tombstone_subtree(conn, existing, now).await?;
                 }
                 drop_locks_in_subtree(conn, source.id, now).await?;
+                let had_targets = !policy::effective_targets(conn, source.id).await?.is_empty();
                 sqlx::query("UPDATE nodes SET parent_id = ?, name = ?, name_key = ? WHERE id = ?")
                     .bind(dest_parent.id)
                     .bind(to_name.as_str())
@@ -766,6 +774,12 @@ impl Namespace {
                     .execute(&mut *conn)
                     .await
                     .map_err(|e| map_unique_violation(e, to))?;
+                // A move keeps the node's own mirror choices and inherits the
+                // rest from its new parent; one that takes away its last
+                // host is refused (ADR 0013).
+                if had_targets && policy::effective_targets(conn, source.id).await?.is_empty() {
+                    return Err(NamespaceError::NoMirrorTarget(to.clone()));
+                }
                 touch(conn, source_parent, now).await?;
                 if dest_parent.id != source_parent {
                     touch(conn, dest_parent.id, now).await?;

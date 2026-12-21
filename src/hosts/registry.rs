@@ -462,6 +462,19 @@ impl Registry {
                 .bind(now)
                 .fetch_one(&mut *conn)
                 .await?;
+                // A new host is a target of the root, as every host was
+                // before mirror policy (ADR 0013). Excluding it is an
+                // explicit policy change.
+                sqlx::query(
+                    "INSERT INTO mirror_choices (node_id, host_id, choice) \
+                     SELECT id, ?, 'include' FROM nodes WHERE parent_id IS NULL",
+                )
+                .bind(row.id)
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query("UPDATE mirror_settings SET generation = generation + 1")
+                    .execute(&mut *conn)
+                    .await?;
                 Ok(Host::from(row))
             },
         )

@@ -17,7 +17,8 @@ use cloude_pool::hosts::{
     Limit, LocalDiskConfig, ObjectName, Registry,
 };
 use cloude_pool::namespace::{
-    Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, NodePin, VersionState,
+    Actor, CommitPrecondition, FileVersionId, MirrorChoice, MoveMode, NamespaceError, NodePin,
+    VersionState,
 };
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
@@ -271,6 +272,45 @@ fn aborted_cause(error: PoolError) -> (PoolError, Option<CleanupReport>) {
         PoolError::WriteAborted { cause, cleanup, .. } => (*cause, cleanup),
         other => panic!("expected an aborted write, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn writes_go_only_to_the_mirror_targets_of_their_path() {
+    let mut w = World::new().await;
+    let five = w.host("five", 5).await;
+    let eight = w.host("eight", 8).await;
+    let thirteen = w.host("thirteen", 13).await;
+    let four = w.host("four", 4).await;
+    w.open_small().await;
+    let ns = &w.pool.ns;
+    ns.create_dir(&p("/d")).await.unwrap();
+    ns.set_mirror_choice(
+        &p("/d"),
+        thirteen,
+        Some(MirrorChoice::Exclude),
+        &Actor::system(),
+    )
+    .await
+    .unwrap();
+    let targets: Vec<HostId> = ns
+        .write_targets(&p("/d/f"))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(targets, [five, eight, four]);
+
+    let version = w.put_file("/d/f", &targets, &data(MIB, 3)).await;
+    let copies = w.pool().host_copies(version).await.unwrap();
+    let complete: Vec<HostId> = copies
+        .iter()
+        .filter(|c| c.is_complete())
+        .map(|c| c.host)
+        .collect();
+    // Each host places on its own accounts; the four-account host cannot
+    // take a 3+2 stripe and the excluded one gets nothing.
+    assert_eq!(complete, [five, eight], "{copies:?}");
+    assert!(copies.iter().all(|c| c.host != thirteen && c.host != four));
 }
 
 #[tokio::test]

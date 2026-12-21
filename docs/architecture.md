@@ -82,7 +82,7 @@ cloude_pool/
     state.rs                     # EXISTS: exclusive state-directory lock
     domain.rs                    # FUTURE: shared typed IDs/outcomes once needed
     metadata.rs                  # EXISTS: SQLite pools, migrations, snapshots
-    namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor
+    namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor; policy.rs (M5-1): mirror choices, effective targets, policy generation (ADR 0013)
     backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore; runs.rs (M4-4): run record, schedule, daemon handle
     auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
     hosts/                       # EXISTS (M1b-2): registry, localdisk (the built-in plugin since M4-0a), faults; re-exports the SDK contract; providers are external plugins (M8), never modules here
@@ -110,7 +110,7 @@ cloude_pool/
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
   templates/                     # EXISTS (issue #4): askama page templates, compiled into the binary
   static/                        # EXISTS (issue #4): admin.css, embedded with include_str!
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs)
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs), 0010_mirror_policy.sql (mirror_choices, mirror_settings)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set

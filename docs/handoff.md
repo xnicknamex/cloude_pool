@@ -359,16 +359,17 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: GitHub milestone M4
+## 6. Next step: GitHub milestone M5
 
-Planned work is on GitHub: milestone
-[M4 - Plugin registry and admin browser](https://github.com/xnicknamex/cloude_pool/milestone/1).
+Planned work is on GitHub, one milestone per roadmap phase:
+[M5 - Mirror policies and safe admin actions](https://github.com/xnicknamex/cloude_pool/milestone/2),
+then M6-M9. M4 is closed (gate #9 accepted 2026-12-21).
 - Take the lowest-numbered open `slice` issue whose dependencies are
-  closed, and assign it first (section 3). #1-#3 were M4-0b.
-- #4 is an owner decision (how the admin UI is built) that blocks the UI
-  slices #5-#8; ask it before starting them.
-- #9 is the M4 gate; the owner closes it.
-- `gh issue list --milestone "M4 - Plugin registry and admin browser"`
+  closed, and assign it first (section 3).
+- #21 (owner decision, answered 2026-12-21) is recorded in ADR 0013.
+- #26 is the M5 gate; #27-#30 are the gates of M6-M9, whose slice
+  issues are written when each milestone starts. The owner closes gates.
+- `gh issue list --milestone "M5 - Mirror policies and safe admin actions"`
   shows the state.
 
 M4-0a is done (ADR 0012 section 18, "M4-0a as implemented"; `1619d9f`

@@ -54,7 +54,7 @@ pub async fn schema_0007() -> Schema {
 /// Takes a database that holds only localdisk accounts back to version 7, so
 /// tests can fill it through the library first. Checks that the result is
 /// what 0001-0007 produce. A later migration must be undone here too:
-/// 0009 by dropping its table and column.
+/// 0009 and 0010 by dropping their tables and column.
 pub async fn downgrade_to_0007(path: &Path) {
     let before = schema_0007().await;
     let mut accounts = String::new();
@@ -67,7 +67,7 @@ pub async fn downgrade_to_0007(path: &Path) {
         }
     }
     let pool = super::raw_pool(path).await;
-    undo_0009(&pool).await;
+    undo_after_0008(&pool).await;
     run(
         &pool,
         &format!(
@@ -92,11 +92,14 @@ pub async fn downgrade_to_0007(path: &Path) {
     pool.close().await;
 }
 
-/// Takes migration 0009 back out of the schema, keeping its record.
-pub async fn undo_0009(pool: &SqlitePool) {
+/// Takes migrations 0009 and 0010 back out of the schema, keeping their
+/// records.
+pub async fn undo_after_0008(pool: &SqlitePool) {
     run(
         pool,
-        "DROP TABLE backup_runs; ALTER TABLE backup_settings DROP COLUMN schedule_minutes;",
+        "DROP TRIGGER mirror_settings_no_delete; DROP TABLE mirror_settings; \
+         DROP TABLE mirror_choices; \
+         DROP TABLE backup_runs; ALTER TABLE backup_settings DROP COLUMN schedule_minutes;",
     )
     .await
     .unwrap();
