@@ -415,16 +415,27 @@ impl Pool {
     ) -> Result<Vec<EncodedShard>, PoolError> {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(FEED_DEPTH);
         let worker = tokio::task::spawn_blocking(move || {
-            let mut files = Vec::with_capacity(paths.len());
-            for path in &paths {
-                files.push(std::fs::File::create_new(path).map_err(PoolError::Staging)?);
+            let encoded = (|| {
+                let mut files = Vec::with_capacity(paths.len());
+                for path in &paths {
+                    files.push(std::fs::File::create_new(path).map_err(PoolError::Staging)?);
+                }
+                let mut reader = ChannelReader {
+                    rx,
+                    chunk: Vec::new(),
+                    pos: 0,
+                };
+                Ok::<_, PoolError>(encode_stripe(&keys, stripe, &mut reader, &mut files)?)
+            })();
+            // The worker outlives a dropped write, whose body then ends
+            // short: it removes its own files, which may appear after
+            // `Pool::abandon_dropped` looked.
+            if encoded.is_err() {
+                for path in &paths {
+                    let _ = std::fs::remove_file(path);
+                }
             }
-            let mut reader = ChannelReader {
-                rx,
-                chunk: Vec::new(),
-                pos: 0,
-            };
-            Ok::<_, PoolError>(encode_stripe(&keys, stripe, &mut reader, &mut files)?)
+            encoded
         });
         let feed = async move {
             let mut offset = plain.start;

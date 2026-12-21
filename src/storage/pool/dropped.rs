@@ -11,10 +11,11 @@
 //! The cleanup also removes the write's staging files, which are named by
 //! version.
 //!
+//! The blocking encoder of a dropped write removes its own stripe files.
+//!
 //! Not covered, until the next start ([`Pool::open`]): a writer dropped
 //! while its first transaction commits, before the guard knows the
-//! version; and a stripe file that the blocking encoder of a dropped write
-//! creates after the cleanup ran.
+//! version.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

@@ -2329,6 +2329,34 @@ async fn element_names_xml_does_not_allow_are_refused() {
     );
 }
 
+/// What a dropped upload may leave: (abandoned versions, staged versions,
+/// live shard rows of abandoned versions, reservations, staging files).
+async fn leftovers(app: &App) -> (i64, i64, i64, i64, usize) {
+    let raw = raw_pool(&metadata_path(app.t.dir.path())).await;
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM shard_objects s JOIN file_versions v ON v.id = s.version_id \
+         WHERE v.state = 'abandoned' AND s.state IN ('planned', 'stored')",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capacity_reservations")
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+    let staging = std::fs::read_dir(app.t.dir.path().join("staging"))
+        .unwrap()
+        .count();
+    (
+        app.versions_in("abandoned").await,
+        app.versions_in("staged").await,
+        live,
+        reserved,
+        staging,
+    )
+}
+
 /// A client that goes away while the server still uploads its file or its
 /// copy: the handler is dropped with the connection, and what it staged is
 /// abandoned while the server runs, not at the next start.
@@ -2338,7 +2366,6 @@ async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behin
     let bytes = data(2 * STRIPE as u64, 93);
     app.put("/dav/src", &bytes).await;
     let wire = wire::Wire::start_with(&app, stall_limits()).await;
-    let staging = app.t.dir.path().join("staging");
     for (round, method) in [(1, "COPY"), (2, "PUT")] {
         // Transfers wait for a fake clock that does not move yet.
         app.all_faults(|f| f.set_latency(Duration::from_secs(10)));
@@ -2367,29 +2394,23 @@ async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behin
         let _ = conn.await;
         app.all_faults(|f| f.set_latency(Duration::ZERO));
 
+        // The cleanup marks the version abandoned first, then deletes.
+        let mut last = None;
         let done = tokio::time::timeout(Duration::from_secs(20), async {
-            while app.versions_in("abandoned").await < round {
+            loop {
+                let state = leftovers(&app).await;
+                if state == (round, 0, 0, 0, 0) {
+                    break;
+                }
+                last = Some(state);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        assert!(done.await.is_ok(), "{method}: the staged version stayed");
-        assert_eq!(app.versions_in("staged").await, 0, "{method}");
-        let raw = raw_pool(&metadata_path(app.t.dir.path())).await;
-        let live: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM shard_objects s JOIN file_versions v ON v.id = s.version_id \
-             WHERE v.state = 'abandoned' AND s.state IN ('planned', 'stored')",
-        )
-        .fetch_one(&raw)
-        .await
-        .unwrap();
-        let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM capacity_reservations")
-            .fetch_one(&raw)
-            .await
-            .unwrap();
-        raw.close().await;
-        assert_eq!((live, reserved), (0, 0), "{method}");
-        let left: Vec<_> = std::fs::read_dir(&staging).unwrap().collect();
-        assert!(left.is_empty(), "{method}: staging files {left:?}");
+        assert!(
+            done.await.is_ok(),
+            "{method}: (abandoned, staged, live rows, reservations, staging files) \
+             stayed at {last:?}"
+        );
     }
     assert_eq!(app.get("/dav/src").await.body, bytes);
     for path in ["/dav/dst", "/dav/new"] {

@@ -669,10 +669,11 @@ staging stayed until the next start.
   objects, and removes its staging files, named by version. A version that
   was committed meanwhile is left alone, so a client that gives up just
   after the commit keeps its file.
+- A dropped write's blocking encoder, which outlives the request, removes
+  its own stripe files.
 - Still left for the next start: a handler dropped while its first
-  transaction commits, before the guard knows the version; work handed
-  over during shutdown; and a stripe file a dropped write's blocking
-  encoder creates after the cleanup ran.
+  transaction commits, before the guard knows the version; and work
+  handed over during shutdown.
 
 - **Only waiting counts as idle.** `body_idle` counts only time spent
   waiting for the client's data. Time in which the write path does not ask
