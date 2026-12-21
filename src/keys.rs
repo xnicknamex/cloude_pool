@@ -290,7 +290,7 @@ impl Envelope {
                 &tag,
             )
             .map_err(|_| KeyError::WrongRecoveryKey)?;
-        let key = DataKey::from_bytes(*key);
+        let key = DataKey::from_secret(key);
         if key_check(self.pool, self.key_id, &key)? != self.key_check {
             return Err(KeyError::EnvelopeCorrupt("key check"));
         }
@@ -428,9 +428,9 @@ pub(crate) fn read_keyfile(state_dir: &Path) -> Result<(PoolId, KeyId, DataKey),
     pool.copy_from_slice(&contents[8..24]);
     let mut id = [0u8; 4];
     id.copy_from_slice(&contents[24..28]);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&contents[28..60]);
-    let key = DataKey::from_bytes(key);
+    let key = DataKey::from_secret(key);
     Ok((
         PoolId::from_bytes(pool),
         KeyId::new(u32::from_be_bytes(id)),
@@ -511,7 +511,7 @@ impl Keyring {
                     return Err(KeyError::AlreadyInitialized);
                 }
                 let pool = pool_id(conn).await?;
-                let key = DataKey::from_bytes(*random::<32>()?);
+                let key = DataKey::from_secret(random::<32>()?);
                 let recovery = RecoveryKey::generate()?;
                 let envelope = Envelope::seal(pool, FIRST_KEY_ID, &key, &recovery)?;
                 sqlx::query(

@@ -472,6 +472,7 @@ impl Pool {
         let Some(backend) = self.backends.get(upload.account) else {
             return Ok(Outcome::Absent(None));
         };
+        let mut last_cause = None;
         for _ in 0..PUT_ATTEMPTS {
             let mut file = tokio::fs::File::open(&upload.path)
                 .await
@@ -495,11 +496,13 @@ impl Pool {
                 // cannot find never appears, so the attempt stored nothing
                 // and another is safe. Listing consistency (G5) says nothing
                 // about this.
-                Err(BackendError::NotFound) if backend.capabilities().settled_put_absence => {}
+                Err(BackendError::NotFound) if backend.capabilities().settled_put_absence => {
+                    last_cause = Some(cause);
+                }
                 _ => return Ok(Outcome::Unknown(Some(cause))),
             }
         }
-        Ok(Outcome::Absent(None))
+        Ok(Outcome::Absent(last_cause))
     }
 
     /// Downloads an object that a reconciled put left behind and checks that

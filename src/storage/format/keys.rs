@@ -35,6 +35,13 @@ impl DataKey {
         Self(Zeroizing::new(bytes))
     }
 
+    /// From a key already held in wiped memory, without a plain copy in
+    /// between. A move may still leave bytes on the stack; zeroize cannot
+    /// prevent that.
+    pub fn from_secret(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
+    }
+
     /// The raw key, for wrapping and the key file only.
     pub(crate) fn expose(&self) -> &[u8; 32] {
         &self.0

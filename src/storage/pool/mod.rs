@@ -18,10 +18,11 @@
 //!
 //! **Read:** [`Pool::read`] serves any committed version (current or
 //! retained) by plaintext range. Each stripe needs any k distinct stored
-//! indexes, from any hosts (every host stores identical objects). Shards are
-//! fetched into staging, decoded in bounded chunks, and only authenticated
-//! plaintext reaches the sink. A shard that fails its checks is set aside
-//! and another index or copy is tried.
+//! indexes, from any hosts (every host stores identical objects). Only the
+//! rows a window needs are fetched, with ranged gets into memory; they are
+//! decoded in bounded chunks, and only authenticated plaintext reaches the
+//! sink. A shard that fails its checks is set aside and another index or
+//! copy is tried; only then are whole objects downloaded to staging.
 
 mod copy;
 mod dropped;

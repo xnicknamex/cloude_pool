@@ -207,9 +207,13 @@ impl Pool {
                     });
                 }
                 let identity = rows::identity(conn, pool_id, version, v.size_bytes).await?;
-                let shards = match identity {
-                    Some(_) => rows::stored_shards(conn, version).await?,
-                    None => Vec::new(),
+                let shards = match &identity {
+                    Some(identity) if !range.is_empty() => {
+                        let first = identity.stripe_of_offset(range.start)?;
+                        let last = identity.stripe_of_offset(range.end - 1)?;
+                        rows::stored_shards(conn, version, first..=last).await?
+                    }
+                    _ => Vec::new(),
                 };
                 Ok((identity, shards))
             },

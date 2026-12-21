@@ -178,6 +178,9 @@ pub struct ListPage {
 
 /// Normalized backend outcomes. New variants may be added in a minor
 /// version; their classification lives in the methods below.
+///
+/// The server logs these errors as text. Their strings must carry no
+/// secret, response body, or signed URL (ADR 0012 section 6).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BackendError {

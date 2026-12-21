@@ -1,9 +1,12 @@
 # Rust implementation plan and integration gates
 
-Language status: **Rust accepted by the owner; M1a, M1b, M2, and M3-1 to M3-4 implemented (full checks on Linux; the test suite also on Windows)**
-(selected toolchain and crates are recorded in ADR 0003 and ADR 0004).
+Language status: **Rust accepted by the owner; M1a, M1b, M2, M3 (gate accepted
+2026-12-10), M4-0a, and M4-0b implemented (full checks on Linux; the test suite
+also on Windows)** (selected toolchain and crates are recorded in ADR 0003 and
+ADR 0004).
 Hoster plugins: build-time Rust crates per ADR 0012 (owner decisions
-2026-12-09; detailed design proposed, not implemented).
+2026-12-09 and 2026-12-10); the SDK, `PluginSet`, and the generic account
+registry exist, external plugins and the deployment crate do not.
 Basis: the supplied `cloudpool_rust_assessment.md` (research dated 2026-12-07),
 the v2 plan, and the explicit Rust selection. This document turns that assessment
 into implementation tasks; it is not a new source-code audit or a resolved build.

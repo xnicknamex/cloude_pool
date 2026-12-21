@@ -1,5 +1,59 @@
 # Verification record
 
+## Small fixes after the code audit (2026-12-21)
+
+**Scope.** Step 4 of the plan after the code audit: findings 6, 11, 16,
+17, 18, and 20. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **6, `src/storage/pool/{read,rows}.rs`:** a read loads only the shard
+  rows of the stripes its range covers. SQLite still walks the version's
+  primary-key entries (`host_id` precedes `stripe`); marked `shortcut:`
+  with the index to add if large files read slowly.
+- **11, `src/hosts/localdisk.rs`:** a listing's cursor comes from the
+  page's last name, so a page whose objects were all deleted meanwhile no
+  longer ends the listing.
+- **18, `src/storage/pool/write.rs`:** a shard absent after every attempt
+  keeps the last attempt's error instead of none.
+- **20, `src/keys.rs`, `src/storage/format/keys.rs`:** the key read from
+  the key file, opened from an envelope, or generated reaches `DataKey`
+  through `Zeroizing` (`DataKey::from_secret`), without a plain copy. A
+  move can still leave bytes on the stack.
+- **16:** outdated text in `src/storage/pool/mod.rs`,
+  `docs/architecture.md`, `docs/rust-implementation.md`, and a misplaced
+  doc comment in `src/hosts/faulty.rs`.
+- **17:** paths in logged namespace and pool errors are kept on purpose,
+  as the owner's own names; `tests/log_sites.rs` says so, and
+  `BackendError` repeats the ADR 0012 rule that plugin error texts carry
+  no secret.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **405 passed, 0 failed, 33 ignored**, twice (before: 404) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:** `a_page_emptied_during_the_listing_keeps_its_cursor`
+(localdisk, with a test hook that deletes the page's objects after the
+directory read); `an_unfound_ambiguous_upload_is_retried_only_under_settled_absence`
+now also fails every attempt and checks the kept cause.
+
+**Mutation check.** 4 mutants: stripe range one short, stripe range
+starting late, cursor from the remaining objects, cause dropped. **All
+killed.**
+
+**Not run:** CI, Windows, and the rclone mount tests. That a read loads
+fewer rows, and that keys are wiped, have no test: one is a cost, the
+other not observable from a test.
+
 ## WebDAV: revoked downloads, ETag conditions, lock loading, namespaces (2026-12-21)
 
 **Scope.** Step 3 of the plan after the code audit: findings 13, 15, and

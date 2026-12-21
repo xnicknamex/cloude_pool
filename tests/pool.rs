@@ -871,6 +871,20 @@ async fn an_unfound_ambiguous_upload_is_retried_only_under_settled_absence() {
         .unwrap();
     assert!(staged.failures.is_empty(), "{:?}", staged.failures);
     assert!(staged.hosts[0].is_complete());
+
+    // Every attempt fails so: absent, and the last attempt's cause is kept.
+    w.faults[&account].fail_puts_before_store(2);
+    let (cause, cleanup) = aborted_cause(w.write(&[host], &data(MIB, 22)).await.unwrap_err());
+    let PoolError::NoCompleteHost { failures, .. } = cause else {
+        panic!("{cause:?}")
+    };
+    assert!(
+        failures.iter().any(|f| f.account == account
+            && f.state == ShardState::Absent
+            && matches!(f.error, Some(BackendError::UnknownOutcome))),
+        "{failures:?}"
+    );
+    assert_eq!(cleanup.unwrap().remaining, 0);
 }
 
 /// G2: `AlreadyExists` is not "nothing stored". A put that stored its
