@@ -107,8 +107,10 @@ pub async fn restore(
     }
 
     // 1. Data keys from the envelopes the recovery key opens.
-    let mut unreadable_sources = Vec::new();
-    let mut found_envelope = false;
+    let mut unreadable_sources: Vec<(usize, String)> = Vec::new();
+    // Envelopes that were read, and those that could not be.
+    let mut read_envelope = false;
+    let mut unreadable_envelopes: Vec<(usize, String)> = Vec::new();
     let mut pool: Option<PoolId> = None;
     let mut keys: BTreeMap<u32, DataKey> = BTreeMap::new();
     for (i, source) in sources.iter().enumerate() {
@@ -123,13 +125,18 @@ pub async fn restore(
             if object.len != ENVELOPE_LEN as u64 {
                 continue;
             }
-            found_envelope = true;
-            let Ok(bytes) = read_small(source.as_ref(), &object.name, object.len).await else {
-                continue;
+            let envelope = match read_small(source.as_ref(), &object.name, object.len).await {
+                Ok(bytes) => Envelope::from_bytes(&bytes).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
             };
-            let Ok(envelope) = Envelope::from_bytes(&bytes) else {
-                continue;
+            let envelope = match envelope {
+                Ok(envelope) => envelope,
+                Err(reason) => {
+                    unreadable_envelopes.push((i, format!("{}: {reason}", object.name.as_str())));
+                    continue;
+                }
             };
+            read_envelope = true;
             if let Ok(key) = envelope.open(recovery) {
                 if pool.is_some_and(|p| p != envelope.pool) {
                     return Err(BackupError::AmbiguousPool);
@@ -140,8 +147,11 @@ pub async fn restore(
         }
     }
     let Some(pool) = pool else {
-        return Err(if found_envelope {
+        // A wrong key is reported only if it was tried on an envelope.
+        return Err(if read_envelope {
             KeyError::WrongRecoveryKey.into()
+        } else if !unreadable_envelopes.is_empty() {
+            BackupError::EnvelopesUnreadable(unreadable_envelopes)
         } else {
             BackupError::NoBackupFound
         });
@@ -159,7 +169,10 @@ pub async fn restore(
         let objects = match list_all(source.as_ref(), &prefix).await {
             Ok(objects) => objects,
             Err(e) => {
-                unreadable_sources.push((i, e.to_string()));
+                // Once per source, if step 1 could not list it either.
+                if !unreadable_sources.iter().any(|(j, _)| *j == i) {
+                    unreadable_sources.push((i, e.to_string()));
+                }
                 continue;
             }
         };
@@ -243,7 +256,7 @@ pub async fn restore(
             .execute(&mut *conn)
             .await?;
             // The snapshot recorded its own checkpoint as still being written.
-            sqlx::query(
+            let completed = sqlx::query(
                 "UPDATE checkpoints SET state = 'complete', plaintext_len = ?, \
                  stripe_count = ? WHERE seq = ? AND state = 'writing'",
             )
@@ -251,7 +264,24 @@ pub async fn restore(
             .bind(to_i64(identity.stripe_count())?)
             .bind(to_i64(seq)?)
             .execute(&mut *conn)
-            .await?;
+            .await?
+            .rows_affected();
+            // Its copies were recorded after the snapshot. The destinations
+            // configured in the snapshot are where it was written; recorded
+            // as `planned` (may exist), so that retention deletes its parts
+            // there once it is retired.
+            if completed == 1 {
+                sqlx::query(
+                    "INSERT INTO checkpoint_copies (seq, account_id, local_dir, state) \
+                     SELECT ?1, NULL, local_dir, 'planned' FROM backup_settings \
+                     WHERE local_dir IS NOT NULL \
+                     UNION ALL \
+                     SELECT ?1, account_id, NULL, 'planned' FROM backup_accounts",
+                )
+                .bind(to_i64(seq)?)
+                .execute(&mut *conn)
+                .await?;
+            }
             Ok::<_, BackupError>(())
         },
     )

@@ -84,6 +84,9 @@ settings page is M4; there is a library API now).
 - **Recovery and cleanup:**
   - At `Backups::open` (once per store), staging is cleared and `writing`
     checkpoints, from a crash or a dropped future, become `failed`.
+  - A backup that fails on this side (snapshot, staging, metadata) marks
+    its checkpoint `failed` and cleans up at once, before it returns the
+    error (2026-12-21); the next open repeats what that could not do.
   - Every copy of a failed or retired checkpoint that is not `absent` has
     its named parts deleted. Unreachable destinations stay counted as
     `remaining` and are retried at the next open or backup.
@@ -105,7 +108,12 @@ needed to reach the sources.
 2. **Open envelopes.** List `cpe-` at every source (paginated) and open each
    envelope with the recovery key.
    - No envelope at all: `NoBackupFound`.
-   - Envelopes exist but none opens: `WrongRecoveryKey`.
+   - Envelopes were read but none opens: `WrongRecoveryKey`.
+   - Envelopes exist but none could be read (2026-12-21):
+     `EnvelopesUnreadable`, naming the sources and the reasons. The
+     recovery key was not tried, so it may be right.
+   - A source that cannot be listed is reported once in
+     `unreadable_sources`.
    - Envelopes of two pools open: `AmbiguousPool`.
 3. **Collect parts.** List the pool's `cpb-` parts at every source and group
    them by (seq, salt prefix, stripe), so copies of one part at different
@@ -128,7 +136,11 @@ needed to reach the sources.
    - A `restores` row stores the time, the checkpoint, and the highest seq
      seen, so new checkpoints never reuse a seq.
    - The restored checkpoint, still `writing` inside its own snapshot, is
-     marked `complete`.
+     marked `complete`. Its copies were recorded after the snapshot, so
+     the destinations configured in the snapshot are recorded for it as
+     `planned` (may exist; 2026-12-21). Retention then deletes its parts
+     there once it is retired. A destination changed in the moment
+     between reading the settings and taking the snapshot is missed.
    - M2 binds sessions and device credentials to the latest restore, so a
      restored database never revives credentials (ADR 0001).
 

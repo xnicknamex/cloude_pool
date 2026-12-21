@@ -1,5 +1,59 @@
 # Verification record
 
+## Backup fixes; a flaky test of the previous step (2026-12-21)
+
+**Scope.** Step 2 of the plan after the code audit: findings 7, 8, and 9.
+No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/backup/restore.rs`:** the restored checkpoint gets copy rows
+  (`planned`) for the destinations configured in its snapshot, so
+  retention deletes its parts. Before, they stayed forever (reproduced in
+  the audit). Envelopes that cannot be read give `EnvelopesUnreadable`
+  instead of `WrongRecoveryKey`. A source that cannot be listed is
+  reported once, not twice.
+- **`src/backup/mod.rs`:** a backup that fails on this side marks its
+  checkpoint `failed` and deletes what it uploaded at once, instead of
+  leaving it `writing` until the next open.
+- **`src/storage/pool/write.rs`:** the blocking encoder of a dropped write
+  removes its own stripe files when it fails.
+
+**The flaky test.** `on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+(previous entry) failed 2 of 10 runs. It waited for the version to be
+abandoned, but the cleanup deletes the objects after that: the failing
+runs saw 6 live shard rows and 5 reservations. It now waits up to 20 s
+for the whole end state. The race of the encoder's late stripe files was
+also real; the encoder change above removes it. After both: 30 of 30
+runs passed.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **398 passed, 0 failed, 33 ignored**, twice (before: 395) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests (`tests/backup.rs`):** a backup whose second part cannot be
+staged fails at once and leaves no part at either destination, and the
+next one works; a restored checkpoint is retired by the next backup and
+its parts are deleted at the local directory and the account; corrupt
+reads with the right recovery key give `EnvelopesUnreadable`; an
+unavailable second source is reported once.
+
+**Mutation check.** 5 mutants: the failed backup is not marked, or not
+cleaned up; restore records no copies; unreadable envelopes are reported
+as a wrong key; a source is named twice. **All killed.** The encoder
+change has no test of its own: the late file appears only in a race.
+
+**Not run:** CI, Windows, and the rclone mount tests.
+
 ## Dropped uploads and write slots (2026-12-21)
 
 **Scope.** Step 1 of the plan after the code audit: findings 2 and 4.
