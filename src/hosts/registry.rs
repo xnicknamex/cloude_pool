@@ -583,6 +583,36 @@ impl Registry {
         .await
     }
 
+    /// Adds an account of any plugin from the values the owner entered,
+    /// checked by the plugin's `validate` (no network). Localdisk accounts
+    /// go through [`Self::add_localdisk_account`], which also protects
+    /// their roots; every other plugin through [`Self::add_plugin_account`].
+    pub async fn add_account(
+        &self,
+        host: HostId,
+        label: &str,
+        plugin: &dyn BackendPlugin,
+        config: &AccountConfig,
+    ) -> Result<Account, RegistryError> {
+        if plugin.info().id != LOCALDISK.info().id {
+            return self.add_plugin_account(host, label, plugin, config).await;
+        }
+        label_key(label)?;
+        let valid = plugin
+            .validate(config)
+            .map_err(RegistryError::InvalidConfiguration)?;
+        let setting = |key: &'static str| {
+            valid.settings.get_u64(key).map_err(|e| {
+                RegistryError::InvalidConfiguration(vec![FieldError::new(key, e.to_string())])
+            })
+        };
+        let mut disk = LocalDiskConfig::new(&valid.storage_identity);
+        disk.quota_bytes = setting("quota_bytes")?;
+        disk.max_objects = setting("max_objects")?;
+        disk.max_object_bytes = setting("max_object_bytes")?;
+        self.add_localdisk_account(host, label, disk).await
+    }
+
     /// Adds an account of a plugin outside the core, with the plugin's
     /// current layout. It is opened at the next start (ADR 0012 section 12).
     /// Localdisk accounts have [`Self::add_localdisk_account`], which also

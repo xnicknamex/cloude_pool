@@ -10,7 +10,7 @@
 
 mod body;
 mod failed;
-mod href;
+pub(crate) mod href;
 mod ifheader;
 mod xml;
 
@@ -287,6 +287,20 @@ impl Dav {
             Ok(hosts) => Ok(hosts.into_iter().map(|h| h.id).collect()),
             Err(e) => Err(internal_error("listing hosts", &e)),
         }
+    }
+
+    /// The namespace both `/dav` and the file browser change.
+    pub(crate) fn namespace(&self) -> &Namespace {
+        &self.ns
+    }
+
+    /// The pool, for the file browser's placement views.
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
     }
 
     fn now_ms(&self) -> i64 {

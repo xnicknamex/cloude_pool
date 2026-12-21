@@ -109,6 +109,38 @@ name, type, logical size, modified time, availability, desired host set, verifie
 coverage, exceptions, and relevant job progress. Do not load an unbounded whole
 filesystem into one response. Escape labels and filenames. Require owner login.
 
+**As implemented (M4-1, issue #5, 2026-12-21).** `/admin/files/<path>`
+lists a directory in pages of 100 entries, linked by a cursor, with
+breadcrumbs, name, type, logical size, and modified time; a file's page
+shows its size, modification time, and a download link to `/dav`. Paths
+are decoded exactly like `/dav` request paths, so a path the mount
+refuses is refused here too. New folder, rename (same directory), move
+(into a named directory), and delete (with the subtree) are POST forms
+to `/admin/files-do/*` with the session's CSRF token from our own
+origin. Each change runs through the namespace services `/dav` uses, as
+the owner's session: the fence is re-checked and mount clients' locks
+are honored in the change's transaction (423 otherwise). A change names
+the entry as its page showed it (node id and current version, a
+`NodePin`); an entry replaced or replaced since is refused with 409. The
+browser never replaces an existing entry. Availability, desired hosts,
+coverage, and jobs come with M4-2 and later milestones.
+
+**As implemented (M4-2, issue #6, 2026-12-21).** A file's page shows its
+current version (id, commit time, profile, stripe count) and its
+protection: the fewest distinct shard indexes any stripe has stored on
+accounts available in this run, against the k needed (`Pool::placement`).
+A table per host gives complete, "complete, N shards on unavailable
+accounts", partial, or "no copy" (not placed when written; why is
+recorded from M5 on), with stored, outcome-unknown, and failed shards and
+bytes; a table per account gives its plugin, availability, shard indexes,
+and counts. Shards on unavailable accounts are stored, not missing.
+Mirror backlog and last verification show "not tracked yet" (owner,
+2026-12-21) until M5 and M6. A folder's page totals its direct children
+(folders, files, empty files, bytes; one aggregate, never the subtree),
+says "namespace only" when no direct file has content, and shows each
+listed file's complete hosts. Per page that is one shard-count query per
+listed file (at most 100); a coverage table (M5) would make it constant.
+
 A file detail view shows its current committed version, stripe profile, and:
 
 | Host | Desired? | Coverage/status | Accounts used | Action |

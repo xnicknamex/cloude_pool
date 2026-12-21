@@ -1,8 +1,9 @@
 //! Login and the owner's minimal management pages: device credentials and
-//! browser sessions. The full admin UI is M4. Handlers behind
+//! browser sessions, rendered from `templates/`. The full admin UI is M4. Handlers behind
 //! [`guard::owner`](super::guard::owner) receive an [`OwnerSession`]; CSRF
 //! and Origin were already checked for every POST.
 
+use askama::Template;
 use axum::Extension;
 use axum::Form;
 use axum::extract::{Path, State};
@@ -11,7 +12,7 @@ use axum::response::Response;
 use zeroize::Zeroizing;
 
 use super::guard::{OwnerSession, same_origin};
-use super::html::{button, csrf_field, escape, page};
+use super::html::render;
 use super::limit::{ClientAddr, Limited};
 use super::{AppState, clear_cookie, internal_error, plain, see_other, session_cookie_header};
 use crate::auth::{AuthError, Capability, DeviceId, Password, Principal, SessionId};
@@ -21,23 +22,26 @@ const DAY_MS: i64 = 86_400_000;
 /// Longest device expiry offered: ten years.
 const MAX_EXPIRY_DAYS: i64 = 3650;
 
-fn login_form(error: Option<&str>) -> String {
-    let error = error
-        .map(|e| format!("<p role=\"alert\"><strong>{}</strong></p>", escape(e)))
-        .unwrap_or_default();
-    format!(
-        "<h1>cloude_pool</h1>{error}\
-         <form method=\"post\" action=\"/login\">\
-         <p><label>Username <input name=\"username\" autocomplete=\"username\" required></label></p>\
-         <p><label>Password <input name=\"password\" type=\"password\" \
-         autocomplete=\"current-password\" required></label></p>\
-         <p><button type=\"submit\">Sign in</button></p></form>"
+#[derive(Template)]
+#[template(path = "login.html")]
+struct LoginPage<'a> {
+    title: &'a str,
+    error: Option<&'a str>,
+}
+
+fn login_form(status: StatusCode, error: Option<&str>) -> Response {
+    render(
+        status,
+        &LoginPage {
+            title: "Sign in",
+            error,
+        },
     )
 }
 
 /// Public. Shows nothing about the pool.
 pub(super) async fn login_page() -> Response {
-    page(StatusCode::OK, "Sign in", &login_form(None))
+    login_form(StatusCode::OK, None)
 }
 
 #[derive(serde::Deserialize)]
@@ -74,18 +78,16 @@ pub(super) async fn login(
         }
         Err(AuthError::InvalidCredentials) => {
             drop(attempt);
-            return page(
+            return login_form(
                 StatusCode::UNAUTHORIZED,
-                "Sign in",
-                &login_form(Some("Invalid username or password.")),
+                Some("Invalid username or password."),
             );
         }
         Err(AuthError::Busy) => {
             attempt.not_checked();
-            let mut response = page(
+            let mut response = login_form(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Sign in",
-                &login_form(Some("The server is busy. Try again in a moment.")),
+                Some("The server is busy. Try again in a moment."),
             );
             response
                 .headers_mut()
@@ -117,12 +119,11 @@ fn too_many_attempts(limited: Limited) -> Response {
     if limited.retry_after.subsec_nanos() > 0 || seconds == 0 {
         seconds += 1;
     }
-    let mut response = page(
+    let mut response = login_form(
         StatusCode::TOO_MANY_REQUESTS,
-        "Sign in",
-        &login_form(Some(&format!(
+        Some(&format!(
             "Too many sign-in attempts. Try again in {seconds} seconds."
-        ))),
+        )),
     );
     response
         .headers_mut()
@@ -158,16 +159,57 @@ fn capability_text(capability: Capability) -> &'static str {
     }
 }
 
+#[derive(Template)]
+#[template(path = "message.html")]
+struct MessagePage<'a> {
+    title: &'a str,
+    message: &'a str,
+}
+
 fn message_page(status: StatusCode, title: &str, message: &str) -> Response {
-    page(
-        status,
-        title,
-        &format!(
-            "<h1>{}</h1><p>{}</p><p><a href=\"/admin/\">Back</a></p>",
-            escape(title),
-            escape(message)
-        ),
-    )
+    render(status, &MessagePage { title, message })
+}
+
+#[derive(Template)]
+#[template(path = "overview.html")]
+struct Overview {
+    title: &'static str,
+    owner: String,
+    csrf: String,
+    devices: Vec<DeviceRow>,
+    sessions: Vec<SessionRow>,
+}
+
+struct DeviceRow {
+    id: i64,
+    label: String,
+    access: &'static str,
+    created: String,
+    expires: String,
+    last_used: String,
+    status: String,
+    active: bool,
+    revoke: String,
+}
+
+struct SessionRow {
+    id: i64,
+    created: String,
+    last_seen: String,
+    ends: String,
+    status: String,
+    active: bool,
+    revoke: String,
+}
+
+#[derive(Template)]
+#[template(path = "device_created.html")]
+struct DeviceCreated<'a> {
+    title: &'a str,
+    label: &'a str,
+    capability: &'a str,
+    username: &'a str,
+    password: &'a str,
 }
 
 pub(super) async fn overview(
@@ -190,106 +232,67 @@ pub(super) async fn overview(
     let idle_ms = i64::try_from(state.auth.policy().session_idle.as_millis()).unwrap_or(i64::MAX);
     let mine = own_session(&session);
 
-    let mut body = format!(
-        "<h1>cloude_pool</h1><p>Signed in as <strong>{}</strong>.</p>{}\
-         <p>The full administration interface arrives in a later milestone.</p>",
-        escape(&owner),
-        button("/logout", "Sign out", &csrf)
-    );
-
-    body.push_str(
-        "<h2>Mount devices</h2><table><thead><tr><th>Id</th><th>Label</th>\
-         <th>Access</th><th>Created</th><th>Expires</th><th>Last used</th>\
-         <th>Status</th><th></th></tr></thead><tbody>",
-    );
-    for device in &devices {
-        let status = match (&device.revoked, device.expires_at_ms) {
-            (Some((at, reason)), _) => format!("revoked {} ({reason})", utc_text(*at)),
-            (None, Some(at)) if at <= now => "expired".to_owned(),
-            (None, _) => "active".to_owned(),
-        };
-        let action = if status == "active" {
-            button(
-                &format!("/admin/devices/{}/revoke", device.id.get()),
-                "Revoke",
-                &csrf,
-            )
-        } else {
-            String::new()
-        };
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-             <td>{}</td><td>{action}</td></tr>",
-            device.id.get(),
-            escape(&device.label),
-            capability_text(device.capability),
-            utc_text(device.created_at_ms),
-            device
-                .expires_at_ms
-                .map(utc_text)
-                .unwrap_or_else(|| "never".into()),
-            device
-                .last_used_at_ms
-                .map(utc_text)
-                .unwrap_or_else(|| "never".into()),
-            escape(&status),
-        ));
-    }
-    body.push_str("</tbody></table>");
-    body.push_str(&format!(
-        "<h3>New device credential</h3>\
-         <form method=\"post\" action=\"/admin/devices\">{}\
-         <p><label>Label <input name=\"label\" maxlength=\"64\" required></label></p>\
-         <p><label><input type=\"radio\" name=\"capability\" value=\"read-only\" checked> Read-only</label> \
-         <label><input type=\"radio\" name=\"capability\" value=\"read-write\"> Read-write</label></p>\
-         <p><label>Expires after <input name=\"expires_days\" inputmode=\"numeric\" size=\"5\"> days \
-         (empty: never)</label></p>\
-         <p><button type=\"submit\">Create</button></p></form>{}",
-        csrf_field(&csrf),
-        button("/admin/devices/revoke-all", "Revoke all devices", &csrf)
-    ));
-
-    body.push_str(
-        "<h2>Browser sessions</h2><table><thead><tr><th>Id</th><th>Signed in</th>\
-         <th>Last seen</th><th>Ends at the latest</th><th>Status</th><th></th></tr>\
-         </thead><tbody>",
-    );
-    for info in &sessions {
-        let status = match &info.revoked {
-            Some((at, reason)) => format!("ended {} ({reason})", utc_text(*at)),
-            None if now >= info.absolute_expiry_ms
-                || now >= info.last_seen_at_ms.saturating_add(idle_ms) =>
-            {
-                "expired".to_owned()
+    let devices = devices
+        .iter()
+        .map(|device| {
+            let status = match (&device.revoked, device.expires_at_ms) {
+                (Some((at, reason)), _) => format!("revoked {} ({reason})", utc_text(*at)),
+                (None, Some(at)) if at <= now => "expired".to_owned(),
+                (None, _) => "active".to_owned(),
+            };
+            DeviceRow {
+                id: device.id.get(),
+                label: device.label.clone(),
+                access: capability_text(device.capability),
+                created: utc_text(device.created_at_ms),
+                expires: device
+                    .expires_at_ms
+                    .map(utc_text)
+                    .unwrap_or_else(|| "never".into()),
+                last_used: device
+                    .last_used_at_ms
+                    .map(utc_text)
+                    .unwrap_or_else(|| "never".into()),
+                active: status == "active",
+                status,
+                revoke: format!("/admin/devices/{}/revoke", device.id.get()),
             }
-            None if Some(info.id) == mine => "active (this browser)".to_owned(),
-            None => "active".to_owned(),
-        };
-        let action = if status.starts_with("active") {
-            button(
-                &format!("/admin/sessions/{}/revoke", info.id.get()),
-                "End",
-                &csrf,
-            )
-        } else {
-            String::new()
-        };
-        body.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
-            info.id.get(),
-            utc_text(info.created_at_ms),
-            utc_text(info.last_seen_at_ms),
-            utc_text(info.absolute_expiry_ms),
-            escape(&status),
-        ));
-    }
-    body.push_str("</tbody></table>");
-    body.push_str(&button(
-        "/admin/sessions/revoke-others",
-        "End all other sessions",
-        &csrf,
-    ));
-    page(StatusCode::OK, "Administration", &body)
+        })
+        .collect();
+    let sessions = sessions
+        .iter()
+        .map(|info| {
+            let status = match &info.revoked {
+                Some((at, reason)) => format!("ended {} ({reason})", utc_text(*at)),
+                None if now >= info.absolute_expiry_ms
+                    || now >= info.last_seen_at_ms.saturating_add(idle_ms) =>
+                {
+                    "expired".to_owned()
+                }
+                None if Some(info.id) == mine => "active (this browser)".to_owned(),
+                None => "active".to_owned(),
+            };
+            SessionRow {
+                id: info.id.get(),
+                created: utc_text(info.created_at_ms),
+                last_seen: utc_text(info.last_seen_at_ms),
+                ends: utc_text(info.absolute_expiry_ms),
+                active: status.starts_with("active"),
+                status,
+                revoke: format!("/admin/sessions/{}/revoke", info.id.get()),
+            }
+        })
+        .collect();
+    render(
+        StatusCode::OK,
+        &Overview {
+            title: "Administration",
+            owner,
+            csrf: csrf.to_string(),
+            devices,
+            sessions,
+        },
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -341,21 +344,15 @@ pub(super) async fn create_device(
         Err(e) => return internal_error("create device", &e),
     };
     let password = created.password.to_text();
-    page(
+    render(
         StatusCode::OK,
-        "Device created",
-        &format!(
-            "<h1>Device credential created</h1>\
-             <p>Device <strong>{}</strong> ({}). Use these with a WebDAV client. \
-             The app password is shown <strong>only now</strong>; it cannot be \
-             retrieved later.</p>\
-             <p>Username: <code>{}</code></p><p>App password: <code>{}</code></p>\
-             <p><a href=\"/admin/\">Done</a></p>",
-            escape(&created.device.label),
-            capability_text(created.device.capability),
-            escape(&owner),
-            escape(&password),
-        ),
+        &DeviceCreated {
+            title: "Device created",
+            label: &created.device.label,
+            capability: capability_text(created.device.capability),
+            username: &owner,
+            password: &password,
+        },
     )
 }
 

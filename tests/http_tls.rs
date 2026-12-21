@@ -349,7 +349,17 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let limiter = LoginLimiter::new(login, Arc::new(SystemClock::new()));
-        let app = cloude_pool::http::router(auth, clock, limiter, None);
+        let app = cloude_pool::http::router(
+            auth,
+            clock,
+            limiter,
+            cloude_pool::http::AccountAdmin::new(
+                &t.store,
+                cloude_pool::plugins::PluginSet::builtin(),
+            ),
+            None,
+            None,
+        );
         let task = tokio::spawn(serve(listener, config, app, limits, async {
             let _ = stopped.await;
         }));
@@ -1099,7 +1109,7 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
 
     // A restore revokes every credential, so the mount needs a new one.
     let (store, _) = common::open_at(state.path()).await;
-    assert_eq!(store.schema_version().await.unwrap(), 8);
+    assert_eq!(store.schema_version().await.unwrap(), 9);
     let device = Auth::new(&store, clock(), AuthPolicy::default())
         .unwrap()
         .create_device("mount", Capability::ReadOnly, None)
@@ -1108,6 +1118,12 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
     store.close().await;
 
     let server = ServeChild::start(state.path()).await;
+    // The backup service opens beside the pool (M4-4).
+    let opened = server
+        .lines
+        .iter()
+        .any(|l| l.starts_with("backups: opened"));
+    assert!(opened, "{:?}", server.lines);
     let reply = server
         .dav("GET", "/dav/kept.txt", &device.password.to_text(), "")
         .await;

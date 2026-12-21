@@ -1,0 +1,682 @@
+//! Host and account administration (M4-3, ADR 0012 section 15). Pages are
+//! built from the descriptors of the compiled plugins: the core names no
+//! provider. A plugin in the build creates no account and sends no
+//! traffic. A new account is checked by its plugin's `validate` (no
+//! network), stored in one transaction, and opened at the next start.
+//! "Check account" is the owner's explicit request and the only action
+//! here that reaches an account's storage.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use askama::Template;
+use axum::Extension;
+use axum::Form;
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use cloude_pool_backend::{AccountConfig, BackendPlugin, Field, FieldKind, FieldRole, Limit};
+
+use super::guard::OwnerSession;
+use super::html::render;
+use super::{AppState, internal_error};
+use crate::clock::utc_text;
+use crate::hosts::{Account, AccountId, HostId, Lifecycle, PluginConfig, Registry, RegistryError};
+use crate::metadata::MetadataStore;
+use crate::plugins::PluginSet;
+use crate::storage::placement::{CapacityLedger, CapacityObservation};
+use crate::storage::pool::BackendSet;
+
+/// What the host and account pages need: the registry, the capacity
+/// ledger, and the plugins of this build.
+#[derive(Clone)]
+pub struct AccountAdmin {
+    registry: Registry,
+    ledger: CapacityLedger,
+    plugins: Arc<PluginSet>,
+}
+
+impl AccountAdmin {
+    pub fn new(store: &MetadataStore, plugins: PluginSet) -> Self {
+        Self {
+            registry: Registry::new(store),
+            ledger: CapacityLedger::new(store),
+            plugins: Arc::new(plugins),
+        }
+    }
+
+    pub(super) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// A compiled plugin enabled in this run.
+    fn enabled(&self, id: &str) -> Option<&'static dyn BackendPlugin> {
+        self.plugins.get(id).filter(|_| self.plugins.is_enabled(id))
+    }
+}
+
+#[derive(Template)]
+#[template(path = "message.html")]
+struct Message<'a> {
+    title: &'a str,
+    message: &'a str,
+}
+
+fn message(status: StatusCode, title: &str, message: &str) -> Response {
+    render(status, &Message { title, message })
+}
+
+fn see_host(host: HostId) -> Response {
+    match HeaderValue::try_from(format!("/admin/hosts/{}", host.get())) {
+        Ok(location) => (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response(),
+        Err(e) => internal_error("account pages redirect", &e),
+    }
+}
+
+/// Registry errors the owner can act on, as a page; others are internal.
+fn refused(error: &RegistryError) -> Response {
+    let status = match error {
+        RegistryError::HostNotFound(_) | RegistryError::AccountNotFound(_) => StatusCode::NOT_FOUND,
+        RegistryError::InvalidLabel { .. }
+        | RegistryError::InvalidRoot { .. }
+        | RegistryError::InvalidLimit(_)
+        | RegistryError::InvalidConfiguration(_)
+        | RegistryError::InvalidPluginId { .. } => StatusCode::BAD_REQUEST,
+        RegistryError::HostExists(_)
+        | RegistryError::AccountExists(..)
+        | RegistryError::RootOverlaps { .. }
+        | RegistryError::StorageInUse { .. }
+        | RegistryError::InvalidTransition { .. }
+        | RegistryError::NoProviderAccount(_)
+        | RegistryError::ProviderAccountChanged(_)
+        | RegistryError::ProviderAccountInUse { .. } => StatusCode::CONFLICT,
+        _ => return internal_error("account pages", error),
+    };
+    message(status, "Not changed", &format!("{error}."))
+}
+
+struct PluginRow {
+    id: &'static str,
+    version: &'static str,
+    name: &'static str,
+    description: &'static str,
+    hint: &'static str,
+    enabled: bool,
+}
+
+struct HostLink {
+    href: String,
+    label: String,
+    failure_domain: String,
+    accounts: usize,
+    created: String,
+}
+
+#[derive(Template)]
+#[template(path = "hosts.html")]
+struct HostsPage {
+    title: &'static str,
+    csrf: String,
+    hosts: Vec<HostLink>,
+    plugins: Vec<PluginRow>,
+    /// The first enabled plugin's failure-domain hint.
+    hint: &'static str,
+}
+
+/// `GET /admin/hosts`: every host, the plugins of this build, and the
+/// form for a new host.
+pub(super) async fn hosts(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+) -> Response {
+    let admin = &state.accounts;
+    let all = match admin.registry.hosts().await {
+        Ok(hosts) => hosts,
+        Err(e) => return internal_error("account pages", &e),
+    };
+    let mut hosts = Vec::with_capacity(all.len());
+    for host in all {
+        let accounts = match admin.registry.accounts(host.id).await {
+            Ok(accounts) => accounts.len(),
+            Err(e) => return internal_error("account pages", &e),
+        };
+        hosts.push(HostLink {
+            href: format!("/admin/hosts/{}", host.id.get()),
+            label: host.label,
+            failure_domain: host.failure_domain,
+            accounts,
+            created: utc_text(host.created_at_ms),
+        });
+    }
+    let plugins: Vec<PluginRow> = admin
+        .plugins
+        .iter()
+        .map(|p| {
+            let info = p.info();
+            PluginRow {
+                id: info.id,
+                version: info.version,
+                name: info.name,
+                description: info.description,
+                hint: info.failure_domain_hint,
+                enabled: admin.plugins.is_enabled(info.id),
+            }
+        })
+        .collect();
+    let hint = plugins.iter().find(|p| p.enabled).map_or("", |p| p.hint);
+    render(
+        StatusCode::OK,
+        &HostsPage {
+            title: "Hosts",
+            csrf: session.token.csrf_token().to_string(),
+            hosts,
+            plugins,
+            hint,
+        },
+    )
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct NewHost {
+    label: String,
+    failure_domain: String,
+}
+
+/// `POST /admin/hosts`.
+pub(super) async fn create_host(
+    State(state): State<AppState>,
+    Form(form): Form<NewHost>,
+) -> Response {
+    match state
+        .accounts
+        .registry
+        .create_host(&form.label, &form.failure_domain)
+        .await
+    {
+        Ok(host) => see_host(host.id),
+        Err(e) => refused(&e),
+    }
+}
+
+struct AccountRow {
+    id: i64,
+    label: String,
+    plugin: String,
+    plugin_problem: bool,
+    storage: String,
+    provider_account: String,
+    layout: String,
+    lifecycle: &'static str,
+    availability: String,
+    available: bool,
+    capacity: String,
+    /// `Some(true)` offers "Disable", `Some(false)` "Enable".
+    enabled: Option<bool>,
+    can_check: bool,
+}
+
+struct AddLink {
+    href: String,
+    name: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "host.html")]
+struct HostPage {
+    title: String,
+    csrf: String,
+    failure_domain: String,
+    created: String,
+    accounts: Vec<AccountRow>,
+    add: Vec<AddLink>,
+    /// No data key: no account is opened in this run.
+    no_run: bool,
+}
+
+fn limit_text(limit: Limit) -> String {
+    match limit {
+        Limit::Finite(n) => n.to_string(),
+        Limit::Unlimited => "unlimited".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn capacity_text(observation: Option<&CapacityObservation>) -> String {
+    match observation {
+        Some(c) => format!(
+            "{} of {} bytes, {} of {} objects, largest object {}; checked {}",
+            c.bytes.used,
+            limit_text(c.bytes.limit),
+            c.objects.used,
+            limit_text(c.objects.limit),
+            limit_text(c.max_object_bytes),
+            utc_text(c.observed_at_ms),
+        ),
+        None => "not checked yet: no data until it is".to_owned(),
+    }
+}
+
+/// Whether `account` is opened in this run and may get data, in words.
+/// `run` is `None` while no data key exists and nothing is opened.
+fn availability(account: &Account, run: Option<&BackendSet>, unconfirmed: bool) -> (String, bool) {
+    if account.lifecycle == Lifecycle::Removed {
+        return ("removed".to_owned(), false);
+    }
+    let Some(run) = run else {
+        return (
+            "not opened: no data key yet (cloude_pool init-keys)".to_owned(),
+            false,
+        );
+    };
+    if run.get(account.id).is_some() {
+        if unconfirmed {
+            return (
+                "opened; no data until its provider account is confirmed by a check".to_owned(),
+                false,
+            );
+        }
+        return ("opened in this run".to_owned(), true);
+    }
+    match run.unavailable().get(&account.id) {
+        Some(reason) => (format!("unavailable: {reason}"), false),
+        None => ("takes effect after restart".to_owned(), false),
+    }
+}
+
+fn account_row(
+    admin: &AccountAdmin,
+    account: Account,
+    run: Option<&BackendSet>,
+    capacity: Option<&CapacityObservation>,
+) -> AccountRow {
+    let plugin_id = account.backend.plugin_id();
+    let compiled = admin.plugins.get(plugin_id);
+    let (plugin, plugin_problem) = match compiled {
+        Some(p) if admin.plugins.is_enabled(plugin_id) => {
+            (format!("{plugin_id} {}", p.info().version), false)
+        }
+        Some(_) => (format!("{plugin_id} (disabled in this run)"), true),
+        None => (format!("{plugin_id} (not in this build)"), true),
+    };
+    let needs_confirmation = compiled.is_some_and(|p| p.info().provider_account);
+    let (storage, provider_account, layout, unconfirmed) = match account.backend.config() {
+        Ok(PluginConfig::Stored(c)) => {
+            let provider = match (&c.provider_account, needs_confirmation) {
+                (Some(confirmed), _) => confirmed.clone(),
+                (None, true) => "not confirmed".to_owned(),
+                (None, false) if compiled.is_some() => "not needed".to_owned(),
+                (None, false) => "not confirmed".to_owned(),
+            };
+            let unconfirmed = needs_confirmation && c.provider_account.is_none();
+            (
+                c.storage_identity,
+                provider,
+                c.layout.to_string(),
+                unconfirmed,
+            )
+        }
+        Ok(PluginConfig::Missing) => (
+            "configuration missing".to_owned(),
+            String::new(),
+            String::new(),
+            false,
+        ),
+        Ok(PluginConfig::Invalid(reason)) => (
+            format!("configuration invalid: {reason}"),
+            String::new(),
+            String::new(),
+            false,
+        ),
+        Err(e) => (e.to_string(), String::new(), String::new(), false),
+    };
+    let (availability, available) = availability(&account, run, unconfirmed);
+    let enabled = match account.lifecycle {
+        Lifecycle::Active => Some(true),
+        Lifecycle::Disabled => Some(false),
+        _ => None,
+    };
+    AccountRow {
+        id: account.id.get(),
+        label: account.label,
+        plugin,
+        plugin_problem,
+        storage,
+        provider_account,
+        layout,
+        lifecycle: account.lifecycle.as_str(),
+        availability,
+        available,
+        capacity: capacity_text(capacity),
+        enabled,
+        can_check: run.is_some_and(|r| r.get(account.id).is_some()),
+    }
+}
+
+/// `GET /admin/hosts/{id}`: a host's accounts and how to add one.
+pub(super) async fn host(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    let admin = &state.accounts;
+    let id = HostId::new(id);
+    let host = match admin.registry.host(id).await {
+        Ok(host) => host,
+        Err(e) => return refused(&e),
+    };
+    let (accounts, candidates) = match (
+        admin.registry.accounts(id).await,
+        admin.ledger.candidates(id, &HashSet::new()).await,
+    ) {
+        (Ok(accounts), Ok(candidates)) => (accounts, candidates),
+        (Err(e), _) => return internal_error("account pages", &e),
+        (_, Err(e)) => return internal_error("account pages", &e),
+    };
+    let capacity: HashMap<AccountId, CapacityObservation> = candidates
+        .into_iter()
+        .filter_map(|c| Some((c.account, c.capacity?)))
+        .collect();
+    let run = state.dav.as_ref().map(|dav| dav.pool().backends());
+    let accounts = accounts
+        .into_iter()
+        .map(|a| {
+            let observed = capacity.get(&a.id);
+            account_row(admin, a, run, observed)
+        })
+        .collect();
+    let add = admin
+        .plugins
+        .iter()
+        .filter(|p| admin.plugins.is_enabled(p.info().id))
+        .map(|p| AddLink {
+            href: format!("/admin/hosts/{}/add/{}", id.get(), p.info().id),
+            name: p.info().name,
+        })
+        .collect();
+    render(
+        StatusCode::OK,
+        &HostPage {
+            title: host.label,
+            csrf: session.token.csrf_token().to_string(),
+            failure_domain: host.failure_domain,
+            created: utc_text(host.created_at_ms),
+            accounts,
+            add,
+            no_run: run.is_none(),
+        },
+    )
+}
+
+/// One descriptor field as a form input.
+struct FieldView {
+    /// Form name: the field key under `f.`, apart from the page's own.
+    name: String,
+    label: &'static str,
+    help: &'static str,
+    required: bool,
+    location: bool,
+    numeric: bool,
+    /// A choice among these; a text input when empty.
+    options: Vec<&'static str>,
+    value: String,
+    error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "account_form.html")]
+struct AccountForm {
+    title: String,
+    csrf: String,
+    action: String,
+    host_href: String,
+    description: &'static str,
+    label: String,
+    label_error: Option<String>,
+    fields: Vec<FieldView>,
+    /// Errors not tied to one field.
+    errors: Vec<String>,
+}
+
+const FIELD_PREFIX: &str = "f.";
+const LABEL: &str = "account_label";
+
+fn field_view(field: &Field, values: &AccountConfig, errors: &[(String, String)]) -> FieldView {
+    let (numeric, options) = match field.kind {
+        FieldKind::Integer { .. } => (true, Vec::new()),
+        FieldKind::Bool => (false, vec!["true", "false"]),
+        FieldKind::Choice(choices) => (false, choices.to_vec()),
+        _ => (false, Vec::new()),
+    };
+    FieldView {
+        name: format!("{FIELD_PREFIX}{}", field.key),
+        label: field.label,
+        help: field.help,
+        required: field.required,
+        location: field.role == FieldRole::Location,
+        numeric,
+        options,
+        value: values.get(field.key).unwrap_or_default().to_owned(),
+        error: errors
+            .iter()
+            .find(|(key, _)| key == field.key)
+            .map(|(_, m)| m.clone()),
+    }
+}
+
+struct FormState<'a> {
+    host: HostId,
+    plugin: &'static dyn BackendPlugin,
+    label: &'a str,
+    values: &'a AccountConfig,
+    label_error: Option<String>,
+    /// Field errors by key; an unknown key becomes a general error.
+    errors: Vec<(String, String)>,
+}
+
+fn account_form(status: StatusCode, csrf: String, form: FormState<'_>) -> Response {
+    let info = form.plugin.info();
+    let fields: Vec<FieldView> = info
+        .fields
+        .iter()
+        .map(|f| field_view(f, form.values, &form.errors))
+        .collect();
+    let errors = form
+        .errors
+        .iter()
+        .filter(|(key, _)| !info.fields.iter().any(|f| f.key == key))
+        .map(|(key, m)| format!("{key}: {m}"))
+        .collect();
+    render(
+        status,
+        &AccountForm {
+            title: format!("New {} account", info.name),
+            csrf,
+            action: format!("/admin/hosts/{}/add/{}", form.host.get(), info.id),
+            host_href: format!("/admin/hosts/{}", form.host.get()),
+            description: info.description,
+            label: form.label.to_owned(),
+            label_error: form.label_error,
+            fields,
+            errors,
+        },
+    )
+}
+
+fn no_plugin() -> Response {
+    message(
+        StatusCode::NOT_FOUND,
+        "No such plugin",
+        "No plugin with this id is compiled in and enabled in this run.",
+    )
+}
+
+/// `GET /admin/hosts/{id}/add/{plugin}`: the plugin's fields as a form.
+pub(super) async fn new_account(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path((host, plugin)): Path<(i64, String)>,
+) -> Response {
+    let admin = &state.accounts;
+    let host = HostId::new(host);
+    if let Err(e) = admin.registry.host(host).await {
+        return refused(&e);
+    }
+    let Some(plugin) = admin.enabled(&plugin) else {
+        return no_plugin();
+    };
+    let form = FormState {
+        host,
+        plugin,
+        label: "",
+        values: &AccountConfig::new(),
+        label_error: None,
+        errors: Vec::new(),
+    };
+    account_form(StatusCode::OK, session.token.csrf_token().to_string(), form)
+}
+
+/// `POST /admin/hosts/{id}/add/{plugin}`: validates and stores the
+/// account; it is opened at the next start. A refused form comes back
+/// with the values entered and an error at each field.
+pub(super) async fn add_account(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path((host, plugin)): Path<(i64, String)>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let admin = &state.accounts;
+    let host = HostId::new(host);
+    let Some(plugin) = admin.enabled(&plugin) else {
+        return no_plugin();
+    };
+    let mut label = String::new();
+    let mut values = AccountConfig::new();
+    for (key, value) in form {
+        if key == LABEL {
+            label = value;
+        } else if let Some(key) = key.strip_prefix(FIELD_PREFIX) {
+            values = values.with(key, value);
+        }
+    }
+    let result = admin
+        .registry
+        .add_account(host, &label, plugin, &values)
+        .await;
+    let error = match result {
+        Ok(_) => return see_host(host),
+        Err(e) => e,
+    };
+    let mut form = FormState {
+        host,
+        plugin,
+        label: &label,
+        values: &values,
+        label_error: None,
+        errors: Vec::new(),
+    };
+    let status = match error {
+        RegistryError::InvalidConfiguration(errors) => {
+            form.errors = errors.into_iter().map(|e| (e.key, e.message)).collect();
+            StatusCode::BAD_REQUEST
+        }
+        RegistryError::InvalidLabel { reason, .. } => {
+            form.label_error = Some(reason.to_owned());
+            StatusCode::BAD_REQUEST
+        }
+        RegistryError::AccountExists(..) => {
+            form.label_error = Some("this host already has an account with this label".into());
+            StatusCode::CONFLICT
+        }
+        e @ (RegistryError::InvalidRoot { .. }
+        | RegistryError::RootOverlaps { .. }
+        | RegistryError::StorageInUse { .. }
+        | RegistryError::InvalidLimit(_)) => {
+            form.errors = vec![(String::new(), e.to_string())];
+            StatusCode::CONFLICT
+        }
+        e => return refused(&e),
+    };
+    account_form(status, session.token.csrf_token().to_string(), form)
+}
+
+/// `POST /admin/accounts/{id}/enable` and `.../disable`. Lifecycle is the
+/// one thing editable for an account of a missing plugin.
+pub(super) async fn set_enabled(
+    State(state): State<AppState>,
+    Path((id, action)): Path<(i64, String)>,
+) -> Response {
+    let enabled = match action.as_str() {
+        "enable" => true,
+        "disable" => false,
+        _ => return message(StatusCode::NOT_FOUND, "Not found", "No such action."),
+    };
+    match state
+        .accounts
+        .registry
+        .set_account_enabled(AccountId::new(id), enabled)
+        .await
+    {
+        Ok(account) => see_host(account.host_id),
+        Err(e) => refused(&e),
+    }
+}
+
+/// `POST /admin/accounts/{id}/check`: asks the account's opened backend
+/// for its quota and, where its plugin needs one, its provider account,
+/// and records both. Accounts not opened in this run cannot be checked.
+pub(super) async fn check(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let admin = &state.accounts;
+    let account = match admin.registry.account(AccountId::new(id)).await {
+        Ok(account) => account,
+        Err(e) => return refused(&e),
+    };
+    let backend = state
+        .dav
+        .as_ref()
+        .and_then(|dav| dav.pool().backends().get(account.id));
+    let Some(backend) = backend else {
+        return message(
+            StatusCode::CONFLICT,
+            "Not checked",
+            "This account is not opened in this run. Accounts added since the \
+             start are opened at the next restart.",
+        );
+    };
+    let quota = match backend.quota().await {
+        Ok(quota) => quota,
+        Err(e) => {
+            let text = format!("The account did not answer: {e}.");
+            return message(StatusCode::BAD_GATEWAY, "Check failed", &text);
+        }
+    };
+    if let Err(e) = admin
+        .ledger
+        .record(account.id, &quota, &backend.capabilities())
+        .await
+    {
+        return internal_error("account check", &e);
+    }
+    let plugin = admin.plugins.get(account.backend.plugin_id());
+    if plugin.is_some_and(|p| p.info().provider_account)
+        && let Err(e) = admin
+            .registry
+            .confirm_provider_account(account.id, backend.as_ref())
+            .await
+    {
+        return refused(&e);
+    }
+    see_host(account.host_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_are_never_shown_as_unlimited_when_unknown() {
+        assert_eq!(limit_text(Limit::Unknown), "unknown");
+        assert_eq!(limit_text(Limit::Finite(5)), "5");
+        assert_eq!(limit_text(Limit::Unlimited), "unlimited");
+        assert!(capacity_text(None).starts_with("not checked yet"));
+    }
+}

@@ -11,8 +11,11 @@
 //!
 //! Every response carries the security headers in [`security_headers`].
 
+mod accounts;
 mod admin;
+mod backups;
 pub mod dav;
+mod files;
 mod guard;
 mod html;
 mod limit;
@@ -32,8 +35,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 
 use crate::auth::Auth;
+use crate::backup::BackupHandle;
 use crate::clock::WallClock;
 
+pub use accounts::AccountAdmin;
 pub use guard::CSRF_HEADER;
 pub use limit::{ClientAddr, LoginLimiter, LoginLimits};
 
@@ -46,8 +51,8 @@ const FORM_LIMIT: usize = 16 * 1024;
 /// Browser routes answer within this time or fail.
 const BROWSER_DEADLINE: Duration = Duration::from_secs(30);
 
-const CONTENT_SECURITY_POLICY: &str =
-    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+     base-uri 'none'";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -55,6 +60,8 @@ pub(crate) struct AppState {
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
     dav: Option<Arc<dav::Dav>>,
+    accounts: AccountAdmin,
+    backups: Option<BackupHandle>,
 }
 
 /// The complete application: every route, guard, and response header.
@@ -65,17 +72,22 @@ pub fn router(
     auth: Auth,
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
+    accounts: AccountAdmin,
     dav: Option<dav::Dav>,
+    backups: Option<BackupHandle>,
 ) -> Router {
     let state = AppState {
         auth,
         clock,
         limiter,
         dav: dav.map(Arc::new),
+        accounts,
+        backups,
     };
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
-        .route("/login", get(admin::login_page).post(admin::login));
+        .route("/login", get(admin::login_page).post(admin::login))
+        .route("/static/admin.css", get(html::stylesheet));
     let owner = Router::new()
         .route("/admin", get(|| async { see_other("/admin/") }))
         .route("/admin/", get(admin::overview))
@@ -87,6 +99,27 @@ pub fn router(
             post(admin::revoke_other_sessions),
         )
         .route("/admin/sessions/{id}/revoke", post(admin::revoke_session))
+        .route("/admin/files", get(files::browse))
+        .route("/admin/files/", get(files::browse))
+        .route("/admin/files/{*rest}", get(files::browse))
+        .route("/admin/files-do/mkdir", post(files::mkdir))
+        .route("/admin/files-do/rename", post(files::rename))
+        .route("/admin/files-do/move", post(files::move_entry))
+        .route("/admin/files-do/delete", post(files::delete))
+        .route(
+            "/admin/hosts",
+            get(accounts::hosts).post(accounts::create_host),
+        )
+        .route("/admin/hosts/{id}", get(accounts::host))
+        .route(
+            "/admin/hosts/{id}/add/{plugin}",
+            get(accounts::new_account).post(accounts::add_account),
+        )
+        .route("/admin/accounts/{id}/check", post(accounts::check))
+        .route("/admin/backups", get(backups::page))
+        .route("/admin/backups/settings", post(backups::save))
+        .route("/admin/backups/run", post(backups::run))
+        .route("/admin/accounts/{id}/{action}", post(accounts::set_enabled))
         .route("/admin/{*rest}", any(not_found))
         .route("/logout", post(admin::logout))
         .route("/api", any(not_found))

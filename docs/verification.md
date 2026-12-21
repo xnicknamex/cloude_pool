@@ -1,5 +1,318 @@
 # Verification record
 
+## M4-4: backup settings page and scheduled backups (issue #8, 2026-12-21)
+
+**Scope.** The backup page over the M1b-5 service, a schedule run by the
+daemon, and a record of every run (ADR 0008 section 3a). Migration 0009;
+no new dependency. Restore stays the offline CLI operation.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0009_backup_schedule.sql`: `backup_settings.schedule_minutes`
+  (default daily), `backup_runs`.
+- `src/backup/runs.rs` (new): `Backups::run`, `due`, `runs`,
+  `checkpoints`; `BackupHandle` (request, step, wait). `src/backup/mod.rs`:
+  `set_settings` (all settings checked before any changes);
+  `backup_now` reads destinations and retention only.
+- `src/http/backups.rs` (new), `templates/backups.html`; routes; `router`
+  takes the handle; `serve` opens the backup service beside the pool and
+  runs the daemon task beside the server.
+- Tests that build version-7 databases undo 0009 too
+  (`common::schema::undo_0009`); version assertions are 9.
+
+**Gate (issue #8):**
+- *Settings changed in the page are what the next checkpoint uses:*
+  `settings_changed_in_the_page_are_what_the_next_checkpoint_uses` (a
+  folder, then an account instead: each next checkpoint has exactly those
+  copies; retention 2 retires the first; a refused save changes nothing).
+- *A scheduled run that cannot reach a destination is reported, not
+  silent:* `a_scheduled_run_that_cannot_reach_a_destination_is_reported`
+  (a removed folder: the run is "partial", its record and the page name
+  the folder and the error, the copy is marked; only that folder: "failed",
+  the recovery point stays at the last complete checkpoint; due only after
+  a whole interval; never without a schedule).
+- Also: `the_run_record_is_bounded` (100 runs), the page without a data
+  key (501), device credentials refused on the three routes, `serve`
+  opening the backup service in the restored-checkpoint binary test.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **424 passed, 0 failed, 33 ignored**, three runs (before: 419) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 13 mutants, all **killed**: interval or schedule-off
+ignored, partial shown complete, failed shown partial, failure detail
+dropped, a request ignored, the run record unbounded, the schedule not
+saved or not range-checked, "running" never shown, a run allowed with
+backups off, copy problems hidden, a non-atomic save.
+
+**rclone mounts on the M4 branch** (`m4-ui` at `d3c7c31`, run
+2026-12-21 from WSL2; rclone v1.76.0, the M3-4 copies):
+
+| Command | Result |
+|---|---|
+| `CLOUDE_POOL_RCLONE=... cargo test --locked --test mount -- --ignored --test-threads 2 --skip windows::` | **16 passed** (98 s) |
+| `CLOUDE_POOL_RCLONE=... CLOUDE_POOL_RCLONE_WINDOWS=... cargo test --locked --test mount -- --ignored --test-threads 1 windows::` | **13 passed** (274 s) |
+
+No rclone process or mount was left afterwards. A mount against a server
+running on Windows is still not tested.
+
+**Not tested:** the daemon loop itself in a running server (it waits up
+to a minute, then calls the tested `BackupHandle::step` and prints the
+run); "back up now" end to end over TLS. Visual check of the page with
+headless Chrome, light scheme only.
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens.
+
+## M4-3: host and account administration (issue #7, 2026-12-21)
+
+**Scope.** Host and account pages built from the compiled plugins'
+descriptors (ADR 0012 section 15, "As implemented (M4-3)"): create hosts,
+add accounts of any enabled plugin after its `validate`, enable and
+disable, and the explicit "check account". No migration, no new
+dependency. `add-local-account` stays as a CLI.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/accounts.rs` (new), `templates/hosts.html`, `host.html`,
+  `account_form.html`; routes in `src/http/mod.rs`; `router` takes an
+  `AccountAdmin` (registry, capacity ledger, plugins); `serve` passes it.
+- `Registry::add_account`: the plugin's `validate`, then one transaction;
+  localdisk keeps `add_localdisk_account`'s root checks.
+- `Pool::backends`, `PluginSet: Clone`.
+- Test plugins `test.form` (every field kind) and `test.quiet` (counts
+  every call) in `tests/common/plugin.rs`.
+
+**Gate (issue #7):**
+- *Installing a plugin creates no account and sends no traffic:*
+  `installing_a_plugin_creates_no_account_and_sends_no_traffic` (the
+  pages list the plugin and render its form; no account exists and the
+  plugin's `validate` and `open` were never called).
+- *A test plugin's fields render and validate without core changes:*
+  `a_test_plugins_fields_render_and_validate_without_core_changes`
+  (inputs per kind, help, required, "fixed once the account exists";
+  every bad value reported at its field, values kept and escaped; storage
+  and label conflicts; after a restart opened, checked, capacity shown).
+- *Device credentials never reach these pages:* the eight new routes in
+  `device_credentials_never_administer`, alone and with a session cookie.
+- Also: localdisk accounts from the form keep root and state-directory
+  protection; accounts of missing or disabled plugins stay listed with
+  their reason, can be disabled and enabled, cannot be checked; a check
+  confirms a provider account (refused while the provider reports none);
+  without a data key accounts are added but not opened.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **419 passed, 0 failed, 33 ignored**, three runs (before: 412) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 11 mutants, all **killed**: an unopened account shown
+opened, unconfirmed ignored, a check that skips the confirmation or does
+not record capacity, "check" offered for unopened accounts, field errors
+dropped, values not kept, the localdisk path bypassed, the location note
+dropped; a disabled plugin still usable and a valid choice not kept on a
+refused form were killed after adding tests for them.
+
+**Visual check.** Hosts, host, and account form pages screenshotted
+with headless Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens (the account table is wide).
+
+## M4-2: file and version detail, folder summaries (issue #6, 2026-12-21)
+
+**Scope.** A file's page shows its current version, placements per host
+and account, and its protection level; a folder's page totals its direct
+children and each listed file's complete hosts. Owner decision: backlogs
+and verification times show "not tracked yet" until M5/M6. No migration,
+no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `Pool::placement` (`src/storage/pool/mod.rs`, `rows.rs`): per-account
+  stored/unknown/absent shards, bytes, index mask, availability in this
+  run; the weakest stripe's distinct indexes on available accounts,
+  streamed over the rows (`shortcut:` comment with its trigger).
+- `Namespace::dir_summary`: one aggregate over a folder's direct children.
+- `src/http/files.rs`, `templates/files.html`: the detail and summary
+  views; `host_state` classifies a host's copy.
+- `docs/namespace-and-mirrors.md` section 4 ("As implemented (M4-2)").
+
+**Gate (issue #6):**
+- *Counters handle partial, degraded, and blocked copies:*
+  `placement_counts_complete_partial_and_unplaced_hosts` (a complete
+  host, a partial one with a failed shard, an undersized host with no
+  rows), `placement_protection_counts_only_available_accounts` (0, 2, 3
+  accounts away: weakest stripe 5, 3, 2; unavailable shards still count
+  as stored), `host_states_tell_complete_degraded_partial_and_missing_copies_apart`,
+  and the page test (a host added later shows "no copy", "1 of 2 hosts
+  complete"). "Blocked" shows as "no copy": why a host was not placed is
+  known only while the write runs and is not stored before M5.
+- *Summaries are bounded:* `dir_summary` aggregates the direct children
+  only (the page says so); copies are computed for the listed files only
+  (at most 100).
+- Page test `browser_pages_show_placements_and_folder_totals`: totals,
+  "namespace only", copies, version, profile, protection, host and
+  account rows, the two "not tracked yet" rows, an empty file.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **412 passed, 0 failed, 33 ignored**, three runs (before: 408) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 8 mutants: availability ignored, the weakest stripe
+counting unavailable accounts, failed shards not counted, wrong index
+masks, empty files miscounted, a degraded copy shown complete, copies
+always complete: **killed** (the last after adding a second host to the
+page test). A stripe with no stored row at all treated as fine: killed
+only by an unrelated timing test under load (6 of 6 runs pass alone); no
+test reaches the branch, because a committed version always has one
+complete host. It stays as a guard.
+
+**Visual check.** File detail and folder pages screenshotted with
+headless Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens.
+
+## M4-1: file browser over the shared namespace services (issue #5, 2026-12-21)
+
+**Scope.** `/admin/files/<path>` lists directories page by page and shows
+files; new folder, rename, move, and delete are forms posted to
+`/admin/files-do/*`. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/files.rs` (new), `templates/files.html`, routes in
+  `src/http/mod.rs`, a link from the overview, styles.
+- `src/http/dav/href.rs`: `path_under`/`href_under`, so the browser decodes
+  and encodes paths exactly like `/dav`.
+- `NodeId::new` (public), for pins a page sends back; `Dav::namespace`.
+- `docs/namespace-and-mirrors.md` section 4 ("As implemented"),
+  `docs/architecture.md`, ADR 0010 section 7.
+
+**Gate (issue #5):**
+- *Browser and mount observe the same tree, including empty directories,
+  after changes from either side:* `the_browser_and_a_mount_change_one_tree`
+  (browser mkdir seen by PROPFIND; MKCOL of an empty directory seen by the
+  browser; browser rename and move seen and read through `/dav`; browser
+  delete of a subtree, then 404 on both sides).
+- *Safe pagination:* `browser_listings_are_paginated` (230 entries: three
+  pages of at most 100, each entry once).
+- *Names escaped and round-trip:* `names_round_trip_escaped_through_both_doors`
+  (`a & 'ü' 100% 日本`: escaped in text and attributes, percent-encoded in
+  links, the same entry through `/dav`). Markup and double quotes cannot
+  occur: the naming profile refuses `<`, `>`, and `"`, and the browser
+  answers 400 (`browser_changes_are_pinned_never_replace_and_honor_locks`).
+- *A mount credential is refused on every admin route:* the new routes
+  were added to `device_credentials_never_administer`.
+- Also: a page shown before the file was replaced cannot delete it (409);
+  a rename never replaces an entry (409); a device's lock refuses the
+  owner's browser (423); the root has no change forms and cannot be
+  deleted; a forged CSRF token changes nothing (403).
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **408 passed, 0 failed, 33 ignored**, twice (before: 404) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 6 mutants: delete without its pin, move replacing,
+page size 1000, names rendered `|safe`, no next-page link: **killed**.
+A move run as the system actor instead of the owner's session
+**survived**: the session guard refuses an ended session before the
+change starts, and the system actor honors locks too, so only a
+revocation racing the change (between guard and commit) would show it.
+The fence itself is tested in the namespace tests; its wiring here is not.
+
+**Visual check.** Folder and file pages screenshotted with headless
+Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests (the "same tree" gate
+item is tested through the router, not through a real mount), dark
+scheme, narrow screens.
+
+## Admin pages from templates, one stylesheet (issue #4, 2026-12-21)
+
+**Scope.** The owner chose option 2 of issue #4: server-rendered pages
+from compile-time templates, one embedded stylesheet, no scripts. The
+existing pages (sign-in, overview, device created, messages) are ported;
+no behavior changes besides the look. Dependency: askama 0.16.1 (default
+features off), with askama_macros, askama_derive, askama_parser, winnow,
+and rustc-hash new in the lock. No migration.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/html.rs`: `render(status, template)`; `GET /static/admin.css`
+  from `static/admin.css` (`include_str!`). The hand-written `escape`,
+  `page`, `button`, and `csrf_field` are gone, with `escape`'s unit test.
+- `src/http/admin.rs`, `templates/`: one template per page; a macro for
+  the one-button forms.
+- `src/http/mod.rs`: CSP `style-src 'self'`; the stylesheet route is public.
+- ADR 0010 section 7, `docs/rust-implementation.md`, `docs/architecture.md`,
+  `docs/handoff.md`: the decision and the crate.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **404 passed, 0 failed, 33 ignored** (before: 405; `escape`'s unit test removed) |
+| `cargo deny --locked --workspace check` | advisories, bans, licenses, sources ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Tests:** `tests/http.rs` checks the CSP (`style-src 'self'`, no script
+source, no `unsafe`), the stylesheet's type, headers, and that it loads
+nothing (`url(`, `@import`), that the sign-in page links it and has no
+script or inline style, and the escaped hostile device label (askama
+writes numeric entities: `&#60;script&#62;`).
+
+**Mutation check.** 4 mutants: the label rendered `|safe`, no
+`style-src`, a `script-src` added, the stylesheet not linked. **All
+killed.**
+
+**Visual check.** The sign-in and overview pages, rendered by the tests,
+were screenshotted with headless Chrome (light scheme). The dark scheme,
+narrow screens, and other browsers were not looked at.
+
+**Not run:** CI, Windows, and the rclone mount tests.
+
 ## Small fixes after the code audit (2026-12-21)
 
 **Scope.** Step 4 of the plan after the code audit: findings 6, 11, 16,

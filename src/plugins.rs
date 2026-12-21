@@ -73,6 +73,7 @@ pub fn check_plugin_id(id: &str, builtin: bool) -> Result<(), &'static str> {
 
 /// The plugins of one build, in registration order. All are enabled unless
 /// [`PluginSet::enable_only`] restricts them.
+#[derive(Clone)]
 pub struct PluginSet {
     plugins: Vec<&'static dyn BackendPlugin>,
     /// Ids enabled for this run; `None` means all.

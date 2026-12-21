@@ -20,6 +20,7 @@
 //! `keep_last` complete checkpoints.
 
 mod restore;
+mod runs;
 
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
@@ -31,6 +32,7 @@ use futures_util::{StreamExt, stream};
 use sqlx::{SqliteConnection, SqlitePool};
 
 pub use restore::{RestoreReport, open_local_backup_dir, restore};
+pub use runs::{BackupHandle, BackupRun, CheckpointInfo, CopyInfo, RunOutcome, Trigger};
 
 use crate::hosts::{
     AccountId, Backend, BackendError, Lifecycle, LocalDisk, LocalDiskConfig, ObjectName,
@@ -52,6 +54,8 @@ pub const DEFAULT_FRAMES_PER_PART: u32 = 256;
 /// Default number of complete checkpoints kept.
 pub const DEFAULT_KEEP_LAST: u32 = 7;
 const MAX_KEEP_LAST: u32 = 1000;
+/// Scheduled checkpoints: at most every 15 minutes, at least weekly.
+pub const SCHEDULE_MINUTES: std::ops::RangeInclusive<u32> = 15..=10080;
 /// Most destinations written to at once.
 const PARALLEL_DESTINATIONS: usize = 8;
 
@@ -102,6 +106,8 @@ pub struct BackupSettings {
     pub local_dir: Option<PathBuf>,
     pub accounts: Vec<AccountId>,
     pub keep_last: u32,
+    /// Minutes between scheduled checkpoints; `None` means no schedule.
+    pub schedule_minutes: Option<u32>,
 }
 
 /// One backup destination.
@@ -151,6 +157,8 @@ pub enum BackupError {
     AccountRemoved(AccountId),
     #[error("keep_last must be 1 to {MAX_KEEP_LAST}")]
     InvalidKeepLast,
+    #[error("the schedule must be 15 to 10080 minutes")]
+    InvalidSchedule,
     #[error("invalid backup option: {0}")]
     InvalidOption(&'static str),
     #[error("the loaded key is not this pool's active key")]
@@ -232,7 +240,39 @@ async fn fresh_dir(dir: &Path) -> Result<(), BackupError> {
         .map_err(BackupError::Staging)
 }
 
-/// Reads and validates the backup settings.
+/// Makes `accounts` the backup accounts; each must exist and not be removed.
+async fn replace_accounts(
+    conn: &mut SqliteConnection,
+    accounts: &HashSet<AccountId>,
+) -> Result<(), BackupError> {
+    for &account in accounts {
+        let lifecycle: Option<String> =
+            sqlx::query_scalar("SELECT lifecycle FROM accounts WHERE id = ?")
+                .bind(account.get())
+                .fetch_optional(&mut *conn)
+                .await?;
+        match lifecycle.as_deref() {
+            None => return Err(BackupError::AccountNotFound(account)),
+            Some(l) if l == Lifecycle::Removed.as_str() => {
+                return Err(BackupError::AccountRemoved(account));
+            }
+            Some(_) => {}
+        }
+    }
+    sqlx::query("DELETE FROM backup_accounts")
+        .execute(&mut *conn)
+        .await?;
+    for account in accounts {
+        sqlx::query("INSERT INTO backup_accounts (account_id) VALUES (?)")
+            .bind(account.get())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Reads and validates the destinations and retention; the schedule is
+/// read by [`Backups::settings`] only.
 async fn read_settings(conn: &mut SqliteConnection) -> Result<BackupSettings, BackupError> {
     let (local_dir, keep_last): (Option<String>, i64) =
         sqlx::query_as("SELECT local_dir, keep_last FROM backup_settings WHERE singleton = 1")
@@ -247,6 +287,7 @@ async fn read_settings(conn: &mut SqliteConnection) -> Result<BackupSettings, Ba
         accounts: accounts.into_iter().map(AccountId::new).collect(),
         keep_last: u32::try_from(keep_last)
             .map_err(|_| BackupError::Corrupt("keep_last".into()))?,
+        schedule_minutes: None,
     })
 }
 
@@ -362,7 +403,19 @@ impl Backups {
         in_transaction(
             &self.reader,
             BEGIN_READ,
-            async |conn: &mut SqliteConnection| read_settings(conn).await,
+            async |conn: &mut SqliteConnection| {
+                let mut settings = read_settings(conn).await?;
+                let schedule: Option<i64> = sqlx::query_scalar(
+                    "SELECT schedule_minutes FROM backup_settings WHERE singleton = 1",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                settings.schedule_minutes = schedule
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| BackupError::Corrupt("schedule_minutes".into()))?;
+                Ok(settings)
+            },
         )
         .await
     }
@@ -437,38 +490,49 @@ impl Backups {
             .ok_or_else(|| invalid("not valid UTF-8"))
     }
 
+    /// Replaces every setting at once: all are checked before any changes.
+    pub async fn set_settings(&self, settings: &BackupSettings) -> Result<(), BackupError> {
+        let dir = match &settings.local_dir {
+            None => None,
+            Some(dir) => Some(self.validate_local_dir(dir).await?),
+        };
+        if !(1..=MAX_KEEP_LAST).contains(&settings.keep_last) {
+            return Err(BackupError::InvalidKeepLast);
+        }
+        if settings
+            .schedule_minutes
+            .is_some_and(|m| !SCHEDULE_MINUTES.contains(&m))
+        {
+            return Err(BackupError::InvalidSchedule);
+        }
+        let unique: HashSet<AccountId> = settings.accounts.iter().copied().collect();
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                replace_accounts(conn, &unique).await?;
+                sqlx::query(
+                    "UPDATE backup_settings SET local_dir = ?, keep_last = ?, \
+                     schedule_minutes = ? WHERE singleton = 1",
+                )
+                .bind(dir.as_deref())
+                .bind(i64::from(settings.keep_last))
+                .bind(settings.schedule_minutes.map(i64::from))
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            },
+        )
+        .await
+    }
+
     /// Replaces the set of accounts that receive checkpoints.
     pub async fn set_accounts(&self, accounts: &[AccountId]) -> Result<(), BackupError> {
         let unique: HashSet<AccountId> = accounts.iter().copied().collect();
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
-            async |conn: &mut SqliteConnection| {
-                for &account in &unique {
-                    let lifecycle: Option<String> =
-                        sqlx::query_scalar("SELECT lifecycle FROM accounts WHERE id = ?")
-                            .bind(account.get())
-                            .fetch_optional(&mut *conn)
-                            .await?;
-                    match lifecycle.as_deref() {
-                        None => return Err(BackupError::AccountNotFound(account)),
-                        Some(l) if l == Lifecycle::Removed.as_str() => {
-                            return Err(BackupError::AccountRemoved(account));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                sqlx::query("DELETE FROM backup_accounts")
-                    .execute(&mut *conn)
-                    .await?;
-                for account in &unique {
-                    sqlx::query("INSERT INTO backup_accounts (account_id) VALUES (?)")
-                        .bind(account.get())
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                Ok(())
-            },
+            async |conn: &mut SqliteConnection| replace_accounts(conn, &unique).await,
         )
         .await
     }
@@ -522,7 +586,14 @@ impl Backups {
             return Err(BackupError::InProgress);
         }
         let _busy = Busy(&self.busy);
-        let settings = self.settings().await?;
+        // Destinations and retention only: a checkpoint never needs the
+        // schedule.
+        let settings = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| read_settings(conn).await,
+        )
+        .await?;
         let mut destinations: Vec<Destination> = Vec::new();
         if let Some(dir) = &settings.local_dir {
             destinations.push(Destination::Local(dir.clone()));

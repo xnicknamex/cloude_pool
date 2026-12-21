@@ -22,7 +22,8 @@ use cloude_pool::namespace::{
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{
-    BackendSet, CleanupReport, CopyDepth, Pool, PoolError, PoolKeys, PoolOptions, ShardState,
+    AccountUnavailable, BackendSet, CleanupReport, CopyDepth, Pool, PoolError, PoolKeys,
+    PoolOptions, ShardState,
 };
 use common::{TestPool, data, p, raw_pool};
 
@@ -96,6 +97,16 @@ impl World {
 
     /// Opens the content pool with fresh fault wrappers on every account.
     async fn open(&mut self, options: PoolOptions) -> cloude_pool::storage::pool::RecoveryReport {
+        self.open_without(options, &[]).await
+    }
+
+    /// [`World::open`] with `away` unavailable, as if their plugin were
+    /// missing from this run.
+    async fn open_without(
+        &mut self,
+        options: PoolOptions,
+        away: &[AccountId],
+    ) -> cloude_pool::storage::pool::RecoveryReport {
         let registry = Registry::new(&self.pool.store);
         let mut set = BackendSet::new();
         self.faults.clear();
@@ -104,7 +115,12 @@ impl World {
                 let disk = registry.open_localdisk(&account).await.unwrap();
                 let faulty = FaultyBackend::new(disk, Arc::clone(&self.clock) as Arc<dyn Clock>);
                 self.faults.insert(account.id, faulty.faults());
-                set.insert(account.id, Arc::new(faulty));
+                if away.contains(&account.id) {
+                    let reason = AccountUnavailable::PluginMissing("away".into());
+                    set.insert_unavailable(account.id, reason);
+                } else {
+                    set.insert(account.id, Arc::new(faulty));
+                }
             }
         }
         let keys = PoolKeys::new(KeyId::new(self.key_id), DataKey::from_bytes([7; 32]));
@@ -1827,4 +1843,71 @@ async fn a_failed_copy_publishes_nothing_and_abandons_what_it_staged() {
     assert!(abandoned >= 1, "{abandoned}");
     assert_eq!(w.stored_objects(), objects_before);
     assert_eq!(w.reserved_rows().await, 0);
+}
+
+/// M4-2: where a version's shards are. A complete host, a partial host
+/// with a failed shard, and a host too small to be placed on at all.
+#[tokio::test]
+async fn placement_counts_complete_partial_and_unplaced_hosts() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    let b = w.host("b", 5).await;
+    let small = w.host("small", 2).await;
+    w.open_small().await;
+    // Every attempt at one of b's shards fails for good.
+    let failing = w.accounts(b)[2];
+    w.faults[&failing].fail_puts_before_store(2);
+    let bytes = data(MIB, 30);
+    let version = w.put_file("/f", &[a, b, small], &bytes).await;
+    let placement = w.pool().placement(version).await.unwrap().unwrap();
+    assert_eq!((placement.data_shards, placement.total_shards), (3, 5));
+    let expected = placement.stripes * 5;
+    let on = |host: HostId| placement.accounts.iter().filter(move |s| s.host == host);
+    let stored = |host| on(host).map(|s| s.stored).sum::<u64>();
+    assert_eq!(stored(a), expected);
+    assert_eq!(on(a).count(), 5);
+    assert!(on(a).all(|s| s.available && s.unknown == 0 && s.absent == 0));
+    assert_eq!(on(a).map(|s| s.indexes).fold(0, |m, i| m | i), 0b11111);
+    let bytes_on_a: u64 = on(a).map(|s| s.stored_bytes).sum();
+    assert!(bytes_on_a > MIB, "{bytes_on_a}");
+    assert!(stored(b) < expected, "{placement:?}");
+    assert!(
+        on(b).any(|s| s.account == failing && s.absent >= 1),
+        "{placement:?}"
+    );
+    assert_eq!(on(small).count(), 0, "an undersized host gets no rows");
+    assert_eq!(placement.min_available_indexes, 5);
+
+    // An empty file has no placement.
+    let empty = w.put_file("/e", &[a], b"").await;
+    assert_eq!(w.pool().placement(empty).await.unwrap(), None);
+}
+
+/// Shards on unavailable accounts are counted as stored but not readable
+/// now: the weakest stripe's available indexes fall with each account away.
+#[tokio::test]
+async fn placement_protection_counts_only_available_accounts() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open_small().await;
+    let version = w.put_file("/f", &[host], &data(MIB, 31)).await;
+    let accounts = w.accounts(host).to_vec();
+    for (away, min) in [(0, 5), (2, 3), (3, 2)] {
+        w = w.restart().await;
+        w.open_without(
+            PoolOptions {
+                frames_per_stripe: Some(SMALL_STRIPES),
+                ..PoolOptions::default()
+            },
+            &accounts[..away],
+        )
+        .await;
+        let placement = w.pool().placement(version).await.unwrap().unwrap();
+        assert_eq!(placement.min_available_indexes, min, "{away} away");
+        let unavailable = placement.accounts.iter().filter(|s| !s.available).count();
+        assert_eq!(unavailable, away);
+        // Unavailable is not missing: every shard still counts as stored.
+        let stored: u64 = placement.accounts.iter().map(|s| s.stored).sum();
+        assert_eq!(stored, placement.stripes * 5);
+    }
 }

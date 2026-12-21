@@ -83,7 +83,7 @@ cloude_pool/
     domain.rs                    # FUTURE: shared typed IDs/outcomes once needed
     metadata.rs                  # EXISTS: SQLite pools, migrations, snapshots
     namespace/                   # EXISTS: nodes, directories, paths, file versions; locks.rs (M3-2): persistent locks, Actor
-    backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore
+    backup/                      # EXISTS (M1b-5): settings, checkpoints, retention, restore; runs.rs (M4-4): run record, schedule, daemon handle
     auth/                        # EXISTS (M2-1): owner, sessions, devices, grants/fence
     hosts/                       # EXISTS (M1b-2): registry, localdisk (the built-in plugin since M4-0a), faults; re-exports the SDK contract; providers are external plugins (M8), never modules here
     storage/
@@ -101,12 +101,16 @@ cloude_pool/
       server.rs                  # EXISTS: bounded TLS accept loop, deadlines, drain
       tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
       admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
-      html.rs                    # EXISTS: escaping, page shell
+      html.rs                    # EXISTS: renders askama templates; serves the stylesheet (issue #4)
+      files.rs                   # EXISTS (M4-1): file browser over the namespace services /dav uses
+      backups.rs                 # EXISTS (M4-4): backup settings, back up now, checkpoints, runs
+      accounts.rs                # EXISTS (M4-3): host/account pages from plugin descriptors, check account
       dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
         failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
-  web/                           # FUTURE: embedded templates/static assets
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11)
+  templates/                     # EXISTS (issue #4): askama page templates, compiled into the binary
+  static/                        # EXISTS (issue #4): admin.css, embedded with include_str!
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set

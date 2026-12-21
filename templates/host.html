@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<nav class="crumbs" aria-label="Path"><a href="/admin/hosts">Hosts</a><span aria-hidden="true">/</span><strong aria-current="page">{{ title }}</strong></nav>
+<section class="card">
+<h1>{{ title }}</h1>
+<dl class="secret">
+<dt>Failure domain</dt><dd>{{ failure_domain }}</dd>
+<dt>Created</dt><dd>{{ created }}</dd>
+</dl>
+<h2>Accounts</h2>
+{% if no_run %}<p class="note warn">No data key yet: no account is opened in this run.</p>{% endif %}
+{% if accounts.is_empty() %}<p class="note">No accounts yet.</p>{% else %}
+<table>
+<thead><tr><th>Account</th><th>Plugin</th><th>Storage</th><th>Provider account</th><th class="num">Layout</th><th>Lifecycle</th><th>Availability</th><th>Capacity</th><th>Actions</th></tr></thead>
+<tbody>
+{% for a in accounts %}
+<tr><td>{{ a.label }}</td><td{% if a.plugin_problem %} class="warn"{% endif %}>{{ a.plugin }}</td><td>{{ a.storage }}</td><td>{{ a.provider_account }}</td><td class="num">{{ a.layout }}</td><td>{{ a.lifecycle }}</td><td{% if !a.available %} class="warn"{% endif %}>{{ a.availability }}</td><td>{{ a.capacity }}</td>
+<td>{% if let Some(enabled) = a.enabled %}{% if enabled %}{% call m::button(format!("/admin/accounts/{}/disable", a.id), "Disable", csrf, "secondary") %}{% endcall %}{% else %}{% call m::button(format!("/admin/accounts/{}/enable", a.id), "Enable", csrf, "secondary") %}{% endcall %}{% endif %}{% endif %}
+{% if a.can_check %}{% call m::button(format!("/admin/accounts/{}/check", a.id), "Check account", csrf, "secondary") %}{% endcall %}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p class="note">A host stores files once it has 5 accounts that can take data, small files from 3. "Check account" asks the account for its capacity (and its provider account, where its plugin needs one); it is the only action here that reaches the account's storage.</p>
+<h2>Add an account</h2>
+{% if add.is_empty() %}<p class="note">No plugin is enabled in this run.</p>{% else %}
+<ul>{% for p in add %}<li><a href="{{ p.href }}">{{ p.name }}</a></li>{% endfor %}</ul>
+{% endif %}
+<p class="note">A new account takes effect after restart.</p>
+</section>
+{% endblock %}

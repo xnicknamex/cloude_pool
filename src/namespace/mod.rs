@@ -39,6 +39,12 @@ impl NodeId {
     /// The root directory.
     pub const ROOT: NodeId = NodeId(1);
 
+    /// The id of a node as a client showed it back, for a [`NodePin`]; a
+    /// pin with a wrong id only makes its change fail.
+    pub fn new(raw: i64) -> Self {
+        Self(raw)
+    }
+
     pub fn get(self) -> i64 {
         self.0
     }
@@ -273,6 +279,17 @@ impl ListCursor {
     pub fn from_string(value: String) -> Self {
         Self(value)
     }
+}
+
+/// Totals over a directory's direct children ([`Namespace::dir_summary`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirSummary {
+    pub folders: u64,
+    pub files: u64,
+    /// Files of 0 bytes: namespace entries without content.
+    pub empty_files: u64,
+    /// Logical bytes of the files' current versions.
+    pub bytes: u64,
 }
 
 /// What a [`Namespace::delete`] call tombstoned, including the target itself.
@@ -583,6 +600,40 @@ impl Namespace {
             None
         };
         Ok(ListPage { entries, next })
+    }
+
+    /// Totals over the direct children of the directory at `path`: one
+    /// aggregate over that directory's entries, never its subtree.
+    pub async fn dir_summary(&self, path: &NamespacePath) -> Result<DirSummary, NamespaceError> {
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let dir = resolve_directory(conn, path).await?;
+                let (folders, files, empty_files, bytes): (i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(n.kind = 'directory'), 0), \
+                     COALESCE(SUM(n.kind = 'file'), 0), \
+                     COALESCE(SUM(n.kind = 'file' AND v.size_bytes = 0), 0), \
+                     COALESCE(SUM(v.size_bytes), 0) \
+                     FROM nodes n LEFT JOIN file_versions v ON v.id = n.current_version_id \
+                     WHERE n.parent_id = ? AND n.deleted_at_ms IS NULL",
+                )
+                .bind(dir.id)
+                .fetch_one(&mut *conn)
+                .await?;
+                let count = |n: i64| {
+                    u64::try_from(n)
+                        .map_err(|_| NamespaceError::Corrupt(format!("negative count {n}")))
+                };
+                Ok(DirSummary {
+                    folders: count(folders)?,
+                    files: count(files)?,
+                    empty_files: count(empty_files)?,
+                    bytes: count(bytes)?,
+                })
+            },
+        )
+        .await
     }
 
     /// Creates an empty directory. The parent must exist. Acts as

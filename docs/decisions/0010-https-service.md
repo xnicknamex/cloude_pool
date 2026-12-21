@@ -193,8 +193,9 @@ client and http-body-util are dev-dependencies for the tests.
 
 **Every response** carries:
 - `Strict-Transport-Security: max-age=31536000`;
-- `Content-Security-Policy: default-src 'none'; form-action 'self';
-  frame-ancestors 'none'; base-uri 'none'`;
+- `Content-Security-Policy: default-src 'none'; style-src 'self';
+  form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (`style-src`
+  since 2026-12-21, issue #4);
 - `X-Content-Type-Options: nosniff`;
 - `X-Frame-Options: DENY`;
 - `Referrer-Policy: no-referrer`;
@@ -204,9 +205,18 @@ client and http-body-util are dev-dependencies for the tests.
 
 M3 revisits caching for file reads.
 
-**Pages:**
-- They are server-rendered HTML with no scripts or styles.
-- Every dynamic value is escaped, quotes included.
+**Pages (owner decision 2026-12-21, issue #4: option 2 of 3):**
+- They are server-rendered from compile-time askama templates
+  (`templates/`), which escape every value by default, quotes included.
+  No page builds HTML by hand.
+- One embedded stylesheet, `GET /static/admin.css` (public, since the
+  login page uses it); the CSP allows styles from this origin only. No
+  inline styles, no external resources.
+- The file browser (M4-1, `src/http/files.rs`) is described in
+  `docs/namespace-and-mirrors.md` section 4.
+- No scripts; the CSP names no script source. The options not chosen:
+  hand-written HTML without styles (as in M2), and templates plus a small
+  embedded script.
 - A new device's app password appears once, on the creation response. It is
   never shown again and is never put in a URL.
 
