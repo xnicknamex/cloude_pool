@@ -54,6 +54,17 @@ dropped, a request ignored, the run record unbounded, the schedule not
 saved or not range-checked, "running" never shown, a run allowed with
 backups off, copy problems hidden, a non-atomic save.
 
+**rclone mounts on the M4 branch** (`m4-ui` at `d3c7c31`, run
+2026-12-21 from WSL2; rclone v1.76.0, the M3-4 copies):
+
+| Command | Result |
+|---|---|
+| `CLOUDE_POOL_RCLONE=... cargo test --locked --test mount -- --ignored --test-threads 2 --skip windows::` | **16 passed** (98 s) |
+| `CLOUDE_POOL_RCLONE=... CLOUDE_POOL_RCLONE_WINDOWS=... cargo test --locked --test mount -- --ignored --test-threads 1 windows::` | **13 passed** (274 s) |
+
+No rclone process or mount was left afterwards. A mount against a server
+running on Windows is still not tested.
+
 **Not tested:** the daemon loop itself in a running server (it waits up
 to a minute, then calls the tested `BackupHandle::step` and prints the
 run); "back up now" end to end over TLS. Visual check of the page with
