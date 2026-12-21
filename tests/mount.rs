@@ -337,6 +337,7 @@ async fn open_app(t: &TestPool) -> (Auth, Router) {
                 cloude_pool::plugins::PluginSet::builtin(),
             ),
             Some(dav),
+            None,
         ),
     )
 }

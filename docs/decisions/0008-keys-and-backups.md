@@ -151,6 +151,30 @@ CLI:
   recovery key from stdin. A source that is not an existing directory is
   refused, not created.
 
+## 3a. Backup page and schedule (M4-4, issue #8, 2026-12-21)
+
+- `serve` opens the backup service beside the pool once a data key
+  exists, with the same opened accounts.
+- `/admin/backups` (`src/http/backups.rs`) changes every setting at once
+  (`Backups::set_settings`: all checked before any changes): local
+  folder, accounts, checkpoints to keep, schedule. It shows the recovery
+  point (newest complete checkpoint and its age; a problem when there is
+  none or it is older than two scheduled intervals), the newest
+  checkpoints with each copy's state, and the newest runs with what
+  failed and why.
+- Migration 0009 adds `backup_settings.schedule_minutes` (15 to 10080,
+  default daily, NULL for none) and `backup_runs`, the record of each
+  manual or scheduled run (outcome complete, partial, or failed, and one
+  line per failed destination; the newest 100 are kept). A checkpoint
+  itself never reads the schedule.
+- One daemon task runs every backup (`BackupHandle`): a requested run
+  ("back up now" asks; the request returns at once), else a scheduled
+  one when a schedule and a destination are set and the last run started
+  a whole interval ago. It looks every minute and prints each run.
+  Stopping the server stops it; an interrupted checkpoint is marked
+  failed and cleaned up by the next `Backups::open`.
+- Restore stays the offline CLI operation of section 3.
+
 ## 4. Consequences and open points
 
 - **Recovery point is the last checkpoint.** Nothing schedules backups yet;

@@ -469,7 +469,8 @@ async fn settings_are_validated_and_backups_start_off() {
         BackupSettings {
             local_dir: None,
             accounts: Vec::new(),
-            keep_last: 7
+            keep_last: 7,
+            schedule_minutes: Some(1440),
         }
     );
     assert!(matches!(
@@ -530,7 +531,8 @@ async fn settings_are_validated_and_backups_start_off() {
         BackupSettings {
             local_dir: Some(nested.canonicalize().unwrap()),
             accounts,
-            keep_last: 3
+            keep_last: 3,
+            schedule_minutes: Some(1440),
         }
     );
     b.set_local_dir(None).await.unwrap();

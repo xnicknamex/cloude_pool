@@ -72,6 +72,7 @@ async fn app_with(limits: LoginLimits) -> App {
         limiter,
         cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
         None,
+        None,
     );
     App {
         _t: t,
@@ -917,6 +918,9 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/accounts/1/enable"),
         ("POST", "/admin/accounts/1/disable"),
         ("POST", "/admin/accounts/1/check"),
+        ("GET", "/admin/backups"),
+        ("POST", "/admin/backups/settings"),
+        ("POST", "/admin/backups/run"),
     ] {
         let reply = send(
             &app,

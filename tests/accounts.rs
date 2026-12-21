@@ -87,7 +87,7 @@ impl Server {
         };
         let limiter = LoginLimiter::new(LoginLimits::default(), clock as Arc<dyn Clock>);
         let accounts = AccountAdmin::new(&t.store, plugins);
-        let router = router(auth.clone(), wall, limiter, accounts, dav);
+        let router = router(auth.clone(), wall, limiter, accounts, dav, None);
         let session = auth.login(USER, &password).await.unwrap();
         Self {
             router,

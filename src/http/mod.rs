@@ -13,6 +13,7 @@
 
 mod accounts;
 mod admin;
+mod backups;
 pub mod dav;
 mod files;
 mod guard;
@@ -34,6 +35,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 
 use crate::auth::Auth;
+use crate::backup::BackupHandle;
 use crate::clock::WallClock;
 
 pub use accounts::AccountAdmin;
@@ -59,6 +61,7 @@ pub(crate) struct AppState {
     limiter: LoginLimiter,
     dav: Option<Arc<dav::Dav>>,
     accounts: AccountAdmin,
+    backups: Option<BackupHandle>,
 }
 
 /// The complete application: every route, guard, and response header.
@@ -71,6 +74,7 @@ pub fn router(
     limiter: LoginLimiter,
     accounts: AccountAdmin,
     dav: Option<dav::Dav>,
+    backups: Option<BackupHandle>,
 ) -> Router {
     let state = AppState {
         auth,
@@ -78,6 +82,7 @@ pub fn router(
         limiter,
         dav: dav.map(Arc::new),
         accounts,
+        backups,
     };
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
@@ -111,6 +116,9 @@ pub fn router(
             get(accounts::new_account).post(accounts::add_account),
         )
         .route("/admin/accounts/{id}/check", post(accounts::check))
+        .route("/admin/backups", get(backups::page))
+        .route("/admin/backups/settings", post(backups::save))
+        .route("/admin/backups/run", post(backups::run))
         .route("/admin/accounts/{id}/{action}", post(accounts::set_enabled))
         .route("/admin/{*rest}", any(not_found))
         .route("/logout", post(admin::logout))

@@ -45,6 +45,10 @@ impl AccountAdmin {
         }
     }
 
+    pub(super) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
     /// A compiled plugin enabled in this run.
     fn enabled(&self, id: &str) -> Option<&'static dyn BackendPlugin> {
         self.plugins.get(id).filter(|_| self.plugins.is_enabled(id))

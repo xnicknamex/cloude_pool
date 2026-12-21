@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+<dl class="secret">
+<dt>Recovery point</dt><dd{% if recovery_problem %} class="warn"{% endif %}>{{ recovery }}</dd>
+<dt>Backups</dt><dd{% if off %} class="warn"{% endif %}>{% if off %}off: no folder and no accounts are chosen{% else %}on{% endif %}</dd>
+</dl>
+{% if busy %}<p class="note">A backup is running or about to start. Reload this page to see its result.</p>{% endif %}
+{% call m::button("/admin/backups/run", "Back up now", csrf, "") %}{% endcall %}
+<p class="note">A checkpoint is an encrypted copy of the metadata (names, settings, where every shard is). Restoring one is an offline command: <code>cloude_pool restore</code> into an empty state directory.</p>
+</section>
+
+<section class="card">
+<h2>Settings</h2>
+<form method="post" action="/admin/backups/settings">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Local folder <input name="local_dir" value="{{ local_dir }}"></label></p>
+<p class="note">An existing absolute folder outside the state directory and every account's folder. Empty for none.</p>
+<fieldset><legend>Accounts</legend>
+{% if accounts.is_empty() %}<p class="note">No accounts yet.</p>{% endif %}
+{% for a in accounts %}<p><label><input type="checkbox" name="account" value="{{ a.value }}"{% if a.selected %} checked{% endif %}> {{ a.label }}</label></p>{% endfor %}
+</fieldset>
+<p><label>Checkpoints to keep <input name="keep_last" value="{{ keep_last }}" inputmode="numeric" required></label></p>
+<p><label>Schedule <select name="schedule">{% for s in schedules %}<option value="{{ s.value }}"{% if s.selected %} selected{% endif %}>{{ s.label }}</option>{% endfor %}</select></label></p>
+<p class="note">Each destination gets a complete copy of every checkpoint. The next checkpoint uses these settings.</p>
+<p><button type="submit">Save settings</button></p>
+</form>
+</section>
+
+<section class="card">
+<h2>Recent runs</h2>
+{% if runs.is_empty() %}<p class="note">No backup has run yet.</p>{% else %}
+<table>
+<thead><tr><th>Started</th><th>Trigger</th><th>Outcome</th><th class="num">Checkpoint</th><th>Failures</th></tr></thead>
+<tbody>
+{% for r in runs %}
+<tr><td>{{ r.started }}</td><td>{{ r.trigger }}</td><td{% if r.problem %} class="warn"{% endif %}>{{ r.outcome }}</td><td class="num">{{ r.seq }}</td><td>{% for f in r.failures %}{{ f }}{% if !loop.last %}<br>{% endif %}{% endfor %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+
+<section class="card">
+<h2>Recent checkpoints</h2>
+{% if checkpoints.is_empty() %}<p class="note">No checkpoints yet.</p>{% else %}
+<table>
+<thead><tr><th class="num">Checkpoint</th><th>State</th><th>Created</th><th class="num">Bytes</th><th>Copies</th></tr></thead>
+<tbody>
+{% for c in checkpoints %}
+<tr><td class="num">{{ c.seq }}</td><td{% if c.problem %} class="warn"{% endif %}>{{ c.state }}</td><td>{{ c.created }}</td><td class="num">{{ c.bytes }}</td><td>{% for p in c.copies %}<span{% if p.problem %} class="warn"{% endif %}>{{ p.destination }}: {{ p.state }}</span>{% if !loop.last %}<br>{% endif %}{% endfor %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

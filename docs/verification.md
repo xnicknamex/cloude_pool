@@ -1,5 +1,67 @@
 # Verification record
 
+## M4-4: backup settings page and scheduled backups (issue #8, 2026-12-21)
+
+**Scope.** The backup page over the M1b-5 service, a schedule run by the
+daemon, and a record of every run (ADR 0008 section 3a). Migration 0009;
+no new dependency. Restore stays the offline CLI operation.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0009_backup_schedule.sql`: `backup_settings.schedule_minutes`
+  (default daily), `backup_runs`.
+- `src/backup/runs.rs` (new): `Backups::run`, `due`, `runs`,
+  `checkpoints`; `BackupHandle` (request, step, wait). `src/backup/mod.rs`:
+  `set_settings` (all settings checked before any changes);
+  `backup_now` reads destinations and retention only.
+- `src/http/backups.rs` (new), `templates/backups.html`; routes; `router`
+  takes the handle; `serve` opens the backup service beside the pool and
+  runs the daemon task beside the server.
+- Tests that build version-7 databases undo 0009 too
+  (`common::schema::undo_0009`); version assertions are 9.
+
+**Gate (issue #8):**
+- *Settings changed in the page are what the next checkpoint uses:*
+  `settings_changed_in_the_page_are_what_the_next_checkpoint_uses` (a
+  folder, then an account instead: each next checkpoint has exactly those
+  copies; retention 2 retires the first; a refused save changes nothing).
+- *A scheduled run that cannot reach a destination is reported, not
+  silent:* `a_scheduled_run_that_cannot_reach_a_destination_is_reported`
+  (a removed folder: the run is "partial", its record and the page name
+  the folder and the error, the copy is marked; only that folder: "failed",
+  the recovery point stays at the last complete checkpoint; due only after
+  a whole interval; never without a schedule).
+- Also: `the_run_record_is_bounded` (100 runs), the page without a data
+  key (501), device credentials refused on the three routes, `serve`
+  opening the backup service in the restored-checkpoint binary test.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **424 passed, 0 failed, 33 ignored**, three runs (before: 419) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 13 mutants, all **killed**: interval or schedule-off
+ignored, partial shown complete, failed shown partial, failure detail
+dropped, a request ignored, the run record unbounded, the schedule not
+saved or not range-checked, "running" never shown, a run allowed with
+backups off, copy problems hidden, a non-atomic save.
+
+**Not tested:** the daemon loop itself in a running server (it waits up
+to a minute, then calls the tested `BackupHandle::step` and prints the
+run); "back up now" end to end over TLS. Visual check of the page with
+headless Chrome, light scheme only.
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens.
+
 ## M4-3: host and account administration (issue #7, 2026-12-21)
 
 **Scope.** Host and account pages built from the compiled plugins'

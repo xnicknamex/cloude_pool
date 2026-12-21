@@ -502,7 +502,10 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
-    let dav = open_dav(store, clock.clone(), plugins).await?;
+    let (dav, backups) = match open_dav(store, clock.clone(), plugins).await? {
+        Some((dav, backups)) => (Some(dav), Some(backups)),
+        None => (None, None),
+    };
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
     let loaded = crate::http::tls::load(tls, store.state_dir(), now)?;
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -523,8 +526,9 @@ async fn serve_store(
         Arc::new(crate::clock::SystemClock::new()),
     );
     let cleanup = dav.as_ref().map(crate::http::dav::Dav::cleanup);
+    let daemon = backups.clone().map(|b| backup_daemon(b, clock.clone()));
     let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
-    let app = crate::http::router(auth, clock, limiter, accounts, dav);
+    let app = crate::http::router(auth, clock, limiter, accounts, dav, backups);
     let server = crate::http::server::serve(
         listener,
         loaded.config,
@@ -532,26 +536,73 @@ async fn serve_store(
         crate::http::server::Limits::default(),
         shutdown_signal(),
     );
-    // The cleanup ends with the server; the next start finishes its work.
-    match cleanup {
-        Some(cleanup) => tokio::select! {
-            biased;
-            () = server => {}
-            () = cleanup => {}
-        },
-        None => server.await,
+    // The cleanup and the backup daemon end with the server; the next
+    // start finishes their work (an interrupted checkpoint is marked
+    // failed and cleaned up by `Backups::open`).
+    let background = async move {
+        tokio::join!(
+            async {
+                match cleanup {
+                    Some(cleanup) => cleanup.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match daemon {
+                    Some(daemon) => daemon.await,
+                    None => std::future::pending().await,
+                }
+            },
+        );
+    };
+    tokio::select! {
+        biased;
+        () = server => {}
+        () = background => {}
     }
     say!(stdout, "stopped");
     Ok(())
 }
 
-/// The WebDAV service over the content pool, or `None` (with a notice)
-/// while no data key exists. Recovery from the previous run happens here.
+/// How often the backup daemon looks at its schedule.
+const BACKUP_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs backups when the schedule says so or the owner asks, one at a
+/// time, and reports each run. Never ends.
+async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWallClock>) {
+    loop {
+        backups.wait(BACKUP_TICK).await;
+        let Some(now) = clock.unix_ms() else {
+            say!(stdout, "backup: the system clock is unavailable");
+            continue;
+        };
+        match backups.step(now).await {
+            Ok(Some(run)) => {
+                say!(
+                    stdout,
+                    "backup ({:?}): {}",
+                    run.trigger,
+                    run.outcome.as_str()
+                );
+                for line in run.detail.lines() {
+                    say!(stdout, "backup failed for {line}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => say!(stdout, "backup: {e}"),
+        }
+    }
+}
+
+/// The WebDAV service over the content pool and the backup service, or
+/// `None` (with a notice) while no data key exists. Recovery from the
+/// previous run happens here.
 async fn open_dav(
     store: &MetadataStore,
     clock: Arc<SystemWallClock>,
     plugins: &PluginSet,
-) -> Result<Option<crate::http::dav::Dav>, Box<dyn std::error::Error>> {
+) -> Result<Option<(crate::http::dav::Dav, crate::backup::BackupHandle)>, Box<dyn std::error::Error>>
+{
     use crate::storage::pool::{BackendSet, Pool, PoolOptions};
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
@@ -589,15 +640,20 @@ async fn open_dav(
             host.label
         );
     }
+    let (backups, cleanup) = crate::backup::Backups::open(
+        store,
+        keys.clone(),
+        backends.clone(),
+        crate::backup::BackupOptions::default(),
+    )
+    .await?;
+    say!(stdout, "backups: opened; cleanup: {cleanup:?}");
     let (pool, report) =
         Pool::open_with_clock(store, keys, backends, PoolOptions::default(), clock.clone()).await?;
     say!(stdout, "WebDAV: pool opened; recovery: {report:?}");
-    Ok(Some(crate::http::dav::Dav::new(
-        store,
-        pool,
-        clock,
-        crate::http::dav::DavOptions::default(),
-    )))
+    let dav =
+        crate::http::dav::Dav::new(store, pool, clock, crate::http::dav::DavOptions::default());
+    Ok(Some((dav, crate::backup::BackupHandle::new(backups))))
 }
 
 /// Completes on Ctrl-C, or on SIGTERM where it exists. A signal source

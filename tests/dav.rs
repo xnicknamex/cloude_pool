@@ -281,6 +281,7 @@ async fn serve(
         limiter,
         cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
         Some(dav),
+        None,
     );
     (auth, router, faults, cleanup)
 }
@@ -1716,6 +1717,7 @@ async fn without_a_data_key_dav_answers_501() {
         wall,
         limiter,
         cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
+        None,
         None,
     );
     let reply = app
