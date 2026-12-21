@@ -39,6 +39,12 @@ impl NodeId {
     /// The root directory.
     pub const ROOT: NodeId = NodeId(1);
 
+    /// The id of a node as a client showed it back, for a [`NodePin`]; a
+    /// pin with a wrong id only makes its change fail.
+    pub fn new(raw: i64) -> Self {
+        Self(raw)
+    }
+
     pub fn get(self) -> i64 {
         self.0
     }

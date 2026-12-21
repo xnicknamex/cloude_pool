@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<nav class="crumbs" aria-label="Path">
+{% for c in crumbs %}{% if !loop.first %}<span aria-hidden="true">/</span>{% endif %}{% if loop.last %}<strong aria-current="page">{{ c.name }}</strong>{% else %}<a href="{{ c.href }}">{{ c.name }}</a>{% endif %}{% endfor %}
+</nav>
+
+{% if is_dir %}
+<section class="card">
+<h1>{{ title }}</h1>
+{% if entries.is_empty() %}<p class="note">{% if first.is_some() %}No more entries.{% else %}This folder is empty.{% endif %}</p>{% else %}
+<table>
+<thead><tr><th>Name</th><th>Type</th><th class="num">Size (bytes)</th><th>Modified</th></tr></thead>
+<tbody>
+{% for e in entries %}
+<tr><td><a href="{{ e.href }}">{{ e.name }}{% if e.is_dir %}/{% endif %}</a></td><td>{% if e.is_dir %}Folder{% else %}File{% endif %}</td><td class="num">{{ e.size }}</td><td>{{ e.modified }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p class="pager">{% if let Some(first) = first %}<a href="{{ first }}">First page</a>{% endif %}{% if let Some(next) = next %}<a href="{{ next }}">Next page</a>{% endif %}</p>
+<h2>New folder</h2>
+<form method="post" action="/admin/files-do/mkdir">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="parent" value="{{ path }}">
+<p><label>Name <input name="name" required></label> <button type="submit">Create</button></p>
+</form>
+</section>
+{% endif %}
+
+{% if let Some(file) = file %}
+<section class="card">
+<h1>{{ title }}</h1>
+<dl class="secret">
+<dt>Size</dt><dd>{{ file.size }} bytes</dd>
+<dt>Modified</dt><dd>{{ file.modified }}</dd>
+</dl>
+<p><a href="{{ file.download }}" download>Download</a></p>
+</section>
+{% endif %}
+
+{% if !is_root %}
+<section class="card">
+<h2>Change this {% if is_dir %}folder{% else %}file{% endif %}</h2>
+<p class="note">Changes never replace an existing entry, and are refused if a mount client holds a lock here.</p>
+<form method="post" action="/admin/files-do/rename">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="node" value="{{ pin.node }}"><input type="hidden" name="version" value="{{ pin.version }}">
+<p><label>New name <input name="name" value="{{ title }}" required></label> <button type="submit">Rename</button></p>
+</form>
+<form method="post" action="/admin/files-do/move">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="node" value="{{ pin.node }}"><input type="hidden" name="version" value="{{ pin.version }}">
+<p><label>Move into folder <input name="to" placeholder="/path/to/folder" required></label> <button type="submit">Move</button></p>
+</form>
+<form method="post" action="/admin/files-do/delete">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="node" value="{{ pin.node }}"><input type="hidden" name="version" value="{{ pin.version }}">
+<p>{% if is_dir %}Deleting a folder deletes everything in it.{% else %}Deleting removes the file from the pool's tree.{% endif %}
+<button type="submit" class="danger">Delete</button></p>
+</form>
+</section>
+{% endif %}
+{% endblock %}

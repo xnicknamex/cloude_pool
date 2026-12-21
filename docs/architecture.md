@@ -102,6 +102,7 @@ cloude_pool/
       tls.rs                     # EXISTS: owner PEM or generated self-signed certificate
       admin.rs                   # EXISTS: login, device/session page; full UI M4 (admin/)
       html.rs                    # EXISTS: renders askama templates; serves the stylesheet (issue #4)
+      files.rs                   # EXISTS (M4-1): file browser over the namespace services /dav uses
       dav/                       # EXISTS (M3-3): own WebDAV handler (ADR 0011 section 3): methods, If header, XML, error map
         failed.rs                # EXISTS (M3-4): failed uploads guard against rclone's cleanup DELETE (ADR 0011 section 4)
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin

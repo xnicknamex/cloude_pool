@@ -13,6 +13,7 @@
 
 mod admin;
 pub mod dav;
+mod files;
 mod guard;
 mod html;
 mod limit;
@@ -88,6 +89,13 @@ pub fn router(
             post(admin::revoke_other_sessions),
         )
         .route("/admin/sessions/{id}/revoke", post(admin::revoke_session))
+        .route("/admin/files", get(files::browse))
+        .route("/admin/files/", get(files::browse))
+        .route("/admin/files/{*rest}", get(files::browse))
+        .route("/admin/files-do/mkdir", post(files::mkdir))
+        .route("/admin/files-do/rename", post(files::rename))
+        .route("/admin/files-do/move", post(files::move_entry))
+        .route("/admin/files-do/delete", post(files::delete))
         .route("/admin/{*rest}", any(not_found))
         .route("/logout", post(admin::logout))
         .route("/api", any(not_found))

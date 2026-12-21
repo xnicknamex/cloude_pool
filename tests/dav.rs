@@ -2569,3 +2569,316 @@ async fn a_session_download_outlives_the_idle_limit_but_not_a_logout() {
         "the download ran to its end"
     );
 }
+
+// ------------------------------------------------------------ file browser
+
+/// The owner's browser session: the cookie header and its CSRF token.
+async fn browser(app: &App) -> (String, String) {
+    let session = app
+        .auth
+        .login(USER, &Password::new(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={}", *session.token.to_text());
+    (cookie, session.token.csrf_token())
+}
+
+async fn browse(app: &App, cookie: &str, path: &str) -> Reply {
+    app.send(
+        request("GET", path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// A browser form POST from our own origin.
+async fn submit(
+    app: &App,
+    (cookie, csrf): &(String, String),
+    action: &str,
+    fields: &[(&str, &str)],
+) -> Reply {
+    let mut fields = fields.to_vec();
+    fields.push(("csrf", csrf));
+    app.send(
+        request("POST", &format!("/admin/files-do/{action}"))
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(serde_urlencoded::to_string(&fields).unwrap()))
+            .unwrap(),
+    )
+    .await
+}
+
+/// The hidden `node` and `version` fields of an entry's page.
+fn pin_fields(page: &Reply) -> (String, String) {
+    let text = page.text();
+    let field = |name: &str| {
+        let start = text.find(&format!("name=\"{name}\" value=\"")).unwrap() + name.len() + 15;
+        text[start..start + text[start..].find('"').unwrap()].to_owned()
+    };
+    (field("node"), field("version"))
+}
+
+/// M4-1 gate: the browser and a mount see one tree, empty directories
+/// included, whichever side changes it.
+#[tokio::test]
+async fn the_browser_and_a_mount_change_one_tree() {
+    let app = App::new().await;
+    let session = browser(&app).await;
+    let made = submit(
+        &app,
+        &session,
+        "mkdir",
+        &[("parent", "/"), ("name", "docs")],
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::SEE_OTHER, "{}", made.text());
+    assert_eq!(made.header("location"), Some("/admin/files/"));
+    let listing = app.propfind("/dav/", "1", "").await.text();
+    assert!(listing.contains("<D:href>/dav/docs/</D:href>"), "{listing}");
+
+    // An empty directory made by the mount shows in the browser.
+    let mkcol = app
+        .send(
+            app.req("MKCOL", "/dav/docs/empty")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(mkcol.status, StatusCode::CREATED);
+    let page = browse(&app, &session.0, "/admin/files/docs/").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.text()
+            .contains(r#"<a href="/admin/files/docs/empty/">empty/</a>"#),
+        "{}",
+        page.text()
+    );
+
+    // Renamed in the browser, seen by the mount.
+    let empty = browse(&app, &session.0, "/admin/files/docs/empty/").await;
+    let (node, version) = pin_fields(&empty);
+    assert_eq!(version, "");
+    let fields = [
+        ("path", "/docs/empty"),
+        ("node", &node),
+        ("version", ""),
+        ("name", "leer"),
+    ];
+    let renamed = submit(&app, &session, "rename", &fields).await;
+    assert_eq!(renamed.status, StatusCode::SEE_OTHER, "{}", renamed.text());
+    assert_eq!(
+        app.propfind("/dav/docs/empty", "0", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.propfind("/dav/docs/leer", "0", "").await.status,
+        StatusCode::MULTI_STATUS
+    );
+
+    // A file put by the mount, moved by the browser, read by the mount.
+    app.put("/dav/f.txt", b"hello").await;
+    let page = browse(&app, &session.0, "/admin/files/f.txt").await;
+    assert!(page.text().contains("5 bytes"), "{}", page.text());
+    assert!(page.text().contains(r#"href="/dav/f.txt""#));
+    let (node, version) = pin_fields(&page);
+    let fields = [
+        ("path", "/f.txt"),
+        ("node", &node),
+        ("version", &version),
+        ("to", "/docs/leer"),
+    ];
+    let moved = submit(&app, &session, "move", &fields).await;
+    assert_eq!(moved.status, StatusCode::SEE_OTHER, "{}", moved.text());
+    assert_eq!(moved.header("location"), Some("/admin/files/docs/leer/"));
+    assert_eq!(app.get("/dav/docs/leer/f.txt").await.body, b"hello");
+
+    // Deleted in the browser with everything in it.
+    let docs = browse(&app, &session.0, "/admin/files/docs/").await;
+    let (node, _) = pin_fields(&docs);
+    let fields = [("path", "/docs"), ("node", &node), ("version", "")];
+    let deleted = submit(&app, &session, "delete", &fields).await;
+    assert_eq!(deleted.status, StatusCode::SEE_OTHER, "{}", deleted.text());
+    assert_eq!(
+        app.get("/dav/docs/leer/f.txt").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        browse(&app, &session.0, "/admin/files/docs/").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A browser change names the entry as its page showed it, never replaces
+/// an entry, and honors a mount client's lock.
+#[tokio::test]
+async fn browser_changes_are_pinned_never_replace_and_honor_locks() {
+    let app = App::new().await;
+    let session = browser(&app).await;
+    app.put("/dav/f", b"one").await;
+    let (node, version) = pin_fields(&browse(&app, &session.0, "/admin/files/f").await);
+
+    // Replaced since the page was shown: refused, nothing changes.
+    app.put("/dav/f", b"two").await;
+    let stale = [("path", "/f"), ("node", &node), ("version", &version)];
+    let reply = submit(&app, &session, "delete", &stale).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(reply.text().contains("changed since this page was shown"));
+    assert_eq!(app.get("/dav/f").await.body, b"two");
+
+    // A rename onto an existing name replaces nothing.
+    app.put("/dav/g", b"gee").await;
+    let (node, version) = pin_fields(&browse(&app, &session.0, "/admin/files/f").await);
+    let fields = [
+        ("path", "/f"),
+        ("node", &node),
+        ("version", &version),
+        ("name", "g"),
+    ];
+    let reply = submit(&app, &session, "rename", &fields).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(app.get("/dav/g").await.body, b"gee");
+
+    // A device's lock refuses the owner's browser too.
+    let lock = app
+        .send(
+            app.req("LOCK", "/dav/f")
+                .header("timeout", "Second-60")
+                .body(Body::from(LOCKINFO))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(lock.status, StatusCode::OK, "{}", lock.text());
+    let fields = [
+        ("path", "/f"),
+        ("node", &node),
+        ("version", &version),
+        ("name", "h"),
+    ];
+    let reply = submit(&app, &session, "rename", &fields).await;
+    assert_eq!(reply.status, StatusCode::LOCKED, "{}", reply.text());
+    assert_eq!(app.get("/dav/f").await.body, b"two");
+
+    // The root can be neither renamed nor deleted, and a forged path or
+    // name is refused before the namespace sees it.
+    let root_page = browse(&app, &session.0, "/admin/files/").await.text();
+    assert!(!root_page.contains("files-do/delete"), "{root_page}");
+    let reply = submit(
+        &app,
+        &session,
+        "delete",
+        &[("path", "/"), ("node", "1"), ("version", "")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    for name in ["..", "a/b", "nul", "", "<b>", "a\"b"] {
+        let reply = submit(&app, &session, "mkdir", &[("parent", "/"), ("name", name)]).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{name:?}: {}",
+            reply.text()
+        );
+    }
+    // Without a session's CSRF token, nothing happens.
+    let reply = submit(
+        &app,
+        &(session.0.clone(), "forged".into()),
+        "mkdir",
+        &[("parent", "/"), ("name", "x")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.propfind("/dav/x", "0", "").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// Names with ampersands, apostrophes, percent signs, and Unicode are
+/// escaped in pages, encoded in links, and reach the same entry through
+/// both doors. (`<`, `>`, and `"` are not allowed in names at all; see
+/// the previous test.)
+#[tokio::test]
+async fn names_round_trip_escaped_through_both_doors() {
+    let app = App::new().await;
+    let session = browser(&app).await;
+    let name = "a & 'ü' 100% 日本";
+    let made = submit(&app, &session, "mkdir", &[("parent", "/"), ("name", name)]).await;
+    assert_eq!(made.status, StatusCode::SEE_OTHER, "{}", made.text());
+    let root = browse(&app, &session.0, "/admin/files/").await.text();
+    assert!(root.contains("a &#38; &#39;ü&#39; 100% 日本/"), "{root}");
+    let encoded = "a%20%26%20%27%C3%BC%27%20100%25%20%E6%97%A5%E6%9C%AC";
+    let href = format!("/admin/files/{encoded}/");
+    assert!(root.contains(&format!(r#"href="{href}""#)), "{root}");
+    let page = browse(&app, &session.0, &href).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.text()
+            .contains("<h1>a &#38; &#39;ü&#39; 100% 日本</h1>"),
+        "{}",
+        page.text()
+    );
+    // The rename field shows the name escaped inside its attribute.
+    assert!(
+        page.text()
+            .contains(r#"value="a &#38; &#39;ü&#39; 100% 日本""#)
+    );
+    let dav = app.propfind(&format!("/dav/{encoded}"), "0", "").await;
+    assert_eq!(dav.status, StatusCode::MULTI_STATUS);
+    // A path the mount would refuse is refused here too.
+    for bad in [
+        "/admin/files/a%2Fb",
+        "/admin/files/%FF",
+        "/admin/files/%3Cb%3E",
+    ] {
+        assert_eq!(
+            browse(&app, &session.0, bad).await.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+}
+
+/// Listings are pages of at most 100 entries, linked by a cursor.
+#[tokio::test]
+async fn browser_listings_are_paginated() {
+    let app = App::new().await;
+    let session = browser(&app).await;
+    app.send(app.req("MKCOL", "/dav/many").body(Body::empty()).unwrap())
+        .await;
+    for i in 0..230 {
+        let path = format!("/dav/many/d{i:03}");
+        let reply = app
+            .send(app.req("MKCOL", &path).body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED);
+    }
+    let mut seen = Vec::new();
+    let mut url = "/admin/files/many/".to_owned();
+    let mut pages = 0;
+    loop {
+        let page = browse(&app, &session.0, &url).await.text();
+        pages += 1;
+        let rows: Vec<String> = page
+            .match_indices(r#"<a href="/admin/files/many/d"#)
+            .map(|(at, _)| page[at + 22..at + 32].to_owned())
+            .collect();
+        assert!(rows.len() <= 100, "{}", rows.len());
+        seen.extend(rows);
+        let Some(at) = page.find(r#"<a href="/admin/files/many/?after="#) else {
+            break;
+        };
+        let start = at + 9;
+        url = page[start..start + page[start..].find('"').unwrap()].to_owned();
+        assert!(page.contains("Next page"));
+    }
+    assert_eq!(pages, 3);
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 230);
+}

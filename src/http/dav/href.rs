@@ -40,11 +40,16 @@ pub enum HrefError {
 
 /// The namespace path of a request path such as `/dav/My%20Files/a.txt`.
 pub fn path_of(uri_path: &str) -> Result<NamespacePath, HrefError> {
-    let rest = if uri_path == PREFIX {
+    path_under(PREFIX, uri_path)
+}
+
+/// [`path_of`] for a space mounted at `prefix` (the file browser's too).
+pub(crate) fn path_under(prefix: &str, uri_path: &str) -> Result<NamespacePath, HrefError> {
+    let rest = if uri_path == prefix {
         ""
     } else {
         uri_path
-            .strip_prefix(PREFIX)
+            .strip_prefix(prefix)
             .and_then(|r| r.strip_prefix('/'))
             .ok_or(HrefError::OutsideDav)?
     };
@@ -87,7 +92,12 @@ pub fn destination(value: &str, host: Option<&str>) -> Result<NamespacePath, Hre
 
 /// The href of `path`, with a trailing slash for a collection.
 pub fn href(path: &NamespacePath, collection: bool) -> String {
-    let mut out = String::from(PREFIX);
+    href_under(PREFIX, path, collection)
+}
+
+/// [`href`] for a space mounted at `prefix`.
+pub(crate) fn href_under(prefix: &str, path: &NamespacePath, collection: bool) -> String {
+    let mut out = String::from(prefix);
     for name in path.components() {
         out.push('/');
         out.extend(utf8_percent_encode(name.as_str(), SEGMENT));

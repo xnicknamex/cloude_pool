@@ -897,6 +897,12 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/devices"),
         ("POST", "/admin/devices/revoke-all"),
         ("POST", "/logout"),
+        ("GET", "/admin/files/"),
+        ("GET", "/admin/files/a"),
+        ("POST", "/admin/files-do/mkdir"),
+        ("POST", "/admin/files-do/rename"),
+        ("POST", "/admin/files-do/move"),
+        ("POST", "/admin/files-do/delete"),
     ] {
         let reply = send(
             &app,

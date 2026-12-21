@@ -212,6 +212,8 @@ M3 revisits caching for file reads.
 - One embedded stylesheet, `GET /static/admin.css` (public, since the
   login page uses it); the CSP allows styles from this origin only. No
   inline styles, no external resources.
+- The file browser (M4-1, `src/http/files.rs`) is described in
+  `docs/namespace-and-mirrors.md` section 4.
 - No scripts; the CSP names no script source. The options not chosen:
   hand-written HTML without styles (as in M2), and templates plus a small
   embedded script.

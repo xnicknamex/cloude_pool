@@ -109,6 +109,22 @@ name, type, logical size, modified time, availability, desired host set, verifie
 coverage, exceptions, and relevant job progress. Do not load an unbounded whole
 filesystem into one response. Escape labels and filenames. Require owner login.
 
+**As implemented (M4-1, issue #5, 2026-12-21).** `/admin/files/<path>`
+lists a directory in pages of 100 entries, linked by a cursor, with
+breadcrumbs, name, type, logical size, and modified time; a file's page
+shows its size, modification time, and a download link to `/dav`. Paths
+are decoded exactly like `/dav` request paths, so a path the mount
+refuses is refused here too. New folder, rename (same directory), move
+(into a named directory), and delete (with the subtree) are POST forms
+to `/admin/files-do/*` with the session's CSRF token from our own
+origin. Each change runs through the namespace services `/dav` uses, as
+the owner's session: the fence is re-checked and mount clients' locks
+are honored in the change's transaction (423 otherwise). A change names
+the entry as its page showed it (node id and current version, a
+`NodePin`); an entry replaced or replaced since is refused with 409. The
+browser never replaces an existing entry. Availability, desired hosts,
+coverage, and jobs come with M4-2 and later milestones.
+
 A file detail view shows its current committed version, stripe profile, and:
 
 | Host | Desired? | Coverage/status | Accounts used | Action |

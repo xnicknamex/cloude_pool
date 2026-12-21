@@ -1,5 +1,69 @@
 # Verification record
 
+## M4-1: file browser over the shared namespace services (issue #5, 2026-12-21)
+
+**Scope.** `/admin/files/<path>` lists directories page by page and shows
+files; new folder, rename, move, and delete are forms posted to
+`/admin/files-do/*`. No migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `src/http/files.rs` (new), `templates/files.html`, routes in
+  `src/http/mod.rs`, a link from the overview, styles.
+- `src/http/dav/href.rs`: `path_under`/`href_under`, so the browser decodes
+  and encodes paths exactly like `/dav`.
+- `NodeId::new` (public), for pins a page sends back; `Dav::namespace`.
+- `docs/namespace-and-mirrors.md` section 4 ("As implemented"),
+  `docs/architecture.md`, ADR 0010 section 7.
+
+**Gate (issue #5):**
+- *Browser and mount observe the same tree, including empty directories,
+  after changes from either side:* `the_browser_and_a_mount_change_one_tree`
+  (browser mkdir seen by PROPFIND; MKCOL of an empty directory seen by the
+  browser; browser rename and move seen and read through `/dav`; browser
+  delete of a subtree, then 404 on both sides).
+- *Safe pagination:* `browser_listings_are_paginated` (230 entries: three
+  pages of at most 100, each entry once).
+- *Names escaped and round-trip:* `names_round_trip_escaped_through_both_doors`
+  (`a & 'ü' 100% 日本`: escaped in text and attributes, percent-encoded in
+  links, the same entry through `/dav`). Markup and double quotes cannot
+  occur: the naming profile refuses `<`, `>`, and `"`, and the browser
+  answers 400 (`browser_changes_are_pinned_never_replace_and_honor_locks`).
+- *A mount credential is refused on every admin route:* the new routes
+  were added to `device_credentials_never_administer`.
+- Also: a page shown before the file was replaced cannot delete it (409);
+  a rename never replaces an entry (409); a device's lock refuses the
+  owner's browser (423); the root has no change forms and cannot be
+  deleted; a forged CSRF token changes nothing (403).
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **408 passed, 0 failed, 33 ignored**, twice (before: 404) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 6 mutants: delete without its pin, move replacing,
+page size 1000, names rendered `|safe`, no next-page link: **killed**.
+A move run as the system actor instead of the owner's session
+**survived**: the session guard refuses an ended session before the
+change starts, and the system actor honors locks too, so only a
+revocation racing the change (between guard and commit) would show it.
+The fence itself is tested in the namespace tests; its wiring here is not.
+
+**Visual check.** Folder and file pages screenshotted with headless
+Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests (the "same tree" gate
+item is tested through the router, not through a real mount), dark
+scheme, narrow screens.
+
 ## Admin pages from templates, one stylesheet (issue #4, 2026-12-21)
 
 **Scope.** The owner chose option 2 of issue #4: server-rendered pages
