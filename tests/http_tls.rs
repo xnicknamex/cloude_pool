@@ -1109,7 +1109,7 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
 
     // A restore revokes every credential, so the mount needs a new one.
     let (store, _) = common::open_at(state.path()).await;
-    assert_eq!(store.schema_version().await.unwrap(), 10);
+    assert_eq!(store.schema_version().await.unwrap(), 11);
     let device = Auth::new(&store, clock(), AuthPolicy::default())
         .unwrap()
         .create_device("mount", Capability::ReadOnly, None)
@@ -1118,12 +1118,12 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
     store.close().await;
 
     let server = ServeChild::start(state.path()).await;
-    // The backup service opens beside the pool (M4-4).
-    let opened = server
-        .lines
-        .iter()
-        .any(|l| l.starts_with("backups: opened"));
-    assert!(opened, "{:?}", server.lines);
+    // The backup service (M4-4) and the mirror jobs (M5-2) open beside
+    // the pool.
+    for service in ["backups: opened", "mirrors: opened"] {
+        let opened = server.lines.iter().any(|l| l.starts_with(service));
+        assert!(opened, "{service}: {:?}", server.lines);
+    }
     let reply = server
         .dav("GET", "/dav/kept.txt", &device.password.to_text(), "")
         .await;

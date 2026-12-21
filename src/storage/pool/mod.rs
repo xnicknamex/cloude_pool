@@ -26,6 +26,7 @@
 
 mod copy;
 mod dropped;
+mod mirror;
 mod read;
 mod rows;
 mod write;
@@ -59,6 +60,7 @@ use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPoli
 
 pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use dropped::StagedGuard;
+pub use mirror::{MirrorClaim, MirrorOutcome};
 pub use write::StagedWrite;
 
 /// Most transfers one operation runs at once.

@@ -300,6 +300,11 @@ impl Dav {
         &self.pool
     }
 
+    /// The pool, shared with the mirror worker.
+    pub fn shared_pool(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
+    }
+
     pub(crate) fn registry(&self) -> &Registry {
         &self.registry
     }

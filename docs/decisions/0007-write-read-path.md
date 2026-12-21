@@ -28,6 +28,10 @@ plus backup/restore, are M1b-5.
     stripe never share an account.
   - Rows are inserted only as `planned`, for a staged version.
   - Only a staged version gains `stored` copies.
+  - *Amended by ADR 0013 section 3 (migration 0011, M5-2):* a committed
+    version also gains rows and `stored` copies through a running mirror
+    job for its host, and rows carry an attempt number with at most one
+    row per slot that is not `absent`.
   - **Default acknowledgement:** a version with content cannot become
     `committed` unless one host has every k+m shard of every stripe
     `stored`. This also guards `Namespace::commit_version`.

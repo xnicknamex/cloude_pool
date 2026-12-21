@@ -280,25 +280,70 @@ pub(crate) async fn reserve_in(
             purpose,
             policy,
         );
-        if let Ok(placement) = &plan.outcome {
-            for total in &placement.totals {
-                sqlx::query(
-                    "INSERT INTO capacity_reservations \
-                     (version_id, account_id, bytes, objects, created_at_ms) \
-                     VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(version.get())
-                .bind(total.account.get())
-                .bind(to_i64(total.bytes)?)
-                .bind(to_i64(total.objects)?)
-                .bind(now_ms)
-                .execute(&mut *conn)
-                .await?;
-            }
-        }
+        insert_reservations(conn, version, &plan, now_ms).await?;
         plans.push(plan);
     }
     Ok(plans)
+}
+
+/// Plans and reserves `host` for a mirror copy of a committed version
+/// (ADR 0013 section 3). The caller holds the version's running mirror job
+/// for `host` and has checked that no shard of the version may exist there:
+/// earlier reservations of the version on the host's accounts are replaced.
+/// A mirror leaves the repair headroom free, as a write does.
+pub(crate) async fn reserve_mirror_in(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    identity: &VersionIdentity,
+    host: HostId,
+    unavailable: &HashSet<AccountId>,
+    policy: PlacementPolicy,
+    now_ms: i64,
+) -> Result<HostPlan, PlacementError> {
+    sqlx::query(
+        "DELETE FROM capacity_reservations WHERE version_id = ? \
+         AND account_id IN (SELECT id FROM accounts WHERE host_id = ?)",
+    )
+    .bind(version.get())
+    .bind(host.get())
+    .execute(&mut *conn)
+    .await?;
+    let candidates = host_candidates(conn, host, unavailable).await?;
+    let plan = plan_host(
+        host,
+        &candidates,
+        identity.profile(),
+        StripeSizes::of(identity)?,
+        Purpose::Write,
+        policy,
+    );
+    insert_reservations(conn, version, &plan, now_ms).await?;
+    Ok(plan)
+}
+
+async fn insert_reservations(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    plan: &HostPlan,
+    now_ms: i64,
+) -> Result<(), PlacementError> {
+    if let Ok(placement) = &plan.outcome {
+        for total in &placement.totals {
+            sqlx::query(
+                "INSERT INTO capacity_reservations \
+                 (version_id, account_id, bytes, objects, created_at_ms) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(version.get())
+            .bind(total.account.get())
+            .bind(to_i64(total.bytes)?)
+            .bind(to_i64(total.objects)?)
+            .bind(now_ms)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Capacity observations and reservations over a [`MetadataStore`].

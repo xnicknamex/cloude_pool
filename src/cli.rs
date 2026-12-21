@@ -502,9 +502,9 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
-    let (dav, backups) = match open_dav(store, clock.clone(), plugins).await? {
-        Some((dav, backups)) => (Some(dav), Some(backups)),
-        None => (None, None),
+    let (dav, backups, mirrors) = match open_dav(store, clock.clone(), plugins).await? {
+        Some((dav, backups, mirrors)) => (Some(dav), Some(backups), Some(mirrors)),
+        None => (None, None, None),
     };
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
     let loaded = crate::http::tls::load(tls, store.state_dir(), now)?;
@@ -527,6 +527,7 @@ async fn serve_store(
     );
     let cleanup = dav.as_ref().map(crate::http::dav::Dav::cleanup);
     let daemon = backups.clone().map(|b| backup_daemon(b, clock.clone()));
+    let mirror = mirrors.map(|m| mirror_daemon(m, clock.clone()));
     let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
     let app = crate::http::router(auth, clock, limiter, accounts, dav, backups);
     let server = crate::http::server::serve(
@@ -536,9 +537,10 @@ async fn serve_store(
         crate::http::server::Limits::default(),
         shutdown_signal(),
     );
-    // The cleanup and the backup daemon end with the server; the next
-    // start finishes their work (an interrupted checkpoint is marked
-    // failed and cleaned up by `Backups::open`).
+    // The cleanup, the backup daemon, and the mirror worker end with the
+    // server; the next start finishes their work (an interrupted checkpoint
+    // is marked failed and cleaned up by `Backups::open`; an interrupted
+    // mirror job is queued again by `Mirrors::open`).
     let background = async move {
         tokio::join!(
             async {
@@ -550,6 +552,12 @@ async fn serve_store(
             async {
                 match daemon {
                     Some(daemon) => daemon.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match mirror {
+                    Some(mirror) => mirror.await,
                     None => std::future::pending().await,
                 }
             },
@@ -594,15 +602,49 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
     }
 }
 
-/// The WebDAV service over the content pool and the backup service, or
+/// How often the mirror worker reconciles without being nudged.
+const MIRROR_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reconciles mirror policy and runs mirror jobs, first at once and then
+/// every [`MIRROR_TICK`], reporting what each step did. Never ends.
+async fn mirror_daemon(mirrors: crate::mirrors::Mirrors, clock: Arc<SystemWallClock>) {
+    loop {
+        match clock.unix_ms() {
+            None => say!(stdout, "mirrors: the system clock is unavailable"),
+            Some(now) => match mirrors.step(now).await {
+                Ok(report) if report.is_empty() => {}
+                Ok(report) => say!(
+                    stdout,
+                    "mirrors: {} queued, {} done, {} blocked, {} stopped, {} obsolete",
+                    report.queued,
+                    report.done,
+                    report.blocked,
+                    report.stopped,
+                    report.obsolete
+                ),
+                Err(e) => say!(stdout, "mirrors: {e}"),
+            },
+        }
+        mirrors.wait(MIRROR_TICK).await;
+    }
+}
+
+/// The WebDAV service over the content pool, the backup service, and the
+/// mirror jobs, or
 /// `None` (with a notice) while no data key exists. Recovery from the
 /// previous run happens here.
 async fn open_dav(
     store: &MetadataStore,
     clock: Arc<SystemWallClock>,
     plugins: &PluginSet,
-) -> Result<Option<(crate::http::dav::Dav, crate::backup::BackupHandle)>, Box<dyn std::error::Error>>
-{
+) -> Result<
+    Option<(
+        crate::http::dav::Dav,
+        crate::backup::BackupHandle,
+        crate::mirrors::Mirrors,
+    )>,
+    Box<dyn std::error::Error>,
+> {
     use crate::storage::pool::{BackendSet, Pool, PoolOptions};
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
@@ -653,7 +695,13 @@ async fn open_dav(
     say!(stdout, "WebDAV: pool opened; recovery: {report:?}");
     let dav =
         crate::http::dav::Dav::new(store, pool, clock, crate::http::dav::DavOptions::default());
-    Ok(Some((dav, crate::backup::BackupHandle::new(backups))))
+    let mirrors = crate::mirrors::Mirrors::open(store, dav.shared_pool()).await?;
+    say!(stdout, "mirrors: opened");
+    Ok(Some((
+        dav,
+        crate::backup::BackupHandle::new(backups),
+        mirrors,
+    )))
 }
 
 /// Completes on Ctrl-C, or on SIGTERM where it exists. A signal source

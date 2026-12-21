@@ -28,6 +28,7 @@ pub use locks::{
 use locks::{Scope, drop_locks_in_subtree, require_unlocked};
 pub use path::{Name, NamespacePath, PathError};
 pub use policy::MirrorChoice;
+pub(crate) use policy::effective_targets;
 
 /// Largest page [`Namespace::list_dir`] returns.
 pub const MAX_LIST_LIMIT: u32 = 1000;

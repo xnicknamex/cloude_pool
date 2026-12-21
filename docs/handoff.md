@@ -1,6 +1,12 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-17: M4-0b-2 (accounts opened one by one with reasons,
+Updated 2026-12-21: M4 is complete and merged (PR #20, `cf67234`; gate #9
+accepted by the owner). M5 has started on branch `m5-mirrors`, pushed, no
+pull request yet (owner's instruction): M5-1 mirror policy (`9f4de91`,
+issue #22) and M5-2 mirror jobs (issue #23), with the owner decisions of
+#21 in ADR 0013 and an owner-approved amendment of ADR 0007 (committed
+mirror copies, migration 0011). CI has not run on that branch yet.
+Before that, 2026-12-17: M4-0b-2 (accounts opened one by one with reasons,
 issue #2) and M4-0b-3 (`--plugins`, the plugin listing, provider-account
 confirmation, issue #3) implemented on Linux, which completes M4-0b. Before that M4-0b-1 (migration 0008, issue
 #1; merged in `c6bff2b`, CI green on Linux and Windows). Before that (2026-12-16): planned work and its progress moved to GitHub
@@ -41,10 +47,18 @@ is written down here for the first time.
 | M4-0b-1 migration 0008 | Implemented 2026-12-17 (`16e9ae9`); CI green on Linux and Windows | ADR 0012 section 11 | `docs/verification.md` |
 | M4-0b-2 account opening with reasons | Implemented 2026-12-17, Linux only so far | ADR 0012 section 14 | `docs/verification.md` |
 | M4-0b-3 plugin allowlist, listing, provider accounts | Implemented 2026-12-17, Linux only so far | ADR 0012 sections 8, 10 | `docs/verification.md` |
+| M4 UI (templates #4, M4-1 to M4-4 #5-#8) | Merged 2026-12-21 (PR #20, `cf67234`); CI green on Linux and Windows; rclone mounts rerun (16 Linux, 13 Windows); **M4 gate #9 accepted by the owner** | ADR 0012 section 15, ADR 0008 section 3a | `docs/verification.md` |
+| M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
+| M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
 
 This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
+
+State after M5-2 (2026-12-21, Linux): `cargo test --locked --workspace
+--all-targets` gives 440 passed, 0 failed, 33 ignored, three runs; fmt,
+clippy (workspace and the SDK alone), and deny pass; audit was not rerun
+(no dependency changed since M4). Schema version 11.
 
 State after M4-0b-3 (2026-12-17, Linux): the same command as below gives
 380 passed, 0 failed, 33 ignored, plus the 9 `plugin_startup` cases; fmt,
@@ -90,8 +104,15 @@ HTTPS with login, a device/session page, and WebDAV on `/dav` (501 until
 `init-keys` has run). `add-local-account` adds local folders as simulated
 accounts (5 per host for files, 3 for small ones). rclone mounts work on
 Linux with the documented setup (`docs/access-and-mounting.md` section 6).
-There is no admin directory UI, no mirroring, and no scheduled backup yet. `CLAUDE.md` lists what must not be reported as
-working.
+Since M4: admin pages for files and versions (placements per host),
+hosts and accounts (created from plugin descriptors), and backups
+(settings, schedule, run now); scheduled backups run inside `serve`.
+Since M5-1/M5-2 (branch `m5-mirrors`): per-host include/exclude choices
+on directories and files (library API only, `Namespace::set_mirror_choice`;
+the pages are M5-4), writes go to their path's targets, and `serve` runs
+the mirror worker, which copies committed versions to targeted hosts
+without a complete copy. There is no mirror removal, repair, policy page,
+or job page yet. `CLAUDE.md` lists what must not be reported as working.
 
 ## 2. Owner decisions
 
@@ -364,13 +385,30 @@ data. What a new machine needs:
 Planned work is on GitHub, one milestone per roadmap phase:
 [M5 - Mirror policies and safe admin actions](https://github.com/xnicknamex/cloude_pool/milestone/2),
 then M6-M9. M4 is closed (gate #9 accepted 2026-12-21).
+- Work in progress is on branch `m5-mirrors` (pushed, no pull request
+  yet; the owner opens one when asked): M5-1 (#22) and M5-2 (#23) are
+  committed there. Their commits say `Closes #21`, `#22`, `#23`, so the
+  issues close when the branch is merged; until then they stay open.
+- Next: M5-3 (#24): Start mirroring, Repair missing copy, Remove host.
+  It must add what M5-2 leaves out (ADR 0013 section 3, "Not in M5-2"):
+  filling the missing slots of a partial copy (a host left partial by a
+  failed write is a blocked job, "repair it first"), copying an identical
+  verified shard before reconstructing, and safe removal with
+  `min_complete_mirrors` = 2 (owner decision).
+- Then M5-4 (#25): policy editor, previews, job pages; it replaces the
+  automatic root include of a new host with the confirmed offer (owner
+  decision 3 of #21) and nudges the worker after policy changes.
 - Take the lowest-numbered open `slice` issue whose dependencies are
   closed, and assign it first (section 3).
-- #21 (owner decision, answered 2026-12-21) is recorded in ADR 0013.
 - #26 is the M5 gate; #27-#30 are the gates of M6-M9, whose slice
   issues are written when each milestone starts. The owner closes gates.
 - `gh issue list --milestone "M5 - Mirror policies and safe admin actions"`
   shows the state.
+
+Things to know before running `serve` from `m5-mirrors` on an existing
+pool: migrations 0010 and 0011 cannot be undone by an older binary;
+every existing host becomes a root target, so the mirror worker starts
+copying versions that are not complete on every host at once.
 
 M4-0a is done (ADR 0012 section 18, "M4-0a as implemented"; `1619d9f`
 and `397780a`, CI green on Linux and Windows). The M3 gate was accepted

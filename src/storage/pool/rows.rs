@@ -148,6 +148,7 @@ pub(super) async fn insert_planned(
     Ok(())
 }
 
+/// Moves the slot's one row that may exist (not `absent`; ADR 0013).
 pub(super) async fn set_state(
     conn: &mut SqliteConnection,
     version: FileVersionId,
@@ -159,7 +160,8 @@ pub(super) async fn set_state(
 ) -> Result<(), PoolError> {
     let changed = sqlx::query(
         "UPDATE shard_objects SET state = ?, mac = COALESCE(?, mac) \
-         WHERE version_id = ? AND host_id = ? AND stripe = ? AND shard_index = ?",
+         WHERE version_id = ? AND host_id = ? AND stripe = ? AND shard_index = ? \
+         AND state <> 'absent'",
     )
     .bind(state.as_sql())
     .bind(mac.map(|m| m.as_slice()))

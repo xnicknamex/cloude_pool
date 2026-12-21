@@ -1,5 +1,86 @@
 # Verification record
 
+## M5-2: durable mirror jobs (issue #23, 2026-12-21)
+
+**Scope.** Backfill of committed versions to the hosts their policy
+targets: durable jobs, the reconciler, a bounded worker with a configurable
+count, cancel and retry, recovery at start, and the change to ADR 0007 the
+owner approved (ADR 0013 section 3). Migration 0011. No new dependency;
+`Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0011_mirror_jobs.sql`: `mirror_jobs`; `shard_objects`
+  rebuilt with `attempt` and partial unique indexes on live slots and live
+  objects; insert/update rules let a committed version gain rows only
+  under a running job of its host and attempt; reservations likewise.
+- `src/storage/pool/mirror.rs` (new): `Pool::mirror` (clean earlier
+  attempts, plan under the claim, decode and re-encode per stripe, MAC
+  check against the recorded copies, upload, record, settle usage).
+- `src/storage/placement`: `reserve_mirror_in`.
+- `src/mirrors.rs` (new): `Mirrors` (open with recovery, `step`,
+  `reconcile`, `cancel`, `retry`, `jobs`, `workers`/`set_workers`).
+- `serve` runs the worker (`mirrors: opened`; a step at start, then every
+  minute); `Dav::shared_pool`.
+- `rows::set_state` moves only a slot's live row.
+- Tests: the schema helpers undo 0011 (restoring the 0004 table and
+  rules); version assertions 10 -> 11.
+
+**Gate (issue #23):**
+- *Backfill converges:* `a_new_target_is_backfilled_and_serves_reads_alone`
+  (current and overwritten versions, nothing for an empty file; B alone
+  serves every file; a second pass finds nothing; usage counted once, no
+  reservation left).
+- *A full or undersized host stays a visible blocked target:*
+  `an_undersized_target_stays_blocked_and_is_retried_later` (reason shown,
+  nothing recorded on the host, retried only after 15 minutes, no second
+  job; a 1+2 file still fits).
+- *Policy change during an upload:*
+  `a_policy_change_or_cancel_during_a_run_stops_it_and_removes_its_upload`
+  (excluded mid-run: cancelled with the reason, B left empty; the owner's
+  cancel: same, and kept).
+- *Restart mid-job:* `an_interrupted_run_is_cleaned_up_and_finished_after_a_restart`
+  (stopped after some uploads, queued again at start, the old attempt
+  deleted, one copy; a stop after the last stripe keeps the copy).
+- *Duplicate submissions:* one job per version and host across repeated
+  passes (first test), retry refused for done jobs.
+- *Stale job, no double copies:*
+  `a_failed_run_leaves_nothing_and_a_retry_completes` (failed put: nothing
+  left, then a second attempt completes with exactly one copy),
+  `cancelled_jobs_wait_for_a_retry_or_a_policy_change`,
+  `open_jobs_of_deleted_files_and_excluded_hosts_become_obsolete`.
+- Also: `committed_versions_gain_shards_only_through_a_running_job`
+  (database rules: no job, wrong attempt, job not running, two live rows
+  in a slot, delete), `a_shard_that_encodes_differently_from_its_record_is_never_uploaded`,
+  `the_worker_count_is_a_bounded_setting`; `serve` prints
+  `mirrors: opened` (`tests/http_tls.rs`).
+
+**Results:**
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` and the
+  SDK alone: ok.
+- `cargo test --locked --workspace --all-targets`: 440 passed, 0 failed,
+  33 ignored, three runs; `tests/mirror_jobs.rs` alone three more runs.
+- `cargo deny --locked --workspace check`: advisories, bans, licenses,
+  sources ok.
+- Mutants (each applied alone in a copy; `mirror_jobs` and `pool` tests):
+  14 applied, 12 killed: claim check removed, MAC comparison removed,
+  cleanup skipped, usage not settled, complete hosts queued, cancelled
+  jobs queued again, obsolete jobs kept, the owner's cancel overwritten,
+  no requeue at start, live-slot index dropped (killed after adding a
+  same-slot case), trigger ignoring the job state for inserts and for
+  stores. Two survive as equivalent: the step's retry-time pre-filter
+  (the claim checks the time again) and `set_state` matching `absent`
+  rows (it runs only on versions that have attempt-0 rows alone).
+
+**Not executed:** CI (Linux, Windows) until pushed; rclone mounts (the
+mount path is unchanged; the worker runs beside it); `cargo audit` (no
+dependency change); the worker loop in a running `serve` beyond its
+start message; large pools (the reconciler's full scan is a marked
+shortcut).
+
 ## M5-1: mirror policy model and effective targets (issue #22, 2026-12-21)
 
 **Scope.** Per-host include/exclude/inherit choices on directories and

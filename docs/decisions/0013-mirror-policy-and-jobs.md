@@ -1,7 +1,7 @@
 # ADR 0013 - Mirror policy and reconciliation jobs
 
-Status: **accepted (owner decisions 2026-12-21, issue #21); M5-1
-implemented.** Implementation decisions within
+Status: **accepted (owner decisions 2026-12-21, issue #21); M5-1 and
+M5-2 implemented.** Implementation decisions within
 `docs/namespace-and-mirrors.md` sections 2-7, ADR 0006 (placement), and
 ADR 0007 (write path). Slices: M5-1 policy model (#22), M5-2 jobs (#23),
 M5-3 admin actions (#24), M5-4 pages (#25).
@@ -64,3 +64,73 @@ turns that into the confirmed offer of decision 3, with backfill by M5-2.
 policy pages. The file page still lists every host and shows an
 intentionally excluded host as "no copy"; M5-4 separates desired and
 actual copies there.
+
+## 3. Mirror jobs (M5-2, migration 0011, `src/mirrors.rs`, `src/storage/pool/mirror.rs`)
+
+**Change to ADR 0007 (owner approval 2026-12-21).** ADR 0007 let only a
+staged version gain shard rows and `stored` copies, and kept one row per
+(version, host, stripe, index). Mirroring needs both changed:
+- `shard_objects` gains `attempt` (0 for the version's write, n > 0 for
+  the nth mirror attempt on that host) and is rebuilt like 0008 (no
+  transaction, safe to run twice, foreign-key guard). Partial unique
+  indexes allow at most one row per slot, and one per (account, object
+  name), that is not `absent`, so a slot whose attempt ended `absent` can
+  be planned again.
+- A committed version gains `planned` rows, and `stored` changes, only
+  for a host and attempt that a `running` row of `mirror_jobs` names.
+  Capacity reservations for a committed version need the same job.
+- Unchanged: rows are never deleted, states only move forward, and a
+  commit still needs one complete host.
+
+**Data path (`Pool::mirror`).** Encoding is deterministic (frame-index
+nonces), so a mirror decodes the version through the verified read path
+and encodes each stripe again. Every new shard's MAC must equal the MAC
+recorded for its slot on every other host before it is uploaded;
+otherwise the run is blocked ("encodes differently") and uploads nothing.
+This needs k downloads per stripe. Copying an identical verified shard,
+which `docs/namespace-and-mirrors.md` section 5 lists first, is cheaper
+when only a few shards are missing; it is left to repair (M5-3, M6).
+
+**Each run:**
+1. Deletes objects that earlier mirror attempts left on the host while it
+   is not complete (rows `absent` once deleted; what cannot be deleted
+   blocks the run).
+2. In one transaction: checks the claim, the version (committed, file
+   not deleted), and that the host is still one of the file's targets;
+   a complete host ends here; a host holding a partial copy from the
+   version's own write is blocked ("repair it first", M5-3); otherwise
+   it reserves the host (`reserve_mirror_in`, the write headroom kept)
+   and plans every slot with the claim's attempt.
+3. Per stripe: encode, compare MACs, upload, then in one transaction
+   check the claim and policy again and record the outcomes. The last
+   stripe's transaction adds the host's new shards to observed usage and
+   ends its reservations.
+4. A run that does not complete deletes what it uploaded.
+
+**Jobs (`Mirrors`).**
+- States: queued, running, blocked, done, cancelled; one open job per
+  version and host (a partial unique index), so repeated scans and
+  requests converge on one job.
+- The reconciler queues a job for every committed version (current and
+  older retained ones) of a live file with content whose targets include
+  a host without a complete copy, in transactions of 500 versions without
+  I/O. It cancels open jobs whose file was deleted or whose host is no
+  longer a target. A full scan per pass is a marked shortcut.
+- A claim raises the job's attempt above every attempt on that version
+  and host. The worker runs the claimable jobs, `workers` at once (the
+  setting, 1-16, default 2); each runs once per step.
+- Outcomes: complete is done; blocked is retried after 15 minutes; a
+  stale run (claim lost, file deleted, host excluded) is cancelled with
+  the reason. A job the owner cancelled stays cancelled.
+- Cancelling stops new work only; a running job stops at its next
+  stripe and deletes its upload. A cancelled job is not queued again
+  until the policy generation changes or the owner retries it.
+- `Mirrors::open` puts jobs a previous run left running back in the
+  queue; their attempt is deleted when they next run. Staging is cleared
+  at every start.
+- `serve` runs the worker beside the backup daemon: a step at start, then
+  every minute or when nudged.
+
+**Not in M5-2.** No partial fill or repair of an incomplete host (M5-3),
+no removal (M5-3), no job pages (M5-4), no nudge from writes or policy
+changes yet (the minute tick finds them).

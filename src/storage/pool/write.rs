@@ -44,18 +44,18 @@ pub struct StagedWrite {
 
 type Placements = Vec<(HostId, Vec<Vec<AccountId>>)>;
 
-struct Upload {
-    host: HostId,
-    stripe: u64,
-    index: ShardIndex,
-    account: AccountId,
-    name: ObjectName,
-    path: PathBuf,
-    len: u64,
-    mac: [u8; TRAILER_LEN],
+pub(super) struct Upload {
+    pub(super) host: HostId,
+    pub(super) stripe: u64,
+    pub(super) index: ShardIndex,
+    pub(super) account: AccountId,
+    pub(super) name: ObjectName,
+    pub(super) path: PathBuf,
+    pub(super) len: u64,
+    pub(super) mac: [u8; TRAILER_LEN],
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     Stored,
     /// The object may exist; the row stays `planned`.
     Unknown(Option<BackendError>),
@@ -404,7 +404,7 @@ impl Pool {
 
     /// Encodes one stripe on a blocking worker into staging files, fed from
     /// the body through a bounded channel. Only ciphertext reaches disk.
-    async fn encode(
+    pub(super) async fn encode(
         &self,
         keys: Arc<VersionKeys>,
         stripe: u64,
@@ -464,7 +464,7 @@ impl Pool {
     }
 
     /// Puts one shard object, reconciling an ambiguous outcome.
-    async fn put_shard(
+    pub(super) async fn put_shard(
         &self,
         keys: &Arc<VersionKeys>,
         upload: &Upload,
