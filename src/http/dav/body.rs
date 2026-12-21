@@ -22,6 +22,8 @@ use tokio::io::{AsyncRead, DuplexStream, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Sleep;
 
+use crate::auth::Grant;
+use crate::metadata::FenceRejected;
 use crate::namespace::FileVersionId;
 use crate::storage::pool::{Pool, PoolError};
 
@@ -142,17 +144,50 @@ pub struct ReadStream {
     _permit: OwnedSemaphorePermit,
 }
 
+/// How a download notices that its credential ended: every `every`, the
+/// grant is checked on `reader`.
+pub struct Revocation {
+    pub reader: sqlx::SqlitePool,
+    pub grant: Grant,
+    pub every: Duration,
+}
+
+impl Revocation {
+    /// Returns once the credential has ended. A failed check is retried at
+    /// the next interval.
+    async fn ended(self) {
+        loop {
+            tokio::time::sleep(self.every).await;
+            let Ok(mut conn) = self.reader.acquire().await else {
+                continue;
+            };
+            if let Ok(true) = self.grant.ended(&mut conn).await {
+                return;
+            }
+        }
+    }
+}
+
 impl ReadStream {
+    /// A download that ends with an error once `revocation` finds its
+    /// credential revoked or expired. It is checked only while the stream is
+    /// polled: a client that stopped reading is ended by the stall limit.
     pub fn new(
         pool: Arc<Pool>,
         version: FileVersionId,
         range: Range<u64>,
         permit: OwnedSemaphorePermit,
+        revocation: Revocation,
     ) -> Self {
         let (mut sink, pipe) = tokio::io::duplex(PIPE_BYTES);
         let read: ReadFuture = Box::pin(async move {
             // `sink` is dropped when this future completes, which ends the pipe.
-            pool.read(version, range, &mut sink).await
+            tokio::select! {
+                result = pool.read(version, range, &mut sink) => result,
+                () = revocation.ended() => {
+                    Err(PoolError::Fenced(FenceRejected::CredentialInvalid))
+                }
+            }
         });
         Self {
             read: Some(read),

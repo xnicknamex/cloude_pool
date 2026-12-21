@@ -177,6 +177,16 @@ impl Limits {
         local: &str,
         depth: usize,
     ) -> Result<Element, XmlError> {
+        // The attribute value as written, with `&amp;` and character
+        // references; replies escape it again.
+        let ns = match ns.map(quick_xml::escape::unescape).transpose() {
+            Ok(ns) => ns,
+            Err(e) => return Err(XmlError::Malformed(format!("namespace: {e}"))),
+        };
+        if ns.as_deref().is_some_and(|ns| !ns.chars().all(is_xml_char)) {
+            return Err(XmlError::Malformed("a character XML does not allow".into()));
+        }
+        let ns = ns.as_deref();
         self.elements += 1;
         self.name_bytes += ns.map_or(0, str::len) + local.len();
         if self.elements > MAX_ELEMENTS || self.name_bytes > MAX_NAME_BYTES || depth >= MAX_DEPTH {
@@ -265,6 +275,17 @@ pub enum PropFind {
 }
 
 impl PropFind {
+    /// Whether the reply shows `lockdiscovery`, so it needs the live locks.
+    pub fn wants_locks(&self) -> bool {
+        match self {
+            Self::AllProp => true,
+            Self::PropName => false,
+            Self::Prop(names) => names
+                .iter()
+                .any(|n| n.ns.as_deref() == Some(DAV) && n.local == "lockdiscovery"),
+        }
+    }
+
     /// Bytes the requested names take in one entry's reply, at most: those
     /// of properties it does not have are written back.
     pub fn echo_bytes(&self) -> usize {
@@ -476,6 +497,35 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_namespace_is_kept_as_its_text_and_written_back_escaped_once() {
+        let PropFind::Prop(names) = propfind(
+            r#"<propfind xmlns="DAV:" xmlns:z="urn:a&amp;b&#x43;"><prop><z:p/></prop></propfind>"#,
+        )
+        .unwrap() else {
+            panic!("named properties");
+        };
+        assert_eq!(names[0].ns.as_deref(), Some("urn:a&bC"));
+        assert_eq!(names[0].empty_element(), r#"<p xmlns="urn:a&amp;bC"/>"#);
+        assert!(parse(r#"<a xmlns:z="urn:&#1;"><z:b/></a>"#).is_err());
+    }
+
+    #[test]
+    fn only_lock_discovery_needs_the_locks() {
+        assert!(PropFind::AllProp.wants_locks());
+        assert!(!PropFind::PropName.wants_locks());
+        let want = |body: &str| propfind(body).unwrap().wants_locks();
+        assert!(want(
+            r#"<propfind xmlns="DAV:"><prop><getetag/><lockdiscovery/></prop></propfind>"#
+        ));
+        assert!(!want(
+            r#"<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>"#
+        ));
+        assert!(!want(
+            r#"<propfind xmlns="DAV:" xmlns:z="urn:z"><prop><z:lockdiscovery/></prop></propfind>"#
+        ));
+    }
 
     #[test]
     fn propfind_bodies_parse_with_any_prefix() {

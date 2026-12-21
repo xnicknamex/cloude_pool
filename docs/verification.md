@@ -1,5 +1,56 @@
 # Verification record
 
+## WebDAV: revoked downloads, ETag conditions, lock loading, namespaces (2026-12-21)
+
+**Scope.** Step 3 of the plan after the code audit: findings 13, 15, and
+19, and a double-escaped namespace found while fixing finding 1. No
+migration, no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- **`src/http/dav/body.rs`, `src/auth/mod.rs`:** a download checks its
+  credential every `DavOptions::revocation_check` (60 s) and ends once it
+  is revoked or past its absolute expiry (`Grant::ended`). An owner
+  session's idle limit does not count.
+- **`src/http/dav/mod.rs`:** `If-Match` and `If-None-Match` read every
+  header line; `If-None-Match` compares weakly. PROPFIND loads the live
+  locks only for `allprop` or `lockdiscovery`.
+- **`src/http/dav/xml.rs`:** a namespace is unescaped when parsed, so it
+  is written back escaped once (`urn:a&amp;b`, not `urn:a&amp;amp;b`).
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **404 passed, 0 failed, 33 ignored**, twice (before: 398) |
+| `cargo deny --locked --workspace check` | exit 0 |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**New tests:**
+- `tests/dav.rs`: a device revoked mid-download ends the body with an
+  error, short of its length, while a valid device downloads everything;
+  an owner session's download continues past the idle limit and ends at
+  logout; a weak tag on a second `If-None-Match` line gives 304 on GET and
+  412 on PUT, and the file is unchanged.
+- Unit tests: header lines and comparisons; a namespace with `&amp;` and a
+  character reference; which PROPFIND bodies need the locks.
+
+**Mutation check.** 10 mutants: the revocation check never ends a
+download; an owner session always counts as ended; its idle limit counts;
+only the first header line is read; no weak comparison; weak comparison
+for `If-Match` too; the namespace is not unescaped; `allprop` or
+`lockdiscovery` gets no locks. **All killed.** The two session mutants
+first survived, before the session test existed.
+
+**Not run:** CI, Windows, and the rclone mount tests. No test shows that
+a PROPFIND without `lockdiscovery` skips the lock query; that is a cost,
+not a behavior.
+
 ## Backup fixes; a flaky test of the previous step (2026-12-21)
 
 **Scope.** Step 2 of the plan after the code audit: findings 7, 8, and 9.

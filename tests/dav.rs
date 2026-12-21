@@ -2417,3 +2417,155 @@ async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behin
         assert_eq!(app.simple("GET", path).await.status, StatusCode::NOT_FOUND);
     }
 }
+
+/// A device revoked while it downloads: the download ends at its next
+/// check, short of its length, instead of running to the end.
+#[tokio::test]
+async fn a_download_ends_once_its_device_is_revoked() {
+    let app = App::with(DavOptions {
+        revocation_check: Duration::from_millis(50),
+        ..DavOptions::default()
+    })
+    .await;
+    let bytes = data(8 * STRIPE as u64, 51);
+    app.put("/dav/f", &bytes).await;
+    let laptop = app
+        .auth
+        .create_device("laptop", Capability::ReadOnly, None)
+        .await
+        .unwrap();
+    let get = |credentials: &str| {
+        request("GET", "/dav/f")
+            .header(header::AUTHORIZATION, credentials)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let credentials = basic(&laptop.password.to_text());
+    let response = app.raw(get(&credentials)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    app.auth.revoke_device(laptop.device.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut received = first.len();
+    let mut ended_with_error = false;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) => received += chunk.len(),
+            Err(_) => {
+                ended_with_error = true;
+                break;
+            }
+        }
+    }
+    assert!(ended_with_error, "the download ran to its end");
+    assert!(received < bytes.len(), "{received} of {}", bytes.len());
+
+    // A device that stays valid downloads everything with the same check.
+    let ro = app.device(Capability::ReadOnly).await;
+    let response = app.raw(get(&ro)).await;
+    let mut body = response.into_body().into_data_stream();
+    let mut all = Vec::new();
+    while let Some(chunk) = body.next().await {
+        all.extend_from_slice(&chunk.unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(all, bytes);
+}
+
+/// A weak tag in `If-None-Match` is compared weakly (RFC 9110), on every
+/// line of the header.
+#[tokio::test]
+async fn if_none_match_compares_weakly_and_reads_every_line() {
+    let app = App::new().await;
+    let created = app.put("/dav/f", b"old").await;
+    let etag = created.header("etag").unwrap().to_owned();
+    let weak = format!("W/{etag}");
+    let reply = app
+        .send(
+            app.req("GET", "/dav/f")
+                .header("if-none-match", "\"1.1\"")
+                .header("if-none-match", &weak)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_MODIFIED);
+    let reply = app
+        .send(
+            app.req("PUT", "/dav/f")
+                .header("if-none-match", &weak)
+                .header(header::CONTENT_LENGTH, 3)
+                .body(Body::from("new"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(app.get("/dav/f").await.body, b"old");
+}
+
+/// A browser download through the owner's session: its idle limit does not
+/// end a download in progress, but logging out does.
+#[tokio::test]
+async fn a_session_download_outlives_the_idle_limit_but_not_a_logout() {
+    let app = App::with(DavOptions {
+        revocation_check: Duration::from_millis(50),
+        ..DavOptions::default()
+    })
+    .await;
+    let bytes = data(8 * STRIPE as u64, 52);
+    app.put("/dav/f", &bytes).await;
+    let session = app
+        .auth
+        .login(USER, &Password::new(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={}", *session.token.to_text());
+    let download = || async {
+        let request = request("GET", "/dav/f")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.raw(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().into_data_stream()
+    };
+    // Read everything left, slowly; `Err` if the stream ended with an error.
+    async fn rest(mut body: axum::body::BodyDataStream, mut got: Vec<u8>) -> Result<Vec<u8>, ()> {
+        while let Some(chunk) = body.next().await {
+            got.extend_from_slice(&chunk.map_err(|_| ())?);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(got)
+    }
+
+    let mut body = download().await;
+    let first = body.next().await.unwrap().unwrap().to_vec();
+    // Past the seven-day idle limit, within the thirty-day maximum.
+    app.clock.advance(Duration::from_secs(8 * 24 * 3600));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rest(body, first).await.unwrap(), bytes);
+
+    let session = app
+        .auth
+        .login(USER, &Password::new(PASSWORD).unwrap())
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={}", *session.token.to_text());
+    let response = app
+        .raw(
+            request("GET", "/dav/f")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap().to_vec();
+    app.auth.logout(&session.token).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        rest(body, first).await.is_err(),
+        "the download ran to its end"
+    );
+}

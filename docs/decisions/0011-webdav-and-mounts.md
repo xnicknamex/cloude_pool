@@ -312,7 +312,17 @@ locks; a shared `LOCK` gets 412. Dead properties are not stored.
 
 Live properties: `creationdate`, `displayname`, `getcontentlength`,
 `getcontenttype` (always `application/octet-stream`), `getetag`,
-`getlastmodified`, `lockdiscovery`, `resourcetype`, `supportedlock`.
+`getlastmodified`, `lockdiscovery`, `resourcetype`, `supportedlock`. The
+live locks are loaded only for `allprop` or a named `lockdiscovery`
+(2026-12-21).
+
+**ETag conditions (2026-12-21).** `If-Match` and `If-None-Match` count
+every line of the header, not only the first. `If-Match` compares
+strongly, so a weak tag never matches; `If-None-Match` compares weakly,
+so `W/"x"` matches `"x"` (RFC 9110 section 13.1). Before, a weak tag in
+`If-None-Match` on PUT did not stop the overwrite. A namespace in a
+request body is kept as its text (`&amp;` is `&`), and written back
+escaped once.
 Directories have no length, type, or ETag. The lock owner is parsed from
 the request and re-serialized when shown; text that does not parse is shown
 escaped.
@@ -340,6 +350,12 @@ escaped.
 - The body is a stream that drives `Pool::read` itself through a 64 KiB
   pipe. No task is spawned, a slow client slows the read, and a dropped
   response cancels it.
+- **Revocation (2026-12-21):** every `DavOptions::revocation_check`
+  (60 s), the download checks its credential. Once it is revoked or past
+  its absolute expiry, the body ends with an error. An owner session's
+  idle limit does not end a download in progress. The check runs only
+  while the client reads; a client that stopped reading is ended by the
+  stall limit (section 5).
 - The first window is read and verified before any header is sent, so
   content that cannot be read now gets a status (DAV-5), not a cut body.
 - A failure after the headers ends the body with an error. Hyper then
