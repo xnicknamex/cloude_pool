@@ -315,6 +315,38 @@ impl HostCopy {
     }
 }
 
+/// Where a version's shards are, for the admin detail view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub data_shards: u8,
+    pub total_shards: u8,
+    pub stripes: u64,
+    /// One entry per account holding rows of the version, by host then
+    /// account.
+    pub accounts: Vec<AccountShards>,
+    /// The fewest distinct shard indexes any stripe has stored on accounts
+    /// available in this run, over all hosts: the stripe is readable from
+    /// `data_shards` of them, so this minus `data_shards` more losses are
+    /// survived.
+    pub min_available_indexes: u8,
+}
+
+/// One account's shards of a version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountShards {
+    pub host: HostId,
+    pub account: AccountId,
+    pub stored: u64,
+    /// Planned shards whose upload outcome is not known.
+    pub unknown: u64,
+    pub absent: u64,
+    pub stored_bytes: u64,
+    /// Bit `i` set: index `i` is stored on this account in some stripe.
+    pub indexes: u8,
+    /// Whether the account has an opened backend in this run.
+    pub available: bool,
+}
+
 /// One shard that did not reach `stored` during a write.
 #[derive(Debug)]
 pub struct ShardFailure {
@@ -640,6 +672,41 @@ impl Pool {
         )
         .await?;
         self.delete_objects(version).await
+    }
+
+    /// Where the shards of `version` are, or `None` for a version without
+    /// content (an empty file).
+    // shortcut: walks every stored row of the version once (streamed, not
+    // held) to find the weakest stripe; a per-stripe counter table would
+    // make this constant if large files make detail pages slow.
+    pub async fn placement(&self, version: FileVersionId) -> Result<Option<Placement>, PoolError> {
+        let pool_id = self.pool_id;
+        let available = |account: AccountId| self.backends.get(account).is_some();
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let v = namespace::file_version_in(conn, version).await?;
+                let Some(identity) = rows::identity(conn, pool_id, version, v.size_bytes).await?
+                else {
+                    return Ok(None);
+                };
+                let mut accounts = rows::account_shards(conn, version).await?;
+                for a in &mut accounts {
+                    a.available = available(a.account);
+                }
+                let stripes = identity.stripe_count();
+                let min = rows::min_indexes(conn, version, stripes, &available).await?;
+                Ok(Some(Placement {
+                    data_shards: identity.profile().data_shards(),
+                    total_shards: identity.profile().total_shards(),
+                    stripes,
+                    accounts,
+                    min_available_indexes: min,
+                }))
+            },
+        )
+        .await
     }
 
     /// Per-host shard counts of a version (empty for a version without

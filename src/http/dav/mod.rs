@@ -294,6 +294,15 @@ impl Dav {
         &self.ns
     }
 
+    /// The pool, for the file browser's placement views.
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
     fn now_ms(&self) -> i64 {
         self.clock.unix_ms().unwrap_or(0)
     }

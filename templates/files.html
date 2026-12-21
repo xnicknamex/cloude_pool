@@ -9,12 +9,17 @@
 {% if is_dir %}
 <section class="card">
 <h1>{{ title }}</h1>
+{% if let Some(s) = summary %}
+<p class="note">Directly in this folder: {{ s.folders }} folders, {{ s.files }} files ({{ s.bytes }} bytes{% if s.empty_files > 0 %}; {{ s.empty_files }} empty{% endif %}).
+{% if s.namespace_only %}Namespace only: no file content is stored for its direct entries.{% endif %}
+Subfolders are not counted into these totals.</p>
+{% endif %}
 {% if entries.is_empty() %}<p class="note">{% if first.is_some() %}No more entries.{% else %}This folder is empty.{% endif %}</p>{% else %}
 <table>
-<thead><tr><th>Name</th><th>Type</th><th class="num">Size (bytes)</th><th>Modified</th></tr></thead>
+<thead><tr><th>Name</th><th>Type</th><th class="num">Size (bytes)</th><th>Modified</th><th>Copies</th></tr></thead>
 <tbody>
 {% for e in entries %}
-<tr><td><a href="{{ e.href }}">{{ e.name }}{% if e.is_dir %}/{% endif %}</a></td><td>{% if e.is_dir %}Folder{% else %}File{% endif %}</td><td class="num">{{ e.size }}</td><td>{{ e.modified }}</td></tr>
+<tr><td><a href="{{ e.href }}">{{ e.name }}{% if e.is_dir %}/{% endif %}</a></td><td>{% if e.is_dir %}Folder{% else %}File{% endif %}</td><td class="num">{{ e.size }}</td><td>{{ e.modified }}</td><td{% if e.copies_problem %} class="warn"{% endif %}>{{ e.copies }}</td></tr>
 {% endfor %}
 </tbody>
 </table>
@@ -37,6 +42,41 @@
 </dl>
 <p><a href="{{ file.download }}" download>Download</a></p>
 </section>
+
+{% if let Some(v) = file.version %}
+<section class="card">
+<h2>Current version</h2>
+<dl class="secret">
+<dt>Version</dt><dd>{{ v.id }}, committed {{ v.committed }}</dd>
+<dt>Encoding</dt><dd>{{ v.profile }} shards per stripe</dd>
+<dt>Stripes</dt><dd>{{ v.stripes }}</dd>
+<dt>Protection</dt><dd{% if !v.readable %} class="warn"{% endif %}>{{ v.protection }}</dd>
+<dt>Mirror backlog</dt><dd class="note">not tracked yet (mirror jobs arrive in M5)</dd>
+<dt>Last verification</dt><dd class="note">not tracked yet (verification arrives in M6)</dd>
+</dl>
+<h3>Hosts</h3>
+<table>
+<thead><tr><th>Host</th><th>State</th><th class="num">Shards stored</th><th class="num">Outcome unknown</th><th class="num">Failed</th><th class="num">Bytes stored</th></tr></thead>
+<tbody>
+{% for h in v.hosts %}
+<tr><td>{{ h.label }}</td><td{% if h.problem %} class="warn"{% endif %}>{{ h.state }}</td><td class="num">{{ h.stored }}</td><td class="num">{{ h.unknown }}</td><td class="num">{{ h.absent }}</td><td class="num">{{ h.bytes }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<h3>Accounts</h3>
+<table>
+<thead><tr><th>Host</th><th>Account</th><th>Plugin</th><th>Available</th><th>Shard indexes</th><th class="num">Shards</th><th class="num">Unknown</th><th class="num">Failed</th><th class="num">Bytes</th></tr></thead>
+<tbody>
+{% for a in v.accounts %}
+<tr><td>{{ a.host }}</td><td>{{ a.label }}</td><td>{{ a.plugin }}</td><td{% if !a.available %} class="warn"{% endif %}>{% if a.available %}yes{% else %}no (this run){% endif %}</td><td>{{ a.indexes }}</td><td class="num">{{ a.shards }}</td><td class="num">{{ a.unknown }}</td><td class="num">{{ a.absent }}</td><td class="num">{{ a.bytes }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="note">A shard on an unavailable account is not lost: it is readable again once the account is available.</p>
+</section>
+{% else %}
+<section class="card"><p class="note">An empty file has no content and no shards.</p></section>
+{% endif %}
 {% endif %}
 
 {% if !is_root %}

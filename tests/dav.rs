@@ -2882,3 +2882,68 @@ async fn browser_listings_are_paginated() {
     seen.dedup();
     assert_eq!(seen.len(), 230);
 }
+
+/// M4-2: a file's page shows its version, placements, and protection; a
+/// folder's page totals its direct children and each file's copies.
+#[tokio::test]
+async fn browser_pages_show_placements_and_folder_totals() {
+    let app = App::new().await;
+    let session = browser(&app).await;
+    app.put("/dav/a", b"abc").await;
+    app.put("/dav/e", b"").await;
+    app.send(app.req("MKCOL", "/dav/sub").body(Body::empty()).unwrap())
+        .await;
+    app.put("/dav/sub/x", &[1; 10]).await;
+    app.send(app.req("MKCOL", "/dav/none").body(Body::empty()).unwrap())
+        .await;
+
+    let root = browse(&app, &session.0, "/admin/files/").await.text();
+    assert!(
+        root.contains("2 folders, 2 files (3 bytes; 1 empty)"),
+        "{root}"
+    );
+    assert!(root.contains("Subfolders are not counted"));
+    assert!(!root.contains("Namespace only"));
+    assert!(root.contains("<td>1 of 1 hosts complete</td>"), "{root}");
+    assert!(root.contains("<td>no content</td>"), "{root}");
+    let none = browse(&app, &session.0, "/admin/files/none/").await.text();
+    assert!(none.contains("0 folders, 0 files (0 bytes)"), "{none}");
+    assert!(none.contains("Namespace only"));
+
+    let file = browse(&app, &session.0, "/admin/files/a").await.text();
+    for expected in [
+        "Current version",
+        "1 data + 2 parity shards per stripe",
+        "<dt>Stripes</dt><dd>1</dd>",
+        "Readable. The weakest stripe has 3 of 3 shard indexes",
+        "it survives 2 more lost shards",
+        "<td>home</td><td>complete</td>",
+        "<td class=\"num\">3 of 3</td>",
+        "<td>localdisk</td><td>yes</td>",
+        "not tracked yet (mirror jobs arrive in M5)",
+        "not tracked yet (verification arrives in M6)",
+    ] {
+        assert!(file.contains(expected), "{expected}: {file}");
+    }
+    let empty = browse(&app, &session.0, "/admin/files/e").await.text();
+    assert!(
+        empty.contains("An empty file has no content and no shards."),
+        "{empty}"
+    );
+
+    // A host added since has no copy: the column and the detail say so.
+    Registry::new(&app.t.store)
+        .create_host("later", "local")
+        .await
+        .unwrap();
+    let root = browse(&app, &session.0, "/admin/files/").await.text();
+    assert!(
+        root.contains(r#"<td class="warn">1 of 2 hosts complete</td>"#),
+        "{root}"
+    );
+    let file = browse(&app, &session.0, "/admin/files/a").await.text();
+    assert!(
+        file.contains("<td>later</td><td class=\"warn\">no copy"),
+        "{file}"
+    );
+}

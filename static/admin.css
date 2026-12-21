@@ -47,3 +47,4 @@ code { font-size: .95rem; overflow-wrap: anywhere; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .pager { display: flex; gap: 1rem; }
 header > a:not(.brand) { color: var(--fg); }
+.warn { color: var(--danger); }

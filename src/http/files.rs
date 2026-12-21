@@ -17,6 +17,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use super::dav::Dav;
 use super::dav::href::{href_under, path_under};
 use super::guard::OwnerSession;
 use super::html::render;
@@ -46,6 +47,8 @@ struct FilesPage {
     is_dir: bool,
     /// For a file: its size, modification time, and download link.
     file: Option<FileInfo>,
+    /// For a directory: totals over its direct children.
+    summary: Option<Summary>,
     entries: Vec<Entry>,
     /// Links to the first page (when past it) and the next page.
     first: Option<String>,
@@ -67,6 +70,51 @@ struct FileInfo {
     size: u64,
     modified: String,
     download: String,
+    /// `None` for an empty file, which has no content.
+    version: Option<VersionView>,
+}
+
+struct Summary {
+    folders: u64,
+    files: u64,
+    empty_files: u64,
+    bytes: u64,
+    /// No files with content: nothing is stored for its direct children.
+    namespace_only: bool,
+}
+
+/// The current version of a file and where its shards are.
+struct VersionView {
+    id: i64,
+    committed: String,
+    profile: String,
+    stripes: u64,
+    protection: String,
+    readable: bool,
+    hosts: Vec<HostRow>,
+    accounts: Vec<AccountRow>,
+}
+
+struct HostRow {
+    label: String,
+    state: String,
+    problem: bool,
+    stored: String,
+    unknown: u64,
+    absent: u64,
+    bytes: u64,
+}
+
+struct AccountRow {
+    host: String,
+    label: String,
+    plugin: String,
+    available: bool,
+    shards: u64,
+    indexes: String,
+    bytes: u64,
+    unknown: u64,
+    absent: u64,
 }
 
 struct Entry {
@@ -75,6 +123,9 @@ struct Entry {
     is_dir: bool,
     size: String,
     modified: String,
+    /// For a file: how many hosts hold a complete copy.
+    copies: String,
+    copies_problem: bool,
 }
 
 #[derive(Template)]
@@ -139,11 +190,15 @@ pub(super) async fn browse(
             Ok(page) => page,
             Err(e) => return internal_error("file browser", &e),
         };
-        let entries = page
+        let mut listed: Vec<(&Node, Entry)> = page
             .entries
             .iter()
-            .filter_map(|n| entry(&path, n))
+            .filter_map(|n| entry(&path, n).map(|e| (n, e)))
             .collect();
+        if let Err(response) = add_copies(dav, &mut listed).await {
+            return response;
+        }
+        let entries = listed.into_iter().map(|(_, e)| e).collect();
         let here = href_under(PREFIX, &path, true);
         let next = page.next.map(|c| {
             format!(
@@ -155,11 +210,34 @@ pub(super) async fn browse(
     } else {
         (Vec::new(), None)
     };
-    let file = (!is_dir).then(|| FileInfo {
-        size: node.size_bytes.unwrap_or(0),
-        modified: utc_text(node.modified_at_ms),
-        download: super::dav::href::href(&path, false),
-    });
+    let file = if is_dir {
+        None
+    } else {
+        let version = match version_view(dav, &node).await {
+            Ok(version) => version,
+            Err(response) => return response,
+        };
+        Some(FileInfo {
+            size: node.size_bytes.unwrap_or(0),
+            modified: utc_text(node.modified_at_ms),
+            download: super::dav::href::href(&path, false),
+            version,
+        })
+    };
+    let summary = if is_dir {
+        match ns.dir_summary(&path).await {
+            Ok(s) => Some(Summary {
+                folders: s.folders,
+                files: s.files,
+                empty_files: s.empty_files,
+                bytes: s.bytes,
+                namespace_only: s.files == s.empty_files,
+            }),
+            Err(e) => return internal_error("file browser", &e),
+        }
+    } else {
+        None
+    };
     let title = path
         .components()
         .last()
@@ -181,6 +259,7 @@ pub(super) async fn browse(
             is_root: path.is_root(),
             is_dir,
             file,
+            summary,
             entries,
             first: after.map(|_| href_under(PREFIX, &path, true)),
             next,
@@ -201,7 +280,161 @@ fn entry(dir: &NamespacePath, node: &Node) -> Option<Entry> {
             node.size_bytes.unwrap_or(0).to_string()
         },
         modified: utc_text(node.modified_at_ms),
+        copies: String::new(),
+        copies_problem: false,
     })
+}
+
+/// Fills the copies column of the files on one page (at most [`PAGE`]).
+// shortcut: one shard-count query per listed file, proportional to its
+// size; a per-version coverage table (M5 jobs) would make it constant.
+async fn add_copies(dav: &Dav, listed: &mut [(&Node, Entry)]) -> Result<(), Response> {
+    let hosts = match dav.registry().hosts().await {
+        Ok(hosts) => hosts.len(),
+        Err(e) => return Err(internal_error("file browser", &e)),
+    };
+    for (node, entry) in listed.iter_mut() {
+        let Some(version) = node.current_version else {
+            continue;
+        };
+        if node.size_bytes == Some(0) {
+            entry.copies = "no content".to_owned();
+            continue;
+        }
+        let copies = match dav.pool().host_copies(version).await {
+            Ok(copies) => copies,
+            Err(e) => return Err(internal_error("file browser", &e)),
+        };
+        let complete = copies.iter().filter(|c| c.is_complete()).count();
+        entry.copies = format!("{complete} of {hosts} hosts complete");
+        entry.copies_problem = complete < hosts;
+    }
+    Ok(())
+}
+
+/// A host's copy of a version from its shard counts: `away` of the
+/// `stored` shards are on accounts unavailable in this run. The flag marks
+/// a copy that is not complete and readable here.
+fn host_state(stored: u64, expected: u64, away: u64) -> (String, bool) {
+    if stored == expected && away == 0 {
+        ("complete".to_owned(), false)
+    } else if stored == expected {
+        (
+            format!("complete, {away} shards on unavailable accounts"),
+            true,
+        )
+    } else if stored > 0 {
+        ("partial".to_owned(), true)
+    } else {
+        let why = "no copy: not placed when written (the reason is recorded from M5 on)";
+        (why.to_owned(), true)
+    }
+}
+
+/// The current version of `file` and where its shards are; `None` for an
+/// empty file. Shards on accounts unavailable in this run count as stored
+/// but not readable now: unavailable is never missing.
+async fn version_view(dav: &Dav, file: &Node) -> Result<Option<VersionView>, Response> {
+    let fail = |e: &dyn std::fmt::Display| internal_error("file browser", e);
+    let Some(version) = file.current_version else {
+        return Ok(None);
+    };
+    let Some(placement) = dav.pool().placement(version).await.map_err(|e| fail(&e))? else {
+        return Ok(None);
+    };
+    let committed = match dav.namespace().file_version(version).await {
+        Ok(v) => v.committed_at_ms.map(utc_text).unwrap_or_default(),
+        Err(e) => return Err(fail(&e)),
+    };
+    let registry = dav.registry();
+    let hosts = registry.hosts().await.map_err(|e| fail(&e))?;
+    let mut labels = std::collections::HashMap::new();
+    for host in &hosts {
+        for account in registry.accounts(host.id).await.map_err(|e| fail(&e))? {
+            let plugin = account.backend.plugin_id().to_owned();
+            labels.insert(account.id, (account.label, plugin));
+        }
+    }
+    let k = placement.data_shards;
+    let expected = placement.stripes * u64::from(placement.total_shards);
+    let host_rows = hosts
+        .iter()
+        .map(|host| {
+            let (mut stored, mut unknown, mut absent, mut bytes, mut away) = (0, 0, 0, 0, 0);
+            for a in placement.accounts.iter().filter(|a| a.host == host.id) {
+                stored += a.stored;
+                unknown += a.unknown;
+                absent += a.absent;
+                bytes += a.stored_bytes;
+                if !a.available {
+                    away += a.stored;
+                }
+            }
+            let (state, problem) = host_state(stored, expected, away);
+            HostRow {
+                label: host.label.clone(),
+                state,
+                problem,
+                stored: format!("{stored} of {expected}"),
+                unknown,
+                absent,
+                bytes,
+            }
+        })
+        .collect();
+    let host_label = |id| {
+        hosts
+            .iter()
+            .find(|h| h.id == id)
+            .map_or_else(String::new, |h| h.label.clone())
+    };
+    let accounts = placement
+        .accounts
+        .iter()
+        .map(|a| {
+            let (label, plugin) = labels.get(&a.account).cloned().unwrap_or_default();
+            let indexes: Vec<String> = (0..placement.total_shards)
+                .filter(|i| a.indexes & (1 << i) != 0)
+                .map(|i| i.to_string())
+                .collect();
+            AccountRow {
+                host: host_label(a.host),
+                label,
+                plugin,
+                available: a.available,
+                shards: a.stored,
+                indexes: indexes.join(", "),
+                bytes: a.stored_bytes,
+                unknown: a.unknown,
+                absent: a.absent,
+            }
+        })
+        .collect();
+    let min = placement.min_available_indexes;
+    let readable = min >= k;
+    let protection = if readable {
+        format!(
+            "Readable. The weakest stripe has {min} of {} shard indexes on available accounts; \
+             {k} are needed, so it survives {} more lost shards.",
+            placement.total_shards,
+            min - k
+        )
+    } else {
+        format!(
+            "Not readable now: the weakest stripe has {min} shard indexes on available \
+             accounts, and {k} are needed."
+        )
+    };
+    Ok(Some(VersionView {
+        id: version.get(),
+        committed,
+        profile: format!("{k} data + {} parity", placement.total_shards - k),
+        stripes: placement.stripes,
+        protection,
+        readable,
+        hosts: host_rows,
+        accounts,
+    }))
 }
 
 /// The entry a form names, as its page showed it. All text: the forms
@@ -434,4 +667,24 @@ fn refused(error: NamespaceError) -> Response {
         _ => return internal_error("file browser", &error),
     };
     message(status, "Not changed", &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_states_tell_complete_degraded_partial_and_missing_copies_apart() {
+        assert_eq!(host_state(10, 10, 0), ("complete".to_owned(), false));
+        assert_eq!(
+            host_state(10, 10, 2),
+            (
+                "complete, 2 shards on unavailable accounts".to_owned(),
+                true
+            )
+        );
+        assert_eq!(host_state(7, 10, 0), ("partial".to_owned(), true));
+        let (state, problem) = host_state(0, 10, 0);
+        assert!(state.starts_with("no copy") && problem, "{state}");
+    }
 }

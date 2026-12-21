@@ -1,5 +1,69 @@
 # Verification record
 
+## M4-2: file and version detail, folder summaries (issue #6, 2026-12-21)
+
+**Scope.** A file's page shows its current version, placements per host
+and account, and its protection level; a folder's page totals its direct
+children and each listed file's complete hosts. Owner decision: backlogs
+and verification times show "not tracked yet" until M5/M6. No migration,
+no new dependency.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `Pool::placement` (`src/storage/pool/mod.rs`, `rows.rs`): per-account
+  stored/unknown/absent shards, bytes, index mask, availability in this
+  run; the weakest stripe's distinct indexes on available accounts,
+  streamed over the rows (`shortcut:` comment with its trigger).
+- `Namespace::dir_summary`: one aggregate over a folder's direct children.
+- `src/http/files.rs`, `templates/files.html`: the detail and summary
+  views; `host_state` classifies a host's copy.
+- `docs/namespace-and-mirrors.md` section 4 ("As implemented (M4-2)").
+
+**Gate (issue #6):**
+- *Counters handle partial, degraded, and blocked copies:*
+  `placement_counts_complete_partial_and_unplaced_hosts` (a complete
+  host, a partial one with a failed shard, an undersized host with no
+  rows), `placement_protection_counts_only_available_accounts` (0, 2, 3
+  accounts away: weakest stripe 5, 3, 2; unavailable shards still count
+  as stored), `host_states_tell_complete_degraded_partial_and_missing_copies_apart`,
+  and the page test (a host added later shows "no copy", "1 of 2 hosts
+  complete"). "Blocked" shows as "no copy": why a host was not placed is
+  known only while the write runs and is not stored before M5.
+- *Summaries are bounded:* `dir_summary` aggregates the direct children
+  only (the page says so); copies are computed for the listed files only
+  (at most 100).
+- Page test `browser_pages_show_placements_and_folder_totals`: totals,
+  "namespace only", copies, version, profile, protection, host and
+  account rows, the two "not tracked yet" rows, an empty file.
+
+**Results:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | clean |
+| `cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings` | clean |
+| `cargo test --locked --workspace --all-targets` | **412 passed, 0 failed, 33 ignored**, three runs (before: 408) |
+| `cargo deny --locked --workspace check` | ok |
+| `cargo audit --no-fetch` | exit 0, with the local advisory database |
+
+**Mutation check.** 8 mutants: availability ignored, the weakest stripe
+counting unavailable accounts, failed shards not counted, wrong index
+masks, empty files miscounted, a degraded copy shown complete, copies
+always complete: **killed** (the last after adding a second host to the
+page test). A stripe with no stored row at all treated as fine: killed
+only by an unrelated timing test under load (6 of 6 runs pass alone); no
+test reaches the branch, because a committed version always has one
+complete host. It stays as a guard.
+
+**Visual check.** File detail and folder pages screenshotted with
+headless Chrome (light scheme only).
+
+**Not run:** CI, Windows, the rclone mount tests, dark scheme, narrow
+screens.
+
 ## M4-1: file browser over the shared namespace services (issue #5, 2026-12-21)
 
 **Scope.** `/admin/files/<path>` lists directories page by page and shows

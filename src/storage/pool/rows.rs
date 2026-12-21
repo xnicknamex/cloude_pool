@@ -5,7 +5,9 @@ use std::ops::RangeInclusive;
 
 use sqlx::SqliteConnection;
 
-use super::{HostCopy, PoolError, ShardState};
+use futures_util::TryStreamExt;
+
+use super::{AccountShards, HostCopy, PoolError, ShardState};
 use crate::hosts::{AccountId, HostId, ObjectName};
 use crate::namespace::FileVersionId;
 use crate::storage::format::{
@@ -282,6 +284,90 @@ pub(super) async fn host_copies(
             })
         })
         .collect()
+}
+
+/// Per-account shard counts of a version, by host then account. The
+/// `available` flag is left false for the caller to set.
+pub(super) async fn account_shards(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+) -> Result<Vec<AccountShards>, PoolError> {
+    let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT host_id, account_id, \
+         SUM(state = 'stored'), SUM(state = 'planned'), SUM(state = 'absent'), \
+         COALESCE(SUM(CASE WHEN state = 'stored' THEN object_len END), 0), \
+         COALESCE(SUM(DISTINCT CASE WHEN state = 'stored' THEN 1 << shard_index END), 0) \
+         FROM shard_objects WHERE version_id = ? \
+         GROUP BY host_id, account_id ORDER BY host_id, account_id",
+    )
+    .bind(version.get())
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|(host, account, stored, planned, absent, bytes, indexes)| {
+            Ok(AccountShards {
+                host: HostId::new(host),
+                account: AccountId::new(account),
+                stored: to_u64(stored, "count")?,
+                unknown: to_u64(planned, "count")?,
+                absent: to_u64(absent, "count")?,
+                stored_bytes: to_u64(bytes, "bytes")?,
+                indexes: u8::try_from(indexes)
+                    .map_err(|_| PoolError::Corrupt(format!("shard index mask {indexes}")))?,
+                available: false,
+            })
+        })
+        .collect()
+}
+
+/// The fewest distinct indexes any of the version's `stripes` stripes has
+/// stored on accounts that are `available`; 0 if a stripe has none.
+pub(super) async fn min_indexes(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    stripes: u64,
+    available: impl Fn(AccountId) -> bool,
+) -> Result<u8, PoolError> {
+    let mut rows = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT stripe, shard_index, account_id FROM shard_objects \
+         WHERE version_id = ? AND state = 'stored' ORDER BY stripe",
+    )
+    .bind(version.get())
+    .fetch(&mut *conn);
+    let mut min = u8::MAX;
+    // The stripe being counted, and the indexes seen for it.
+    let mut current: Option<(u64, u8)> = None;
+    let mut expected_next = 0u64;
+    while let Some((stripe, index, account)) = rows.try_next().await? {
+        let stripe = to_u64(stripe, "stripe")?;
+        if current.is_none_or(|(s, _)| s != stripe) {
+            if let Some((_, mask)) = current {
+                min = min.min(mask.count_ones() as u8);
+            }
+            // A stripe with no stored row at all has no index.
+            if stripe != expected_next {
+                min = 0;
+            }
+            expected_next = stripe + 1;
+            current = Some((stripe, 0));
+        }
+        let bit = u32::try_from(index)
+            .ok()
+            .and_then(|i| 1u8.checked_shl(i))
+            .ok_or_else(|| PoolError::Corrupt(format!("shard index {index}")))?;
+        if available(AccountId::new(account))
+            && let Some((_, mask)) = current.as_mut()
+        {
+            *mask |= bit;
+        }
+    }
+    if let Some((_, mask)) = current {
+        min = min.min(mask.count_ones() as u8);
+    }
+    if expected_next != stripes {
+        min = 0;
+    }
+    Ok(min)
 }
 
 /// At commit (once, in the commit transaction): stored shards become
