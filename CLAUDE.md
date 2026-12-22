@@ -204,3 +204,17 @@ without explicit authorization. Instructions
 are not an enforced network/security sandbox. For authorized changes, add
 behavior/failure tests, run actual focused/full checks, and report untested
 platforms. The `/pool-change` skill provides plan, adapter, and review workflows.
+
+## Rust best practices
+
+- Use the installed rust-best-practices skill when writing,
+  reviewing, refactoring or debugging Rust code.
+- Combine it with the existing pool-change workflow.
+- Preserve accepted ADRs and project-specific invariants.
+- Report conflicts between generic best practices and
+  project requirements before making changes.
+- Prefer simple, idiomatic and maintainable solutions.
+- Do not refactor unrelated code during feature development.
+- Do not introduce abstractions without a concrete benefit.
+- Verify changes using the existing project checks.
+- Request approval for broad architectural refactoring.
