@@ -85,6 +85,88 @@ pub(crate) async fn next_generation(conn: &mut SqliteConnection) -> Result<u64, 
         .map_err(|_| NamespaceError::Corrupt(format!("policy generation {generation}")))
 }
 
+/// The current policy generation.
+pub(crate) async fn policy_generation(conn: &mut SqliteConnection) -> Result<u64, NamespaceError> {
+    let generation: i64 =
+        sqlx::query_scalar("SELECT generation FROM mirror_settings WHERE singleton = 1")
+            .fetch_one(&mut *conn)
+            .await?;
+    u64::try_from(generation)
+        .map_err(|_| NamespaceError::Corrupt(format!("policy generation {generation}")))
+}
+
+/// The id of the entry at `path`.
+pub(crate) async fn node_id_in(
+    conn: &mut SqliteConnection,
+    path: &NamespacePath,
+) -> Result<NodeId, NamespaceError> {
+    Ok(NodeId(resolve(conn, path).await?.id))
+}
+
+pub(crate) async fn require_host(
+    conn: &mut SqliteConnection,
+    host: HostId,
+) -> Result<(), NamespaceError> {
+    let known: Option<i64> = sqlx::query_scalar("SELECT id FROM hosts WHERE id = ?")
+        .bind(host.get())
+        .fetch_optional(&mut *conn)
+        .await?;
+    match known {
+        Some(_) => Ok(()),
+        None => Err(NamespaceError::HostNotFound(host)),
+    }
+}
+
+/// Makes node `id` target `host` or not: by inheriting where its parent
+/// already gives that, else by its own choice. Returns the new policy
+/// generation.
+pub(crate) async fn set_targeted(
+    conn: &mut SqliteConnection,
+    id: i64,
+    host: HostId,
+    targeted: bool,
+) -> Result<u64, NamespaceError> {
+    put_choice(conn, id, host, None).await?;
+    if effective_targets(conn, id).await?.contains(&host) != targeted {
+        let choice = if targeted {
+            MirrorChoice::Include
+        } else {
+            MirrorChoice::Exclude
+        };
+        put_choice(conn, id, host, Some(choice)).await?;
+    }
+    next_generation(conn).await
+}
+
+async fn put_choice(
+    conn: &mut SqliteConnection,
+    id: i64,
+    host: HostId,
+    choice: Option<MirrorChoice>,
+) -> Result<(), NamespaceError> {
+    match choice {
+        Some(choice) => {
+            sqlx::query(
+                "INSERT INTO mirror_choices (node_id, host_id, choice) VALUES (?, ?, ?) \
+                 ON CONFLICT (node_id, host_id) DO UPDATE SET choice = excluded.choice",
+            )
+            .bind(id)
+            .bind(host.get())
+            .bind(choice.as_sql())
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM mirror_choices WHERE node_id = ? AND host_id = ?")
+                .bind(id)
+                .bind(host.get())
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 impl Namespace {
     /// The explicit choices on `path` itself, by host.
     pub async fn mirror_choices(
@@ -130,33 +212,8 @@ impl Namespace {
             async |conn: &mut SqliteConnection| {
                 actor.check_fence(conn).await?;
                 let node = resolve(conn, path).await?;
-                let known: Option<i64> = sqlx::query_scalar("SELECT id FROM hosts WHERE id = ?")
-                    .bind(host.get())
-                    .fetch_optional(&mut *conn)
-                    .await?;
-                if known.is_none() {
-                    return Err(NamespaceError::HostNotFound(host));
-                }
-                match choice {
-                    Some(choice) => {
-                        sqlx::query(
-                            "INSERT INTO mirror_choices (node_id, host_id, choice) VALUES (?, ?, ?) \
-                             ON CONFLICT (node_id, host_id) DO UPDATE SET choice = excluded.choice",
-                        )
-                        .bind(node.id)
-                        .bind(host.get())
-                        .bind(choice.as_sql())
-                        .execute(&mut *conn)
-                        .await?;
-                    }
-                    None => {
-                        sqlx::query("DELETE FROM mirror_choices WHERE node_id = ? AND host_id = ?")
-                            .bind(node.id)
-                            .bind(host.get())
-                            .execute(&mut *conn)
-                            .await?;
-                    }
-                }
+                require_host(conn, host).await?;
+                put_choice(conn, node.id, host, choice).await?;
                 next_generation(conn).await
             },
         )
@@ -226,15 +283,7 @@ impl Namespace {
         in_transaction(
             &self.reader,
             BEGIN_READ,
-            async |conn: &mut SqliteConnection| {
-                let generation: i64 = sqlx::query_scalar(
-                    "SELECT generation FROM mirror_settings WHERE singleton = 1",
-                )
-                .fetch_one(&mut *conn)
-                .await?;
-                u64::try_from(generation)
-                    .map_err(|_| NamespaceError::Corrupt(format!("policy generation {generation}")))
-            },
+            async |conn: &mut SqliteConnection| policy_generation(conn).await,
         )
         .await
     }

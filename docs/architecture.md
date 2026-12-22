@@ -89,8 +89,8 @@ cloude_pool/
     storage/
       format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
-      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); mirror.rs (M5-2): re-encoded mirror copies under a job claim (ADR 0013 section 3); repair M6; BackendSet stays static per run until M6, then a shared account-backend registry (ADR 0012 section 12)
-    mirrors.rs                   # EXISTS (M5-2): mirror jobs, reconciler, bounded worker (ADR 0013); safe retirement M5-3
+      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); mirror.rs (M5-2, M5-3): fills and repairs a host's copy under a job claim; retire.rs, pins.rs (M5-3): gated removal of a copy (ADR 0013 sections 3-4); BackendSet stays static per run until M6, then a shared account-backend registry (ADR 0012 section 12)
+    mirrors.rs                   # EXISTS (M5-2): mirror jobs, reconciler, bounded worker (ADR 0013); mirrors/actions.rs (M5-3): previewed start/remove, repair
     health/                      # separate account conditions and retry decisions
     http/                        # EXISTS (M2-2, M2-3)
       mod.rs                     # EXISTS: default-deny routing, security headers
@@ -109,7 +109,7 @@ cloude_pool/
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
   templates/                     # EXISTS (issue #4): askama page templates, compiled into the binary
   static/                        # EXISTS (issue #4): admin.css, embedded with include_str!
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs), 0010_mirror_policy.sql (mirror_choices, mirror_settings), 0011_mirror_jobs.sql (mirror_jobs, shard_objects attempts)
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs), 0010_mirror_policy.sql (mirror_choices, mirror_settings), 0011_mirror_jobs.sql (mirror_jobs, shard_objects attempts), 0012_mirror_actions.sql (job kinds, shards being retired)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set

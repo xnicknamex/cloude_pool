@@ -1,7 +1,7 @@
 # ADR 0013 - Mirror policy and reconciliation jobs
 
-Status: **accepted (owner decisions 2026-12-21, issue #21); M5-1 and
-M5-2 implemented.** Implementation decisions within
+Status: **accepted (owner decisions 2026-12-21, issue #21); M5-1 to
+M5-3 implemented.** Implementation decisions within
 `docs/namespace-and-mirrors.md` sections 2-7, ADR 0006 (placement), and
 ADR 0007 (write path). Slices: M5-1 policy model (#22), M5-2 jobs (#23),
 M5-3 admin actions (#24), M5-4 pages (#25).
@@ -87,11 +87,10 @@ nonces), so a mirror decodes the version through the verified read path
 and encodes each stripe again. Every new shard's MAC must equal the MAC
 recorded for its slot on every other host before it is uploaded;
 otherwise the run is blocked ("encodes differently") and uploads nothing.
-This needs k downloads per stripe. Copying an identical verified shard,
-which `docs/namespace-and-mirrors.md` section 5 lists first, is cheaper
-when only a few shards are missing; it is left to repair (M5-3, M6).
+This needs k downloads per stripe. Since M5-3, identical verified shards
+are copied from other hosts instead when at most k are missing (section 4).
 
-**Each run:**
+**Each run** (as of M5-2; section 4 changes steps 1 to 3)**:**
 1. Deletes objects that earlier mirror attempts left on the host while it
    is not complete (rows `absent` once deleted; what cannot be deleted
    blocks the run).
@@ -131,6 +130,72 @@ when only a few shards are missing; it is left to repair (M5-3, M6).
 - `serve` runs the worker beside the backup daemon: a step at start, then
   every minute or when nudged.
 
-**Not in M5-2.** No partial fill or repair of an incomplete host (M5-3),
-no removal (M5-3), no job pages (M5-4), no nudge from writes or policy
-changes yet (the minute tick finds them).
+**Not in M5-2.** No job pages (M5-4), no nudge from writes or from
+`Namespace::set_mirror_choice` yet (the minute tick finds them).
+
+## 4. Owner actions (M5-3, migration 0012, `src/mirrors/actions.rs`, `src/storage/pool/{mirror,retire,pins}.rs`)
+
+**Schema.** `mirror_jobs.kind` is `copy` (the reconciler's), `repair`, or
+`remove`; still one open job per version and host, across kinds.
+`shard_objects.retiring` is set just before an object's delete is first
+sent and never goes back. A shard being retired counts for nothing:
+not for completeness, protection, or a survivor. Triggers: only a running
+repair or removal sets it, and a removal never adds shards.
+
+**Filling gaps (changes section 3).** A run uploads only the slots the host
+lacks, so a partial copy (a failed write, an interrupted run, a stopped
+removal) is completed, not blocked. Before that it deletes objects of
+unknown outcome and those being retired. An interrupted run's stored shards
+are kept; a run that ends without completing still deletes its own. Filling
+gaps may use the repair headroom; a whole new copy may not. Stored shards
+become observed usage with their stripe, and a confirmed delete takes them
+off again.
+
+**Preview and confirm.** `Mirrors::preview` and `Mirrors::confirm` for
+`Start` and `Remove`. The preview's token covers the action, node id, host,
+policy generation, and for a removal every version that would lose its
+copy. `confirm` checks the actor's fence, computes the plan again in the
+transaction that changes the policy, and refuses if the token differs.
+Overrides below the entry stay and are counted as exceptions.
+- *Start* makes the entry target the host (by inheriting where that is
+  enough, else by an include). The reconciler queues the copies.
+- *Remove* excludes the host likewise and queues one removal job per
+  version, current and retained, in the same transaction. It is refused if
+  any version would keep fewer than `min_complete_mirrors` survivors, or
+  if the entry would have no target.
+
+**Survivors** of a version are hosts that are targets of its file, hold
+every shard on record, none of it being retired, on active accounts opened
+in this run, and have no unfinished repair. Since a removal excludes its
+host when it is confirmed, the second of two competing removals sees the
+first.
+
+**Removal run (`Pool::retire`).** Checks the survivors, waits (60 s at most)
+for reads of the version that began before that check, and looks up every
+shard of the survivors (`head`: existence and length). Then per stripe: the
+lookup again, one transaction that checks the claim, the policy, and the
+floor again and marks the stripe's shards, then the deletes. A survivor's
+outage stops it at that stripe. Objects that cannot be deleted stay
+recorded and the job is blocked as "excluded; cleanup pending", retried
+every 15 minutes. Targeting the host again, or deleting the file, cancels
+the job. The survivors' content is not read again: their MACs were checked
+when they were stored, and scrubbing is M6.
+
+**Repair (`Mirrors::repair`, `Pool::repair`).** Downloads and verifies every
+recorded shard of the host. One that is `NotFound` is recorded absent; an
+invalid one is deleted only after its replacement was built and verified.
+An unavailable account is neither: the job ends done with "N shards could
+not be checked". After the check the job becomes a copy job, so a retry
+does not download everything again.
+
+**Cancel and retry** work for every kind. A cancelled removal keeps what it
+has not deleted and the host stays excluded. No scan queues removals.
+
+**Limits.**
+- A write that chose its hosts before a removal was confirmed can commit a
+  copy to the excluded host afterwards, and a move can bring one in. It was
+  not in the preview, so it stays until the owner removes the host again.
+- Preview and confirm walk the subtree in one transaction (a marked
+  shortcut).
+- `confirm` and `repair` check the actor's fence, not that it is a browser
+  session: the pages of M5-4 must accept sessions only.

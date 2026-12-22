@@ -54,7 +54,7 @@ pub async fn schema_0007() -> Schema {
 /// Takes a database that holds only localdisk accounts back to version 7, so
 /// tests can fill it through the library first. Checks that the result is
 /// what 0001-0007 produce. A later migration must be undone here too:
-/// 0009 to 0011 (see [`undo_after_0008`]).
+/// 0009 to 0012 (see [`undo_after_0008`]).
 pub async fn downgrade_to_0007(path: &Path) {
     let before = schema_0007().await;
     let mut accounts = String::new();
@@ -92,7 +92,7 @@ pub async fn downgrade_to_0007(path: &Path) {
     pool.close().await;
 }
 
-/// Takes migrations 0009 to 0011 back out of the schema, keeping their
+/// Takes migrations 0009 to 0012 back out of the schema, keeping their
 /// records. `shard_objects` gets its 0004 form back; its rows must not use
 /// mirror attempts.
 pub async fn undo_after_0008(pool: &SqlitePool) {

@@ -1,4 +1,4 @@
-//! Mirror jobs (M5-2, ADR 0013 section 3): the reconciler that queues a job
+//! Mirror jobs (M5-2, M5-3, ADR 0013 sections 3 and 4): the reconciler that queues a job
 //! for every committed version whose file targets a host without a complete
 //! copy, and the bounded worker that runs them through [`Pool::mirror`].
 //!
@@ -11,13 +11,20 @@
 //! Cancellation stops new work only: finished copies stay, and the policy
 //! does not change. A cancelled job is not queued again until the policy
 //! generation changes or the owner retries it.
+//!
+//! The reconciler queues copies only. Repairs and removals are queued by the
+//! owner's [`actions`] and never by a scan.
+
+mod actions;
+
+pub use actions::{Accepted, MirrorAction, MirrorPreview, PREVIEW_UNSAFE, PreviewToken};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
 use sqlx::{SqliteConnection, SqlitePool};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
@@ -41,6 +48,10 @@ pub enum MirrorError {
     Pool(#[from] PoolError),
     #[error("workers must be between {} and {}", WORKERS.start(), WORKERS.end())]
     InvalidWorkers,
+    #[error("the preview is out of date: the policy or the files changed")]
+    PreviewChanged,
+    #[error("{versions} file versions would keep fewer than {floor} complete mirrors")]
+    TooFewMirrors { versions: u64, floor: usize },
     #[error("mirror job {0} does not exist")]
     JobNotFound(i64),
     #[error("mirror job {id} is {state}; only {allowed} jobs can be {action}")]
@@ -102,12 +113,43 @@ impl JobState {
     }
 }
 
+/// What a job does to its host's copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobKind {
+    /// Fill in what the host lacks.
+    Copy,
+    /// Check every recorded shard, then fill in.
+    Repair,
+    /// Delete the copy: the owner removed the host.
+    Remove,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Repair => "repair",
+            Self::Remove => "remove",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, MirrorError> {
+        Ok(match raw {
+            "copy" => Self::Copy,
+            "repair" => Self::Repair,
+            "remove" => Self::Remove,
+            _ => return Err(MirrorError::Corrupt(format!("job kind {raw:?}"))),
+        })
+    }
+}
+
 /// One mirror job as the owner sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: i64,
     pub version: FileVersionId,
     pub host: HostId,
+    pub kind: JobKind,
     pub state: JobState,
     /// Policy generation it was queued or last retried at.
     pub generation: u64,
@@ -122,6 +164,7 @@ struct JobRow {
     id: i64,
     version_id: i64,
     host_id: i64,
+    kind: String,
     state: String,
     generation: i64,
     attempt: i64,
@@ -136,6 +179,7 @@ impl JobRow {
             id: self.id,
             version: FileVersionId::new(self.version_id),
             host: HostId::new(self.host_id),
+            kind: JobKind::parse(&self.kind)?,
             state: JobState::parse(&self.state)?,
             generation: u64::try_from(self.generation)
                 .map_err(|_| MirrorError::Corrupt("job generation".into()))?,
@@ -148,7 +192,7 @@ impl JobRow {
     }
 }
 
-const JOB_COLUMNS: &str = "id, version_id, host_id, state, generation, attempt, detail, \
+const JOB_COLUMNS: &str = "id, version_id, host_id, kind, state, generation, attempt, detail, \
                            retry_at_ms, updated_at_ms";
 
 /// What one [`Mirrors::step`] did.
@@ -156,7 +200,8 @@ const JOB_COLUMNS: &str = "id, version_id, host_id, state, generation, attempt, 
 pub struct StepReport {
     /// Jobs the reconciler queued.
     pub queued: u64,
-    /// Open jobs the reconciler cancelled: file deleted or host excluded.
+    /// Open jobs the reconciler cancelled: the file was deleted, or the
+    /// policy no longer asks for them.
     pub obsolete: u64,
     pub done: u64,
     pub blocked: u64,
@@ -177,6 +222,9 @@ pub struct Mirrors {
     reader: SqlitePool,
     pool: Arc<Pool>,
     wake: Notify,
+    /// Held for a whole step: a job replaced by another of its version and
+    /// host has ended before that one runs.
+    stepping: Mutex<()>,
 }
 
 impl Mirrors {
@@ -188,6 +236,7 @@ impl Mirrors {
             reader: store.reader().clone(),
             pool,
             wake: Notify::new(),
+            stepping: Mutex::new(()),
         };
         let now = now_ms()?;
         in_transaction(
@@ -249,8 +298,9 @@ impl Mirrors {
     /// One worker step at `now_ms`: reconcile, then run the jobs that are
     /// claimable now (at most [`STEP_JOBS`]), [`Mirrors::workers`] at once.
     /// Each runs once per step, so a job that keeps failing waits for its
-    /// retry time.
+    /// retry time. Steps never overlap.
     pub async fn step(&self, now_ms: i64) -> Result<StepReport, MirrorError> {
+        let _step = self.stepping.lock().await;
         let mut report = self.reconcile(now_ms).await?;
         let workers = usize::try_from(self.workers().await?).unwrap_or(1);
         let ids: Vec<i64> = in_transaction(
@@ -275,17 +325,16 @@ impl Mirrors {
                 let Some(job) = self.claim(id, now_ms).await? else {
                     return Ok(None);
                 };
-                let outcome = self
-                    .pool
-                    .mirror(
-                        job.version,
-                        job.host,
-                        MirrorClaim {
-                            job: job.id,
-                            attempt: job.attempt,
-                        },
-                    )
-                    .await;
+                let claim = MirrorClaim {
+                    job: job.id,
+                    attempt: job.attempt,
+                };
+                let (pool, version, host) = (&self.pool, job.version, job.host);
+                let outcome = match job.kind {
+                    JobKind::Copy => pool.mirror(version, host, claim).await,
+                    JobKind::Repair => pool.repair(version, host, claim).await,
+                    JobKind::Remove => pool.retire(version, host, claim).await,
+                };
                 self.finish(&job, outcome, now_ms).await
             })
             .buffer_unordered(workers)
@@ -304,8 +353,8 @@ impl Mirrors {
 
     /// Queues a job for every committed version of a live file whose
     /// targets include a host without a complete copy, and cancels open
-    /// jobs whose file was deleted or whose host is no longer a target.
-    /// Metadata only, in bounded batches.
+    /// jobs whose file was deleted or whose host is no longer a target, or
+    /// for a removal is one again. Metadata only, in bounded batches.
     // shortcut: every pass scans every committed version, one recursive
     // policy query per version; track changed subtrees instead if passes
     // over large pools take too long.
@@ -335,29 +384,30 @@ impl Mirrors {
             &self.writer,
             BEGIN_WRITE,
             async |conn: &mut SqliteConnection| {
-                let open: Vec<(i64, i64, i64)> = sqlx::query_as(
-                    "SELECT j.id, j.host_id, v.node_id FROM mirror_jobs j \
+                let open: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+                    "SELECT j.id, j.host_id, v.node_id, j.kind FROM mirror_jobs j \
                      JOIN file_versions v ON v.id = j.version_id \
                      WHERE j.state IN ('queued', 'blocked')",
                 )
                 .fetch_all(&mut *conn)
                 .await?;
                 let mut cancelled = 0;
-                for (id, host, node) in open {
+                for (id, host, node, kind) in open {
                     let deleted: Option<i64> =
                         sqlx::query_scalar("SELECT deleted_at_ms FROM nodes WHERE id = ?")
                             .bind(node)
                             .fetch_one(&mut *conn)
                             .await?;
-                    let reason = if deleted.is_some() {
-                        "the file was deleted"
-                    } else if !namespace::effective_targets(conn, node)
+                    let target = namespace::effective_targets(conn, node)
                         .await?
-                        .contains(&HostId::new(host))
-                    {
-                        "the host is no longer a target of the file"
-                    } else {
-                        continue;
+                        .contains(&HostId::new(host));
+                    let reason = match (JobKind::parse(&kind)?, target) {
+                        _ if deleted.is_some() => "the file was deleted",
+                        (JobKind::Copy | JobKind::Repair, false) => {
+                            "the host is no longer a target of the file"
+                        }
+                        (JobKind::Remove, true) => "the host is a target of the file again",
+                        _ => continue,
                     };
                     set_state(conn, id, JobState::Cancelled, reason, None, now_ms).await?;
                     cancelled += 1;
@@ -409,6 +459,7 @@ impl Mirrors {
     ) -> Result<Option<JobState>, MirrorError> {
         let (state, detail, retry) = match outcome {
             Ok(MirrorOutcome::Complete) => (JobState::Done, String::new(), None),
+            Ok(MirrorOutcome::Unchecked(reason)) => (JobState::Done, reason, None),
             Ok(MirrorOutcome::Blocked(reason)) => {
                 (JobState::Blocked, reason, Some(now_ms + RETRY_AFTER_MS))
             }
@@ -439,7 +490,8 @@ impl Mirrors {
     }
 
     /// Cancels a queued, blocked, or running job. A running one stops at its
-    /// next effect and deletes what its attempt uploaded.
+    /// next effect and deletes what its attempt uploaded; a removal keeps
+    /// what it has not deleted, and the host stays excluded.
     pub async fn cancel(&self, id: i64) -> Result<(), MirrorError> {
         let now = now_ms()?;
         in_transaction(
@@ -565,7 +617,7 @@ async fn queue_batch(
     for (version, node, expected) in versions {
         let complete: Vec<i64> = sqlx::query_scalar(
             "SELECT host_id FROM shard_objects WHERE version_id = ? AND state = 'stored' \
-             GROUP BY host_id HAVING COUNT(*) = ?",
+             AND retiring = 0 GROUP BY host_id HAVING COUNT(*) = ?",
         )
         .bind(version)
         .bind(expected)
@@ -581,7 +633,7 @@ async fn queue_batch(
                  created_at_ms, updated_at_ms) \
                  SELECT ?1, ?2, 'queued', ?3, ?4, ?4 WHERE NOT EXISTS ( \
                      SELECT 1 FROM mirror_jobs WHERE version_id = ?1 AND host_id = ?2 \
-                     AND state = 'cancelled' AND generation = ?3)",
+                     AND kind <> 'remove' AND state = 'cancelled' AND generation = ?3)",
             )
             .bind(version)
             .bind(host.get())

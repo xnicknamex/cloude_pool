@@ -233,6 +233,13 @@ Deleting the logical file intentionally is a different owner action with its own
 confirmation, tombstone, and retention policy. The mirror-removal workflow cannot
 be used as a disguised file deletion.
 
+**As implemented (M5-3, issue #24, 2026-12-22).** Library only
+(`src/mirrors/actions.rs`; pages are M5-4): preview and confirm for starting
+and removing, repair, and removal jobs, as ADR 0013 section 4 describes.
+Survivors must be complete on record and their objects present; their
+content is not read again. Failure domains are not compared: the policy has
+no such setting.
+
 ## 7. Rename, copy, delete, and concurrent changes
 
 A rename inside the same effective policy is a metadata operation. Moving into

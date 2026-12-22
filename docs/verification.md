@@ -1,5 +1,70 @@
 # Verification record
 
+## M5-3: start mirroring, repair, remove a host (issue #24, 2026-12-22)
+
+**Scope.** Owner actions on mirrors as a library API (ADR 0013 section 4):
+previewed start and removal of a host for a file or directory, repair, and
+filling partial copies. Migration 0012. No pages (M5-4). No new dependency;
+`Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0012_mirror_actions.sql`: `mirror_jobs.kind`,
+  `shard_objects.retiring`, and their trigger rules.
+- `src/mirrors/actions.rs` (new): `Mirrors::preview`, `confirm`, `repair`.
+- `src/storage/pool/retire.rs` (new): `Pool::retire`, `Pool::survivors`;
+  `pins.rs` (new): read pins; `mirror.rs`: only missing slots, copied from
+  other hosts or rebuilt, and `Pool::repair`.
+- `src/storage/placement`: `plan_missing`; `src/namespace/policy.rs`:
+  `set_targeted`. Steps of `Mirrors` never overlap.
+- Tests: `tests/mirror_actions.rs` (18), the hosts harness moved to
+  `tests/common/mirror.rs`, positional inserts in `tests/pool.rs` given the
+  new column, version assertions 11 -> 12.
+
+**Gate (issue #24), all in `tests/mirror_actions.rs`:**
+- *Removing the last safe mirror is rejected:*
+  `removing_a_needed_mirror_is_refused_and_changes_nothing`,
+  `a_partial_or_retiring_or_untrusted_copy_is_no_surviving_mirror`.
+- *Concurrent remove-A/remove-B:*
+  `of_two_competing_removals_only_one_is_accepted`.
+- *Account outage mid-removal:*
+  `an_outage_of_a_survivor_stops_a_removal_midway`,
+  `a_survivor_that_lost_an_object_stops_a_removal_before_any_delete`,
+  `cleanup_on_an_offline_account_stays_pending_until_it_returns` (with a
+  restart).
+- *Policy change between preview and confirm:*
+  `a_change_between_preview_and_confirm_needs_a_new_preview` (new file,
+  replaced directory, other action),
+  `starting_previews_the_backfill_and_keeps_exceptions`.
+- *Retained-version and reader pins:*
+  `removing_a_host_deletes_its_copies_and_nothing_brings_them_back` (the
+  overwritten version is in scope),
+  `a_removal_waits_for_a_read_that_knows_only_the_removed_copy`.
+- Also: repair replaces only missing and invalid shards, and takes an
+  outage for neither; a stopped removal is refilled; a failed delete never
+  counts as a copy again; cancel and retry; a late commit; a revoked
+  session.
+
+**Results:**
+- fmt, clippy (`-D warnings`, workspace and the SDK alone): ok.
+- All 32 test binaries of `cargo test --locked --workspace --all-targets`,
+  run four at a time: 460 passed, 0 failed, 33 ignored, plus the 9
+  `plugin_startup` cases. `mirror_actions` and `mirror_jobs` three more
+  runs each.
+- `cargo deny --locked --workspace check`: ok.
+- Mutants (each alone in a copy; `mirror_actions`, `mirror_jobs`, and unit
+  tests): 26 applied, 26 killed. Five survived at first and got tests:
+  account reuse in a stripe, the reconciler counting retiring shards, a
+  removal kept when the host is a target again, the retiring mark skipped,
+  and the token ignoring the node.
+
+**Not executed:** CI (Linux, Windows), Windows at all; rclone mounts (reads
+now take a pin; the handler is unchanged); `cargo audit` (no dependency
+change); a removal inside a running `serve`; a crash (kill) in mid-removal,
+only a clean reopen with a blocked job; large trees.
+
 ## M5-2: durable mirror jobs (issue #23, 2026-12-21)
 
 **Scope.** Backfill of committed versions to the hosts their policy

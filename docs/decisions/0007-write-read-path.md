@@ -31,7 +31,9 @@ plus backup/restore, are M1b-5.
   - *Amended by ADR 0013 section 3 (migration 0011, M5-2):* a committed
     version also gains rows and `stored` copies through a running mirror
     job for its host, and rows carry an attempt number with at most one
-    row per slot that is not `absent`.
+    row per slot that is not `absent`. Since migration 0012 (M5-3, section
+    4) a row whose delete was begun is marked `retiring` and no longer
+    counts as a copy.
   - **Default acknowledgement:** a version with content cannot become
     `committed` unless one host has every k+m shard of every stripe
     `stored`. This also guards `Namespace::commit_version`.
