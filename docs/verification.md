@@ -1,5 +1,294 @@
 # Verification record
 
+## M5-4: policy editor, previews, job pages (issue #25, 2026-12-22)
+
+**Scope.** The pages over M5-1 to M5-3 (ADR 0013 section 5): own choice per
+host on every file and folder, "replace the choices below", previews,
+repair, the job list, per-host folder totals, and the confirmed offer for a
+new host. No migration, no new dependency; `Cargo.lock` unchanged.
+
+**Environment:** as for M5-3 below.
+
+**Changed:**
+- `src/http/mirrors.rs`, `src/mirrors/status.rs`, and the templates
+  `mirror_card`, `mirror_preview`, `mirror_repair`, `jobs` (new).
+- `src/mirrors/actions.rs`: `MirrorChange` replaces the start/remove action;
+  `repair_preview`. `router` takes the mirrors with the DAV service.
+- `Registry::create_host` no longer makes the host a root target. Tests that
+  need one use `common::target_host`.
+- Fixed: moving an entry in the browser to where it would have no target
+  host answered 500; now 409 with the reason.
+
+**Gate (issue #25):**
+- *Every action is previewed, CSRF-guarded, and refused to devices:*
+  `tests/mirror_pages.rs` (14) reads the forms off the pages; refused are a
+  missing CSRF or preview token, a stale token, and a token for another
+  choice. `device_credentials_never_administer` covers the new routes.
+  Cancel, retry, and the worker count have no preview of their own.
+- *Truthful directory aggregates; pages stay bounded:*
+  `folder_totals_count_the_whole_subtree_truthfully_or_not_at_all`,
+  `copies_on_unavailable_accounts_are_neither_complete_nor_missing`,
+  `the_job_list_is_read_page_by_page`.
+- Also, for the M5 gate: `a_confirmation_sent_twice_takes_effect_once`,
+  `a_moved_file_is_mirrored_as_its_new_folder_says`.
+
+**Results:**
+- fmt, clippy (`-D warnings`, workspace and the SDK alone),
+  `cargo deny --locked --workspace check`: ok.
+- All 33 test binaries of `cargo test --locked --workspace --all-targets`,
+  run four at a time: 476 passed, 0 failed, 33 ignored, plus the 9
+  `plugin_startup` cases. `mirror_pages` three more runs.
+- The debug binary, driven with curl over TLS: three hosts from
+  `add-local-account`, offers confirmed, a 3 MB upload, copies to two more
+  hosts, removal of one (its objects gone, the file read back identical).
+- rclone v1.76.0 mounts on Linux, on the committed M5-4 code (`be2a3f2`):
+  `cargo test --locked --test mount -- --ignored --test-threads 2 --skip
+  windows::` gives 16 passed (99 s).
+- The folder, preview, and job pages looked at in headless Chrome.
+- Totals query on a synthetic SQLite database with 5,000 files on 3 hosts:
+  1.65 s at 200,000 shards per host, so the limit was set to 50,000; not
+  measured again at that limit.
+- Mutants (each alone in a copy): 20 applied, 20 killed. Three survived at
+  first and got tests: inheriting from a differing parent, the count of
+  replaced choices, and listing a copy on a host that is no target.
+
+- Windows 11 host, natively, from the WSL checkout (`cargo test --locked
+  --workspace --all-targets --no-fail-fast --target x86_64-pc-windows-msvc`):
+  the owner's first run failed in `tests/mirror_pages.rs`, whose escaping
+  case used a host label that is no valid Windows folder name (test only;
+  fixed). The rerun by the agent: 474 passed, 0 failed, 4 ignored, plus the
+  9 `plugin_startup` cases.
+
+- rclone.exe v1.76.0 with WinFsp against the server in WSL2: all 13
+  `windows::` cases of `tests/mount.rs` passed, one at a time. 12 in one run
+  (265 s); the one with a Linux client too failed there because
+  `CLOUDE_POOL_RCLONE` was not set, and passed alone with both variables set.
+
+- First CI run of PR #31: `an_interrupted_run_is_cleaned_up_and_finished_after_a_restart`
+  (M5-2) failed on both systems, so the test files after `mirror_jobs` did
+  not run there. The test stopped its run after a fixed 300 ms and expected
+  uploads by then; now it stops once the first stripe has arrived. Test
+  only. `mirror_jobs` then passed 8 runs on one core, and the whole suite on
+  two cores (476 passed, 0 failed, 33 ignored).
+
+**Not executed:** CI (see PR #31 for its later runs); a mount
+against a server running on Windows;
+`cargo audit` (no dependency change); previews and totals on a real large
+pool; other browsers.
+
+## M5-3: start mirroring, repair, remove a host (issue #24, 2026-12-22)
+
+**Scope.** Owner actions on mirrors as a library API (ADR 0013 section 4):
+previewed start and removal of a host for a file or directory, repair, and
+filling partial copies. Migration 0012. No pages (M5-4). No new dependency;
+`Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0012_mirror_actions.sql`: `mirror_jobs.kind`,
+  `shard_objects.retiring`, and their trigger rules.
+- `src/mirrors/actions.rs` (new): `Mirrors::preview`, `confirm`, `repair`.
+- `src/storage/pool/retire.rs` (new): `Pool::retire`, `Pool::survivors`;
+  `pins.rs` (new): read pins; `mirror.rs`: only missing slots, copied from
+  other hosts or rebuilt, and `Pool::repair`.
+- `src/storage/placement`: `plan_missing`; `src/namespace/policy.rs`:
+  `set_targeted`. Steps of `Mirrors` never overlap.
+- Tests: `tests/mirror_actions.rs` (18), the hosts harness moved to
+  `tests/common/mirror.rs`, positional inserts in `tests/pool.rs` given the
+  new column, version assertions 11 -> 12.
+
+**Gate (issue #24), all in `tests/mirror_actions.rs`:**
+- *Removing the last safe mirror is rejected:*
+  `removing_a_needed_mirror_is_refused_and_changes_nothing`,
+  `a_partial_or_retiring_or_untrusted_copy_is_no_surviving_mirror`.
+- *Concurrent remove-A/remove-B:*
+  `of_two_competing_removals_only_one_is_accepted`.
+- *Account outage mid-removal:*
+  `an_outage_of_a_survivor_stops_a_removal_midway`,
+  `a_survivor_that_lost_an_object_stops_a_removal_before_any_delete`,
+  `cleanup_on_an_offline_account_stays_pending_until_it_returns` (with a
+  restart).
+- *Policy change between preview and confirm:*
+  `a_change_between_preview_and_confirm_needs_a_new_preview` (new file,
+  replaced directory, other action),
+  `starting_previews_the_backfill_and_keeps_exceptions`.
+- *Retained-version and reader pins:*
+  `removing_a_host_deletes_its_copies_and_nothing_brings_them_back` (the
+  overwritten version is in scope),
+  `a_removal_waits_for_a_read_that_knows_only_the_removed_copy`.
+- Also: repair replaces only missing and invalid shards, and takes an
+  outage for neither; a stopped removal is refilled; a failed delete never
+  counts as a copy again; cancel and retry; a late commit; a revoked
+  session.
+
+**Results:**
+- fmt, clippy (`-D warnings`, workspace and the SDK alone): ok.
+- All 32 test binaries of `cargo test --locked --workspace --all-targets`,
+  run four at a time: 460 passed, 0 failed, 33 ignored, plus the 9
+  `plugin_startup` cases. `mirror_actions` and `mirror_jobs` three more
+  runs each.
+- `cargo deny --locked --workspace check`: ok.
+- Mutants (each alone in a copy; `mirror_actions`, `mirror_jobs`, and unit
+  tests): 26 applied, 26 killed. Five survived at first and got tests:
+  account reuse in a stripe, the reconciler counting retiring shards, a
+  removal kept when the host is a target again, the retiring mark skipped,
+  and the token ignoring the node.
+
+**Not executed:** CI (Linux, Windows), Windows at all; rclone mounts (reads
+now take a pin; the handler is unchanged); `cargo audit` (no dependency
+change); a removal inside a running `serve`; a crash (kill) in mid-removal,
+only a clean reopen with a blocked job; large trees.
+
+## M5-2: durable mirror jobs (issue #23, 2026-12-21)
+
+**Scope.** Backfill of committed versions to the hosts their policy
+targets: durable jobs, the reconciler, a bounded worker with a configurable
+count, cancel and retry, recovery at start, and the change to ADR 0007 the
+owner approved (ADR 0013 section 3). Migration 0011. No new dependency;
+`Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0011_mirror_jobs.sql`: `mirror_jobs`; `shard_objects`
+  rebuilt with `attempt` and partial unique indexes on live slots and live
+  objects; insert/update rules let a committed version gain rows only
+  under a running job of its host and attempt; reservations likewise.
+- `src/storage/pool/mirror.rs` (new): `Pool::mirror` (clean earlier
+  attempts, plan under the claim, decode and re-encode per stripe, MAC
+  check against the recorded copies, upload, record, settle usage).
+- `src/storage/placement`: `reserve_mirror_in`.
+- `src/mirrors.rs` (new): `Mirrors` (open with recovery, `step`,
+  `reconcile`, `cancel`, `retry`, `jobs`, `workers`/`set_workers`).
+- `serve` runs the worker (`mirrors: opened`; a step at start, then every
+  minute); `Dav::shared_pool`.
+- `rows::set_state` moves only a slot's live row.
+- Tests: the schema helpers undo 0011 (restoring the 0004 table and
+  rules); version assertions 10 -> 11.
+
+**Gate (issue #23):**
+- *Backfill converges:* `a_new_target_is_backfilled_and_serves_reads_alone`
+  (current and overwritten versions, nothing for an empty file; B alone
+  serves every file; a second pass finds nothing; usage counted once, no
+  reservation left).
+- *A full or undersized host stays a visible blocked target:*
+  `an_undersized_target_stays_blocked_and_is_retried_later` (reason shown,
+  nothing recorded on the host, retried only after 15 minutes, no second
+  job; a 1+2 file still fits).
+- *Policy change during an upload:*
+  `a_policy_change_or_cancel_during_a_run_stops_it_and_removes_its_upload`
+  (excluded mid-run: cancelled with the reason, B left empty; the owner's
+  cancel: same, and kept).
+- *Restart mid-job:* `an_interrupted_run_is_cleaned_up_and_finished_after_a_restart`
+  (stopped after some uploads, queued again at start, the old attempt
+  deleted, one copy; a stop after the last stripe keeps the copy).
+- *Duplicate submissions:* one job per version and host across repeated
+  passes (first test), retry refused for done jobs.
+- *Stale job, no double copies:*
+  `a_failed_run_leaves_nothing_and_a_retry_completes` (failed put: nothing
+  left, then a second attempt completes with exactly one copy),
+  `cancelled_jobs_wait_for_a_retry_or_a_policy_change`,
+  `open_jobs_of_deleted_files_and_excluded_hosts_become_obsolete`.
+- Also: `committed_versions_gain_shards_only_through_a_running_job`
+  (database rules: no job, wrong attempt, job not running, two live rows
+  in a slot, delete), `a_shard_that_encodes_differently_from_its_record_is_never_uploaded`,
+  `the_worker_count_is_a_bounded_setting`; `serve` prints
+  `mirrors: opened` (`tests/http_tls.rs`).
+
+**Results:**
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` and the
+  SDK alone: ok.
+- `cargo test --locked --workspace --all-targets`: 440 passed, 0 failed,
+  33 ignored, three runs; `tests/mirror_jobs.rs` alone three more runs.
+- `cargo deny --locked --workspace check`: advisories, bans, licenses,
+  sources ok.
+- Mutants (each applied alone in a copy; `mirror_jobs` and `pool` tests):
+  14 applied, 12 killed: claim check removed, MAC comparison removed,
+  cleanup skipped, usage not settled, complete hosts queued, cancelled
+  jobs queued again, obsolete jobs kept, the owner's cancel overwritten,
+  no requeue at start, live-slot index dropped (killed after adding a
+  same-slot case), trigger ignoring the job state for inserts and for
+  stores. Two survive as equivalent: the step's retry-time pre-filter
+  (the claim checks the time again) and `set_state` matching `absent`
+  rows (it runs only on versions that have attempt-0 rows alone).
+
+**Not executed:** CI (Linux, Windows) until pushed; rclone mounts (the
+mount path is unchanged; the worker runs beside it); `cargo audit` (no
+dependency change); the worker loop in a running `serve` beyond its
+start message; large pools (the reconciler's full scan is a marked
+shortcut).
+
+## M5-1: mirror policy model and effective targets (issue #22, 2026-12-21)
+
+**Scope.** Per-host include/exclude/inherit choices on directories and
+files, effective targets from the root down, the policy generation, and
+writes routed by policy (ADR 0013, owner decisions of #21). Migration
+0010. No backfill, removal, or pages yet (M5-2 to M5-4). No new
+dependency; `Cargo.lock` unchanged.
+
+**Environment:** Ubuntu 24.04.5 x86_64 in WSL2 (kernel
+6.18.58.1-microsoft-standard-WSL2), rustc 1.100.1.
+
+**Changed:**
+- `migrations/0010_mirror_policy.sql`: `mirror_choices`,
+  `mirror_settings` (generation, `min_complete_mirrors` 2, `workers` 2);
+  every existing host becomes a root include.
+- `src/namespace/policy.rs` (new): `MirrorChoice`, `mirror_choices`,
+  `set_mirror_choice` (fenced, raises the generation), `mirror_targets`,
+  `mirror_targets_of`, `write_targets`, `mirror_generation`.
+- `NamespaceError::{HostNotFound, NoMirrorTarget}`; a move that takes
+  away a node's last target is refused in its transaction.
+- `Registry::create_host` adds the host as a root include.
+- `/dav` PUT uses the path's targets, COPY the destination parent's;
+  `NoMirrorTarget` is 507.
+- Tests: the schema helpers undo 0010 too; version assertions 9 -> 10.
+
+**Gate (issue #22):**
+- *The section 2 example gives the documented target sets:*
+  `the_documented_example_gives_its_target_sets` (also new-child
+  inheritance, kept exceptions, back to inherit).
+- *A host whose accounts lack their plugin keeps its membership:*
+  `unavailable_accounts_get_no_data_and_their_files_are_not_missing`
+  (without the plugin and with it disabled, the host is still a write
+  target; data goes to the opened accounts only).
+- *Moves between differently-policied directories:*
+  `moves_keep_their_own_choices_and_inherit_the_rest` (own choices kept,
+  last-target move refused with nothing changed, deleted nodes keep their
+  choices).
+- *Unequal host account counts (5/8/13 and an undersized host):*
+  `writes_go_only_to_the_mirror_targets_of_their_path` (13 excluded gets
+  nothing; 5 and 8 complete; the 4-account host cannot take 3+2).
+- Also: `writes_need_a_target_and_choices_are_checked` (no host, missing
+  parent, root exclude, unknown host or path, generation steps),
+  `an_upgraded_pool_keeps_every_host_as_a_target` (version 7 -> 10),
+  `writes_follow_the_mirror_policy_of_their_path` (PUT, COPY, MOVE
+  refused with 507 and nothing created; allowed again after inherit).
+
+**Results:**
+- `cargo fmt --all -- --check`: ok.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` and the
+  SDK alone: ok.
+- `cargo test --locked --workspace --all-targets`: 430 passed, 0 failed,
+  33 ignored, three runs.
+- `cargo deny --locked --workspace check`: advisories, bans, licenses,
+  sources ok (duplicate-version warnings only, as before).
+- Mutants (each applied alone in a copy, its focused test run): 15 of 15
+  killed: choice order reversed, excludes ignored, the node's own choices
+  skipped, root exclude stored, unknown host accepted, no generation
+  bump, empty targets allowed, new names taking the root's targets, the
+  move check removed or always on, new hosts not targeted, DAV writes to
+  the root's targets, COPY using its own path, migration without root
+  includes.
+
+**Not executed:** CI (Linux, Windows) until pushed; rclone mounts (no
+mount-visible change except 507 for writes with no target, which only a
+library policy change can cause before M5-4); `cargo audit` (no
+dependency change).
+
 ## M4-4: backup settings page and scheduled backups (issue #8, 2026-12-21)
 
 **Scope.** The backup page over the M1b-5 service, a schedule run by the

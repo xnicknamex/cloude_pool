@@ -139,6 +139,8 @@ impl Pool {
         range: Range<u64>,
         sink: Sink<'_>,
     ) -> Result<u64, PoolError> {
+        // Before the plan: a removal waits for it (see `pins`).
+        let _pin = self.pins.pin(version);
         let (identity, shards) = self.read_plan(version, &range).await?;
         if range.is_empty() {
             return Ok(0);

@@ -148,6 +148,7 @@ pub(super) async fn insert_planned(
     Ok(())
 }
 
+/// Moves the slot's one row that may exist (not `absent`; ADR 0013).
 pub(super) async fn set_state(
     conn: &mut SqliteConnection,
     version: FileVersionId,
@@ -159,7 +160,8 @@ pub(super) async fn set_state(
 ) -> Result<(), PoolError> {
     let changed = sqlx::query(
         "UPDATE shard_objects SET state = ?, mac = COALESCE(?, mac) \
-         WHERE version_id = ? AND host_id = ? AND stripe = ? AND shard_index = ?",
+         WHERE version_id = ? AND host_id = ? AND stripe = ? AND shard_index = ? \
+         AND state <> 'absent'",
     )
     .bind(state.as_sql())
     .bind(mac.map(|m| m.as_slice()))
@@ -220,7 +222,7 @@ impl RawShardRow {
 }
 
 /// Stored shards of a version in `stripes`, ordered by stripe, index, then
-/// host.
+/// host. Shards being retired may already be gone: they come last.
 // shortcut: SQLite still walks the version's primary-key entries, since
 // `host_id` precedes `stripe` in the key; only matching rows are decoded.
 // Add an index on (version_id, stripe) if large files read slowly.
@@ -233,7 +235,7 @@ pub(super) async fn stored_shards(
     let rows: Vec<RawShardRow> = sqlx::query_as(
         "SELECT host_id, stripe, shard_index, account_id, object_name, object_len \
          FROM shard_objects WHERE version_id = ? AND state = 'stored' \
-         AND stripe BETWEEN ? AND ? ORDER BY stripe, shard_index, host_id",
+         AND stripe BETWEEN ? AND ? ORDER BY stripe, shard_index, retiring, host_id",
     )
     .bind(version.get())
     .bind(i64::try_from(first).map_err(|_| PoolError::Corrupt(format!("stripe {first}")))?)
@@ -267,7 +269,9 @@ pub(super) async fn host_copies(
 ) -> Result<Vec<HostCopy>, PoolError> {
     let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT host_id, \
-         SUM(state = 'stored'), SUM(state = 'planned'), SUM(state = 'absent') \
+         SUM(state = 'stored' AND retiring = 0), \
+         SUM(state = 'planned' OR (state = 'stored' AND retiring = 1)), \
+         SUM(state = 'absent') \
          FROM shard_objects WHERE version_id = ? GROUP BY host_id ORDER BY host_id",
     )
     .bind(version.get())
@@ -294,9 +298,12 @@ pub(super) async fn account_shards(
 ) -> Result<Vec<AccountShards>, PoolError> {
     let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT host_id, account_id, \
-         SUM(state = 'stored'), SUM(state = 'planned'), SUM(state = 'absent'), \
-         COALESCE(SUM(CASE WHEN state = 'stored' THEN object_len END), 0), \
-         COALESCE(SUM(DISTINCT CASE WHEN state = 'stored' THEN 1 << shard_index END), 0) \
+         SUM(state = 'stored' AND retiring = 0), \
+         SUM(state = 'planned' OR (state = 'stored' AND retiring = 1)), \
+         SUM(state = 'absent'), \
+         COALESCE(SUM(CASE WHEN state = 'stored' AND retiring = 0 THEN object_len END), 0), \
+         COALESCE(SUM(DISTINCT CASE WHEN state = 'stored' AND retiring = 0 \
+                                    THEN 1 << shard_index END), 0) \
          FROM shard_objects WHERE version_id = ? \
          GROUP BY host_id, account_id ORDER BY host_id, account_id",
     )
@@ -330,7 +337,7 @@ pub(super) async fn min_indexes(
 ) -> Result<u8, PoolError> {
     let mut rows = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT stripe, shard_index, account_id FROM shard_objects \
-         WHERE version_id = ? AND state = 'stored' ORDER BY stripe",
+         WHERE version_id = ? AND state = 'stored' AND retiring = 0 ORDER BY stripe",
     )
     .bind(version.get())
     .fetch(&mut *conn);
@@ -398,6 +405,93 @@ pub(super) async fn settle_abandoned(
     version: FileVersionId,
 ) -> Result<(), PoolError> {
     shrink_reservations(conn, version, ShrinkTo::Live).await
+}
+
+/// Reservations of a committed version cover exactly its planned shards;
+/// everything stored is observed usage (idempotent).
+pub(super) async fn settle_planned(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+) -> Result<(), PoolError> {
+    shrink_reservations(conn, version, ShrinkTo::Planned).await
+}
+
+/// Adds one stored object to its account's observed usage, or takes a
+/// deleted one off again. A quota probe replaces the figure.
+pub(super) async fn count_usage(
+    conn: &mut SqliteConnection,
+    account: AccountId,
+    len: u64,
+    stored: bool,
+) -> Result<(), PoolError> {
+    let sign = if stored { 1 } else { -1 };
+    sqlx::query(
+        "UPDATE account_capacity SET bytes_used = MAX(0, bytes_used + ?), \
+         objects_used = MAX(0, objects_used + ?) WHERE account_id = ?",
+    )
+    .bind(sign * to_i64(len)?)
+    .bind(sign)
+    .bind(account.get())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// A shard row that may name an existing object (not `absent`).
+#[derive(Clone, Debug)]
+pub(super) struct LiveShard {
+    pub shard: ShardRow,
+    pub attempt: i64,
+    pub stored: bool,
+    /// Its delete may have been sent (migration 0012).
+    pub retiring: bool,
+    pub mac: Option<Vec<u8>>,
+}
+
+impl LiveShard {
+    /// Whether it counts as part of the host's copy.
+    pub(super) fn counts(&self) -> bool {
+        self.stored && !self.retiring
+    }
+}
+
+/// The version's rows on `host` that may name an object, by stripe then
+/// index.
+pub(super) async fn live_on_host(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    host: HostId,
+) -> Result<Vec<LiveShard>, PoolError> {
+    #[derive(sqlx::FromRow)]
+    struct Raw {
+        #[sqlx(flatten)]
+        shard: RawShardRow,
+        attempt: i64,
+        stored: bool,
+        retiring: bool,
+        mac: Option<Vec<u8>>,
+    }
+    let rows: Vec<Raw> = sqlx::query_as(
+        "SELECT host_id, stripe, shard_index, account_id, object_name, object_len, attempt, \
+         state = 'stored' AS stored, retiring, mac \
+         FROM shard_objects WHERE version_id = ? AND host_id = ? AND state <> 'absent' \
+         ORDER BY stripe, shard_index",
+    )
+    .bind(version.get())
+    .bind(host.get())
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(LiveShard {
+                shard: r.shard.into_row()?,
+                attempt: r.attempt,
+                stored: r.stored,
+                retiring: r.retiring,
+                mac: r.mac,
+            })
+        })
+        .collect()
 }
 
 enum ShrinkTo {

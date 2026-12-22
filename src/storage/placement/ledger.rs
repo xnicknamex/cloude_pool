@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{
-    AccountCandidate, CapacityObservation, HostPlan, PlacementPolicy, Purpose, StripeSizes,
-    plan_host,
+    AccountCandidate, Blocked, CapacityObservation, HostPlan, Placement, PlacementPolicy, Purpose,
+    StripeNeed, StripeSizes, free_bytes, plan_host, plan_missing,
 };
 use crate::hosts::{AccountId, Capabilities, HostId, Lifecycle, Limit, Quota, Usage};
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
@@ -281,24 +281,107 @@ pub(crate) async fn reserve_in(
             policy,
         );
         if let Ok(placement) = &plan.outcome {
-            for total in &placement.totals {
-                sqlx::query(
-                    "INSERT INTO capacity_reservations \
-                     (version_id, account_id, bytes, objects, created_at_ms) \
-                     VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(version.get())
-                .bind(total.account.get())
-                .bind(to_i64(total.bytes)?)
-                .bind(to_i64(total.objects)?)
-                .bind(now_ms)
-                .execute(&mut *conn)
-                .await?;
-            }
+            insert_reservations(conn, version, placement, now_ms).await?;
         }
         plans.push(plan);
     }
     Ok(plans)
+}
+
+/// Plans and reserves the shards `needs` names on `host` for a committed
+/// version (ADR 0013 sections 3 and 4). The caller holds the version's
+/// running mirror job for `host` and has checked that no shard with an
+/// unknown outcome is left there: earlier reservations of the version on
+/// the host's accounts are replaced. A whole new copy leaves the repair
+/// headroom free, as a write does; filling gaps may use it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reserve_mirror_in(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    identity: &VersionIdentity,
+    host: HostId,
+    needs: Option<Vec<StripeNeed>>,
+    unavailable: &HashSet<AccountId>,
+    policy: PlacementPolicy,
+    now_ms: i64,
+) -> Result<Result<Placement, Blocked>, PlacementError> {
+    sqlx::query(
+        "DELETE FROM capacity_reservations WHERE version_id = ? \
+         AND account_id IN (SELECT id FROM accounts WHERE host_id = ?)",
+    )
+    .bind(version.get())
+    .bind(host.get())
+    .execute(&mut *conn)
+    .await?;
+    let candidates = host_candidates(conn, host, unavailable).await?;
+    let outcome = match needs {
+        Some(needs) => plan_missing(&candidates, identity.profile().total_shards(), needs),
+        None => {
+            plan_host(
+                host,
+                &candidates,
+                identity.profile(),
+                StripeSizes::of(identity)?,
+                Purpose::Write,
+                policy,
+            )
+            .outcome
+        }
+    };
+    if let Ok(placement) = &outcome {
+        insert_reservations(conn, version, placement, now_ms).await?;
+    }
+    Ok(outcome)
+}
+
+/// What a host could take now, for a preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostRoom {
+    /// Accounts that may take new shards at all.
+    pub(crate) accounts: usize,
+    /// Free bytes on them outside the repair headroom; `u64::MAX` if any
+    /// is unlimited.
+    pub(crate) bytes: u64,
+}
+
+pub(crate) async fn host_room(
+    conn: &mut SqliteConnection,
+    host: HostId,
+    unavailable: &HashSet<AccountId>,
+    policy: PlacementPolicy,
+) -> Result<HostRoom, PlacementError> {
+    let rooms: Vec<u64> = host_candidates(conn, host, unavailable)
+        .await?
+        .iter()
+        .filter_map(|c| free_bytes(c, policy))
+        .collect();
+    Ok(HostRoom {
+        accounts: rooms.len(),
+        bytes: rooms.into_iter().fold(0, u64::saturating_add),
+    })
+}
+
+async fn insert_reservations(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    placement: &Placement,
+    now_ms: i64,
+) -> Result<(), PlacementError> {
+    for total in &placement.totals {
+        sqlx::query(
+            "INSERT INTO capacity_reservations \
+             (version_id, account_id, bytes, objects, created_at_ms) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(version.get())
+        .bind(total.account.get())
+        .bind(to_i64(total.bytes)?)
+        .bind(to_i64(total.objects)?)
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Capacity observations and reservations over a [`MetadataStore`].

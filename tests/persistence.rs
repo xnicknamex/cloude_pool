@@ -99,9 +99,9 @@ async fn committed_state_persists_without_graceful_close() {
 #[tokio::test]
 async fn reopening_applies_migrations_once() {
     let t = TestPool::new().await;
-    assert_eq!(t.store.schema_version().await.unwrap(), 9);
+    assert_eq!(t.store.schema_version().await.unwrap(), 12);
     let t = t.restart().await;
-    assert_eq!(t.store.schema_version().await.unwrap(), 9);
+    assert_eq!(t.store.schema_version().await.unwrap(), 12);
     let t = t.restart().await;
     // Exactly one root after repeated migrations.
     assert!(names(&t.ns, "/").await.is_empty());
@@ -143,7 +143,7 @@ async fn snapshot_restores_into_a_fresh_state_directory() {
     assert_eq!(names(&ns, "/a").await, ["b", "f"]);
     assert!(names(&ns, "/empty").await.is_empty());
     assert_eq!(ns.stat(&p("/a/f")).await.unwrap(), file);
-    assert_eq!(restored.schema_version().await.unwrap(), 9);
+    assert_eq!(restored.schema_version().await.unwrap(), 12);
     // The restored namespace is fully usable.
     ns.create_dir(&p("/a/b/new")).await.unwrap();
     restored.close().await;
@@ -338,7 +338,7 @@ async fn an_m1a_database_upgrades_in_place() {
     }
 
     let (store, ns) = open_at(state.path()).await;
-    assert_eq!(store.schema_version().await.unwrap(), 9);
+    assert_eq!(store.schema_version().await.unwrap(), 12);
     assert_eq!(names(&ns, "/").await, ["From M1a"]);
     let registry = cloude_pool::hosts::Registry::new(&store);
     assert!(registry.hosts().await.unwrap().is_empty());

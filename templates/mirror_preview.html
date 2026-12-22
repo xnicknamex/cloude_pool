@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>Preview: {% if p.targeted %}mirror to{% else %}remove from{% endif %} {{ host_label }}</h1>
+<p class="note">Nothing has changed yet.</p>
+<dl class="secret">
+<dt>Entry</dt><dd><a href="{{ entry_href }}">{{ path }}</a></dd>
+<dt>Own choice</dt><dd>{{ choice }}</dd>
+<dt>Mirror target</dt><dd>{% if was_target %}yes{% else %}no{% endif %} now, {% if p.targeted %}yes{% else %}no{% endif %} afterwards</dd>
+<dt>Targets afterwards</dt><dd>{{ targets }}</dd>
+{% if p.targeted %}
+<dt>To copy</dt><dd>{{ p.files }} files ({{ p.versions }} versions, older ones included): {{ p.objects }} objects, {{ p.object_bytes }} bytes</dd>
+<dt>Room on the host</dt><dd>{{ p.accounts_usable }} accounts can take data now, {{ p.free_bytes }} bytes free. A file needs 5 accounts, a small one 3.</dd>
+{% else %}
+<dt>To delete</dt><dd>{{ p.files }} files' copies on {{ host_label }} ({{ p.versions }} versions, older ones included): {{ p.objects }} objects, {{ p.object_bytes }} bytes</dd>
+<dt>Must survive</dt><dd>{{ p.min_complete_mirrors }} other complete mirrors of every version</dd>
+{% endif %}
+{% if below || p.exceptions > 0 %}<dt>Own choices below</dt><dd>{% if below %}{{ p.exceptions }} are removed; everything below follows this change{% else %}{{ p.exceptions }} entries below choose the opposite for this host and stay as they are{% endif %}</dd>{% endif %}
+</dl>
+{% for b in blocked %}<p class="alert">The copies would be blocked for now: {{ b }}. They are retried until the host can take them.</p>{% endfor %}
+{% if !unsafe_rows.is_empty() %}
+<h2>Versions that would keep too few mirrors</h2>
+<table>
+<thead><tr><th>File</th><th class="num">Version</th><th class="num">Other complete mirrors</th></tr></thead>
+<tbody>{% for u in unsafe_rows %}<tr><td>{{ u.path }}</td><td class="num">{{ u.version }}</td><td class="num">{{ u.keeps }}</td></tr>{% endfor %}</tbody>
+</table>
+{% if unsafe_more > 0 %}<p class="note">And {{ unsafe_more }} more.</p>{% endif %}
+{% endif %}
+{% if let Some(refusal) = refusal %}<p class="alert">Not possible: {{ refusal }}</p>{% else %}
+{% if !p.targeted %}<p class="note">The files stay in the pool; only their copies on this host are deleted, by jobs that check the surviving mirrors again. A copy on an unavailable account is deleted once the account is back.</p>{% endif %}
+<form method="post" action="/admin/mirrors/confirm">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="host" value="{{ host }}"><input type="hidden" name="choice" value="{{ choice }}"><input type="hidden" name="below" value="{% if below %}1{% endif %}"><input type="hidden" name="token" value="{{ token }}">
+<p><button type="submit"{% if !p.targeted %} class="danger"{% endif %}>{% if p.targeted %}Confirm: mirror to {{ host_label }}{% else %}Confirm: remove from {{ host_label }}{% endif %}</button></p>
+</form>
+{% endif %}
+<p><a href="{{ entry_href }}">Back without changing anything</a></p>
+</section>
+{% endblock %}

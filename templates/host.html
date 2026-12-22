@@ -9,6 +9,13 @@
 <dt>Failure domain</dt><dd>{{ failure_domain }}</dd>
 <dt>Created</dt><dd>{{ created }}</dd>
 </dl>
+<h2>Mirroring</h2>
+{% if let Some(target) = root_target %}
+{% if target %}<p>New files anywhere in the pool are mirrored to this host, except where a folder or file excludes it.</p>
+{% else %}<p>This host is not a mirror target of the whole pool: only folders and files that include it are stored here.</p>
+<p><a href="/admin/mirrors/preview?path=%2F&amp;host={{ id }}&amp;choice=include">Preview mirroring the whole pool to this host</a></p>
+<p class="note">Nothing is copied before you confirm. Add the host's accounts first, or the copies wait for them.</p>{% endif %}
+{% else %}<p class="note">No data key yet: mirrors can be chosen once the pool's keys exist (cloude_pool init-keys).</p>{% endif %}
 <h2>Accounts</h2>
 {% if no_run %}<p class="note warn">No data key yet: no account is opened in this run.</p>{% endif %}
 {% if accounts.is_empty() %}<p class="note">No accounts yet.</p>{% else %}

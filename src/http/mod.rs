@@ -20,6 +20,7 @@ mod guard;
 mod html;
 mod limit;
 mod linger;
+mod mirrors;
 pub mod server;
 mod stall;
 pub mod tls;
@@ -37,6 +38,7 @@ use axum::routing::{any, get, post};
 use crate::auth::Auth;
 use crate::backup::BackupHandle;
 use crate::clock::WallClock;
+use crate::mirrors::Mirrors;
 
 pub use accounts::AccountAdmin;
 pub use guard::CSRF_HEADER;
@@ -60,27 +62,31 @@ pub(crate) struct AppState {
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
     dav: Option<Arc<dav::Dav>>,
+    /// Present exactly when `dav` is.
+    mirrors: Option<Arc<Mirrors>>,
     accounts: AccountAdmin,
     backups: Option<BackupHandle>,
 }
 
 /// The complete application: every route, guard, and response header.
 /// Login attempts are charged to `limiter`, by the [`ClientAddr`] the
-/// server puts into each request. Without `dav` (no data key yet),
-/// `/dav` answers 501 after authentication.
+/// server puts into each request. Without `content` (no data key yet),
+/// `/dav` and the pages about files answer 501 after authentication.
 pub fn router(
     auth: Auth,
     clock: Arc<dyn WallClock>,
     limiter: LoginLimiter,
     accounts: AccountAdmin,
-    dav: Option<dav::Dav>,
+    content: Option<(dav::Dav, Arc<Mirrors>)>,
     backups: Option<BackupHandle>,
 ) -> Router {
+    let (dav, mirrors) = content.unzip();
     let state = AppState {
         auth,
         clock,
         limiter,
         dav: dav.map(Arc::new),
+        mirrors,
         accounts,
         backups,
     };
@@ -116,6 +122,18 @@ pub fn router(
             get(accounts::new_account).post(accounts::add_account),
         )
         .route("/admin/accounts/{id}/check", post(accounts::check))
+        .route("/admin/mirrors", get(mirrors::jobs))
+        .route("/admin/mirrors/preview", get(mirrors::preview))
+        .route("/admin/mirrors/confirm", post(mirrors::confirm))
+        .route(
+            "/admin/mirrors/repair",
+            get(mirrors::repair_preview).post(mirrors::repair),
+        )
+        .route("/admin/mirrors/workers", post(mirrors::set_workers))
+        .route(
+            "/admin/mirrors/jobs/{id}/{action}",
+            post(mirrors::job_action),
+        )
         .route("/admin/backups", get(backups::page))
         .route("/admin/backups/settings", post(backups::save))
         .route("/admin/backups/run", post(backups::run))

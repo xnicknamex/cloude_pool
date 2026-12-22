@@ -1,0 +1,465 @@
+//! Mirror jobs (M5-2, ADR 0013 section 3): backfill of committed versions
+//! to the hosts their policy targets, blocked targets, failed and
+//! interrupted runs, cancellation, stale jobs, and the database rules that
+//! let only a running job add shards to a committed version.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use std::time::Duration;
+
+use cloude_pool::hosts::HostId;
+use cloude_pool::mirrors::{JobState, MirrorError, RETRY_AFTER_MS, StepReport};
+use cloude_pool::namespace::MirrorChoice;
+use common::mirror::{MIB, World};
+use common::{data, p, raw_pool};
+
+const NOW: i64 = 1_800_000_000_000;
+
+/// Five 3+2 stripes on host A, then B as a second root target.
+async fn two_hosts() -> (World, HostId, HostId) {
+    let mut w = World::new().await;
+    let a = w.host("A", 5).await;
+    let b = w.host("B", 5).await;
+    w.choose("/", a, Some(MirrorChoice::Include)).await;
+    w.open().await;
+    (w, a, b)
+}
+
+#[tokio::test]
+async fn a_new_target_is_backfilled_and_serves_reads_alone() {
+    let (w, a, b) = two_hosts().await;
+    let first = data(MIB + 5, 1);
+    let old = w.put("/f", &first).await;
+    let current = data(MIB + 77, 2);
+    let new = w.put("/f", &current).await;
+    w.t().ns.create_dir(&p("/d")).await.unwrap();
+    let small = data(1000, 3);
+    let other = w.put("/d/s", &small).await;
+    w.put("/empty", b"").await;
+    // Nothing targets B yet: nothing to do.
+    assert!(w.mirrors().step(NOW).await.unwrap().is_empty());
+
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    let report = w.mirrors().step(NOW).await.unwrap();
+    // The overwritten version is retained, so it is mirrored too; the
+    // empty file has no shards.
+    assert_eq!(
+        report,
+        StepReport {
+            queued: 3,
+            done: 3,
+            ..StepReport::default()
+        }
+    );
+    for version in [old, new, other] {
+        assert!(w.complete_on(version, b).await, "{version:?}");
+    }
+    // B alone serves every file.
+    w.set_down(a, true);
+    assert_eq!(w.read("/f").await, current);
+    assert_eq!(w.read("/d/s").await, small);
+    w.set_down(a, false);
+
+    // Repeated passes find nothing new: one job per version and host.
+    assert!(w.mirrors().step(NOW + 1).await.unwrap().is_empty());
+    assert_eq!(w.mirrors().jobs(100).await.unwrap().len(), 3);
+    // Usage counts B's new objects once, and no reservation is left.
+    assert_eq!(
+        w.sql_i64("SELECT COUNT(*) FROM capacity_reservations")
+            .await,
+        0
+    );
+    let b_bytes = format!(
+        "SELECT (SELECT SUM(bytes_used) FROM account_capacity c JOIN accounts a \
+         ON a.id = c.account_id WHERE a.host_id = {0}) \
+         - (SELECT SUM(object_len) FROM shard_objects WHERE host_id = {0} AND state = 'stored')",
+        b.get()
+    );
+    assert_eq!(w.sql_i64(&b_bytes).await, 0);
+    assert_eq!(
+        w.objects_on(b) as i64,
+        w.sql_i64(&format!(
+            "SELECT COUNT(*) FROM shard_objects WHERE host_id = {} AND state = 'stored'",
+            b.get()
+        ))
+        .await
+    );
+}
+
+#[tokio::test]
+async fn an_undersized_target_stays_blocked_and_is_retried_later() {
+    let mut w = World::new().await;
+    let a = w.host("A", 5).await;
+    let c = w.host("C", 4).await;
+    w.choose("/", a, Some(MirrorChoice::Include)).await;
+    w.open().await;
+    let big = w.put("/big", &data(MIB + 1, 1)).await;
+    let small = w.put("/small", &data(100, 2)).await;
+    w.choose("/", c, Some(MirrorChoice::Include)).await;
+
+    let report = w.mirrors().step(NOW).await.unwrap();
+    assert_eq!((report.done, report.blocked), (1, 1), "{report:?}");
+    assert!(w.complete_on(small, c).await, "1+2 fits four accounts");
+    let jobs = w.mirrors().jobs(10).await.unwrap();
+    let blocked = jobs.iter().find(|j| j.version == big).unwrap();
+    assert_eq!(blocked.state, JobState::Blocked);
+    assert!(
+        blocked.detail.contains("4 usable accounts"),
+        "{}",
+        blocked.detail
+    );
+    assert_eq!(blocked.retry_at_ms, Some(NOW + RETRY_AFTER_MS));
+    // Nothing was recorded or stored for it on the host.
+    assert_eq!(
+        w.sql_i64(&format!(
+            "SELECT COUNT(*) FROM shard_objects WHERE version_id = {} AND host_id = {}",
+            big.get(),
+            c.get()
+        ))
+        .await,
+        0
+    );
+
+    // Not before its retry time; then again, still blocked, no new job.
+    assert!(w.mirrors().step(NOW + 1).await.unwrap().is_empty());
+    let report = w.mirrors().step(NOW + RETRY_AFTER_MS).await.unwrap();
+    assert_eq!(report.blocked, 1, "{report:?}");
+    assert_eq!(w.mirrors().jobs(10).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_run_leaves_nothing_and_a_retry_completes() {
+    let (w, _, b) = two_hosts().await;
+    let version = w.put("/f", &data(MIB + 1, 1)).await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    // One of B's accounts refuses its next puts outright.
+    w.faults[&w.accounts(b)[2]].fail_puts_before_store(100);
+
+    let report = w.mirrors().step(NOW).await.unwrap();
+    assert_eq!(report.blocked, 1, "{report:?}");
+    let (state, detail) = w.job_states().await.remove(0);
+    assert_eq!(state, JobState::Blocked);
+    assert!(detail.contains("upload of stripe 0"), "{detail}");
+    // What the run uploaded is gone again.
+    assert_eq!(w.objects_on(b), 0);
+    let live_on_b = format!(
+        "SELECT COUNT(*) FROM shard_objects WHERE host_id = {} AND state <> 'absent'",
+        b.get()
+    );
+    assert_eq!(w.sql_i64(&live_on_b).await, 0);
+    assert_eq!(
+        w.sql_i64("SELECT COUNT(*) FROM capacity_reservations")
+            .await,
+        0
+    );
+
+    w.faults[&w.accounts(b)[2]].fail_puts_before_store(0);
+    let report = w.mirrors().step(NOW + RETRY_AFTER_MS).await.unwrap();
+    assert_eq!(report.done, 1, "{report:?}");
+    assert!(w.complete_on(version, b).await);
+    // Exactly one copy, from attempt 2.
+    let live = w.sql_i64(&live_on_b).await;
+    assert!(live >= 10, "{live}");
+    assert_eq!(w.objects_on(b) as i64, live);
+    assert_eq!(
+        w.sql_i64(&format!(
+            "SELECT MIN(attempt) FROM shard_objects WHERE host_id = {} AND state = 'stored'",
+            b.get()
+        ))
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_run_is_cleaned_up_and_finished_after_a_restart() {
+    let (mut w, _, b) = two_hosts().await;
+    let version = w.put("/f", &data(4 * MIB, 1)).await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    for account in w.accounts(b) {
+        w.faults[account].set_latency(Duration::from_millis(100));
+    }
+    // The worker stops mid-run, as at a crash or shutdown: once B holds the
+    // first stripe, however long that takes on this machine.
+    let first_stripe = async {
+        while w.objects_on(b) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = first_stripe => {}
+        report = w.mirrors().step(NOW) => panic!("the run should still be going: {report:?}"),
+    }
+    assert_eq!(w.job_states().await[0].0, JobState::Running);
+
+    w.restart().await;
+    assert_eq!(w.job_states().await[0].0, JobState::Queued);
+    let report = w.mirrors().step(NOW + 1).await.unwrap();
+    assert_eq!(report.done, 1, "{report:?}");
+    assert!(w.complete_on(version, b).await);
+    // The interrupted attempt was deleted first: one copy, no strays.
+    let stored = format!(
+        "SELECT COUNT(*) FROM shard_objects WHERE host_id = {} AND state = 'stored'",
+        b.get()
+    );
+    let rows = w.sql_i64(&stored).await;
+    assert_eq!(w.objects_on(b) as i64, rows);
+
+    // A stop after the last stripe was recorded, before the job was marked
+    // done: the next run finds the host complete and keeps its copy.
+    let raw = raw_pool(&common::metadata_path(w.t().dir.path())).await;
+    sqlx::query("UPDATE mirror_jobs SET state = 'running'")
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+    w.restart().await;
+    assert_eq!(w.mirrors().step(NOW + 2).await.unwrap().done, 1);
+    assert_eq!(w.sql_i64(&stored).await, rows);
+    assert_eq!(w.objects_on(b) as i64, rows);
+}
+
+#[tokio::test]
+async fn a_policy_change_or_cancel_during_a_run_stops_it_and_removes_its_upload() {
+    for cancel in [false, true] {
+        let (w, _, b) = two_hosts().await;
+        w.put("/f", &data(4 * MIB, 1)).await;
+        w.choose("/", b, Some(MirrorChoice::Include)).await;
+        for account in w.accounts(b) {
+            w.faults[account].set_latency(Duration::from_millis(30));
+        }
+        let step = w.mirrors().step(NOW);
+        let change = async {
+            // Once B holds a shard, change the policy or cancel.
+            while w.objects_on(b) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if cancel {
+                let id = w.mirrors().jobs(1).await.unwrap()[0].id;
+                w.mirrors().cancel(id).await.unwrap();
+            } else {
+                w.choose("/", b, None).await;
+            }
+        };
+        let (report, ()) = tokio::join!(step, change);
+        let report = report.unwrap();
+        let (state, detail) = w.job_states().await.remove(0);
+        assert_eq!(state, JobState::Cancelled, "{detail}");
+        if cancel {
+            assert_eq!(detail, "cancelled by the owner");
+            assert_eq!(report.stopped, 0, "the owner's cancel is kept");
+        } else {
+            assert_eq!(detail, "the host is no longer a target of the file");
+            assert_eq!(report.stopped, 1);
+        }
+        assert_eq!(w.objects_on(b), 0, "cancel={cancel}");
+        assert_eq!(
+            w.sql_i64(&format!(
+                "SELECT COUNT(*) FROM shard_objects WHERE host_id = {} AND state <> 'absent'",
+                b.get()
+            ))
+            .await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_jobs_wait_for_a_retry_or_a_policy_change() {
+    let (w, _, b) = two_hosts().await;
+    let f = w.put("/f", &data(1000, 1)).await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    assert_eq!(w.mirrors().reconcile(NOW).await.unwrap().queued, 1);
+    let id = w.mirrors().jobs(1).await.unwrap()[0].id;
+    w.mirrors().cancel(id).await.unwrap();
+
+    // Not run, and not queued again at the same policy generation.
+    assert!(w.mirrors().step(NOW).await.unwrap().is_empty());
+    assert!(!w.complete_on(f, b).await);
+    assert!(matches!(
+        w.mirrors().cancel(id).await,
+        Err(MirrorError::WrongState { .. })
+    ));
+    w.mirrors().retry(id).await.unwrap();
+    assert_eq!(w.mirrors().step(NOW).await.unwrap().done, 1);
+    assert!(w.complete_on(f, b).await);
+    assert!(matches!(
+        w.mirrors().retry(id).await,
+        Err(MirrorError::WrongState { .. })
+    ));
+
+    // A later policy change queues a cancelled target again.
+    w.choose("/", b, None).await;
+    let g = w.put("/g", &data(1000, 2)).await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    assert_eq!(w.mirrors().reconcile(NOW).await.unwrap().queued, 1);
+    let id = w.mirrors().jobs(1).await.unwrap()[0].id;
+    w.mirrors().cancel(id).await.unwrap();
+    assert!(w.mirrors().step(NOW).await.unwrap().is_empty());
+    w.t().ns.create_dir(&p("/other")).await.unwrap();
+    w.choose("/other", b, Some(MirrorChoice::Exclude)).await;
+    let report = w.mirrors().step(NOW).await.unwrap();
+    assert_eq!((report.queued, report.done), (1, 1), "{report:?}");
+    assert!(w.complete_on(g, b).await);
+}
+
+#[tokio::test]
+async fn open_jobs_of_deleted_files_and_excluded_hosts_become_obsolete() {
+    let mut w = World::new().await;
+    let a = w.host("A", 5).await;
+    let c = w.host("C", 4).await;
+    w.choose("/", a, Some(MirrorChoice::Include)).await;
+    w.open().await;
+    w.put("/gone", &data(MIB + 1, 1)).await;
+    w.put("/kept", &data(MIB + 1, 2)).await;
+    w.choose("/", c, Some(MirrorChoice::Include)).await;
+    assert_eq!(w.mirrors().step(NOW).await.unwrap().blocked, 2);
+
+    w.t().ns.delete(&p("/gone")).await.unwrap();
+    w.choose("/kept", c, Some(MirrorChoice::Exclude)).await;
+    let report = w.mirrors().step(NOW + RETRY_AFTER_MS).await.unwrap();
+    assert_eq!(report.obsolete, 2, "{report:?}");
+    assert_eq!(report.blocked, 0);
+    let details: Vec<String> = w.job_states().await.into_iter().map(|j| j.1).collect();
+    assert_eq!(
+        details,
+        [
+            "the file was deleted",
+            "the host is no longer a target of the file"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_worker_count_is_a_bounded_setting() {
+    let (w, _, b) = two_hosts().await;
+    assert_eq!(w.mirrors().workers().await.unwrap(), 2);
+    for bad in [0, 17] {
+        assert!(matches!(
+            w.mirrors().set_workers(bad).await,
+            Err(MirrorError::InvalidWorkers)
+        ));
+    }
+    w.mirrors().set_workers(4).await.unwrap();
+    assert_eq!(w.mirrors().workers().await.unwrap(), 4);
+    let versions = [
+        w.put("/1", &data(1000, 1)).await,
+        w.put("/2", &data(1000, 2)).await,
+        w.put("/3", &data(MIB + 3, 3)).await,
+        w.put("/4", &data(1000, 4)).await,
+        w.put("/5", &data(1000, 5)).await,
+    ];
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    assert_eq!(w.mirrors().step(NOW).await.unwrap().done, 5);
+    for version in versions {
+        assert!(w.complete_on(version, b).await);
+    }
+}
+
+#[tokio::test]
+async fn committed_versions_gain_shards_only_through_a_running_job() {
+    let (w, _, b) = two_hosts().await;
+    let version = w.put("/f", &data(1000, 1)).await.get();
+    let account = w.accounts(b)[0].get();
+    let raw = raw_pool(&common::metadata_path(w.t().dir.path())).await;
+    let insert = |attempt: i64, index: i64| {
+        format!(
+            "INSERT INTO shard_objects (version_id, host_id, stripe, shard_index, account_id, \
+             object_name, object_len, state, attempt) VALUES ({version}, {}, 0, {index}, \
+             {account}, 'x{attempt}{index}', 10, 'planned', {attempt})",
+            b.get()
+        )
+    };
+    let run = |sql: String| {
+        let raw = raw.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&raw)
+                .await
+                .map(|_| ())
+        }
+    };
+    // No job, a write's attempt, or a job that is not running: refused.
+    assert!(run(insert(1, 0)).await.is_err());
+    run(format!(
+        "INSERT INTO mirror_jobs (version_id, host_id, state, generation, attempt, \
+         created_at_ms, updated_at_ms) VALUES ({version}, {}, 'queued', 0, 1, 0, 0)",
+        b.get()
+    ))
+    .await
+    .unwrap();
+    assert!(run(insert(1, 0)).await.is_err());
+    run("UPDATE mirror_jobs SET state = 'running'".into())
+        .await
+        .unwrap();
+    assert!(run(insert(0, 0)).await.is_err());
+    assert!(run(insert(2, 0)).await.is_err(), "another attempt");
+    run(insert(1, 0)).await.unwrap();
+    // Two indexes of a stripe never share an account.
+    assert!(run(insert(1, 1)).await.is_err());
+    // One row per slot that may exist, even on another account and in a
+    // later attempt.
+    let other = w.accounts(b)[1].get();
+    run("UPDATE mirror_jobs SET attempt = 2".into())
+        .await
+        .unwrap();
+    let same_slot = format!(
+        "INSERT INTO shard_objects (version_id, host_id, stripe, shard_index, account_id, \
+         object_name, object_len, state, attempt) VALUES ({version}, {}, 0, 0, {other}, \
+         'y', 10, 'planned', 2)",
+        b.get()
+    );
+    assert!(run(same_slot.clone()).await.is_err());
+    run("UPDATE shard_objects SET state = 'absent' WHERE attempt = 1".into())
+        .await
+        .unwrap();
+    run(same_slot).await.unwrap();
+    // A job that is not running stores nothing.
+    run("UPDATE mirror_jobs SET state = 'blocked'".into())
+        .await
+        .unwrap();
+    assert!(
+        run(
+            "UPDATE shard_objects SET state = 'stored', mac = zeroblob(32) WHERE attempt = 2"
+                .into()
+        )
+        .await
+        .is_err()
+    );
+    run("UPDATE shard_objects SET state = 'absent' WHERE attempt = 2".into())
+        .await
+        .unwrap();
+    assert!(
+        run("DELETE FROM shard_objects WHERE attempt = 2".into())
+            .await
+            .is_err()
+    );
+    raw.close().await;
+}
+
+#[tokio::test]
+async fn a_shard_that_encodes_differently_from_its_record_is_never_uploaded() {
+    let (w, a, b) = two_hosts().await;
+    let version = w.put("/f", &data(1000, 1)).await;
+    // The record no longer matches what the key and content produce.
+    let raw = raw_pool(&common::metadata_path(w.t().dir.path())).await;
+    sqlx::query(
+        "UPDATE shard_objects SET mac = zeroblob(32) \
+         WHERE version_id = ? AND host_id = ? AND shard_index = 1",
+    )
+    .bind(version.get())
+    .bind(a.get())
+    .execute(&raw)
+    .await
+    .unwrap();
+    raw.close().await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+
+    assert_eq!(w.mirrors().step(NOW).await.unwrap().blocked, 1);
+    let (_, detail) = w.job_states().await.remove(0);
+    assert!(detail.contains("encodes differently"), "{detail}");
+    assert_eq!(w.objects_on(b), 0);
+}

@@ -17,7 +17,8 @@ use cloude_pool::hosts::{
     Limit, LocalDiskConfig, ObjectName, Registry,
 };
 use cloude_pool::namespace::{
-    Actor, CommitPrecondition, FileVersionId, MoveMode, NamespaceError, NodePin, VersionState,
+    Actor, CommitPrecondition, FileVersionId, MirrorChoice, MoveMode, NamespaceError, NodePin,
+    VersionState,
 };
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::placement::CapacityLedger;
@@ -61,7 +62,7 @@ impl World {
     async fn host(&mut self, label: &str, accounts: usize) -> HostId {
         let registry = Registry::new(&self.pool.store);
         let ledger = CapacityLedger::new(&self.pool.store);
-        let host = registry.create_host(label, "local").await.unwrap();
+        let host = common::target_host(&self.pool.store, label).await;
         let mut ids = Vec::new();
         for i in 0..accounts {
             let root = self.roots.path().join(format!("{label}-{i}"));
@@ -271,6 +272,45 @@ fn aborted_cause(error: PoolError) -> (PoolError, Option<CleanupReport>) {
         PoolError::WriteAborted { cause, cleanup, .. } => (*cause, cleanup),
         other => panic!("expected an aborted write, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn writes_go_only_to_the_mirror_targets_of_their_path() {
+    let mut w = World::new().await;
+    let five = w.host("five", 5).await;
+    let eight = w.host("eight", 8).await;
+    let thirteen = w.host("thirteen", 13).await;
+    let four = w.host("four", 4).await;
+    w.open_small().await;
+    let ns = &w.pool.ns;
+    ns.create_dir(&p("/d")).await.unwrap();
+    ns.set_mirror_choice(
+        &p("/d"),
+        thirteen,
+        Some(MirrorChoice::Exclude),
+        &Actor::system(),
+    )
+    .await
+    .unwrap();
+    let targets: Vec<HostId> = ns
+        .write_targets(&p("/d/f"))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(targets, [five, eight, four]);
+
+    let version = w.put_file("/d/f", &targets, &data(MIB, 3)).await;
+    let copies = w.pool().host_copies(version).await.unwrap();
+    let complete: Vec<HostId> = copies
+        .iter()
+        .filter(|c| c.is_complete())
+        .map(|c| c.host)
+        .collect();
+    // Each host places on its own accounts; the four-account host cannot
+    // take a 3+2 stripe and the excluded one gets nothing.
+    assert_eq!(complete, [five, eight], "{copies:?}");
+    assert!(copies.iter().all(|c| c.host != thirteen && c.host != four));
 }
 
 #[tokio::test]
@@ -1446,7 +1486,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
         ),
         // A committed version gains no new shards or stored copies.
         (
-            "INSERT INTO shard_objects VALUES (?1, 1, 99, 0, 1, 'x', 10, 'planned', NULL)",
+            "INSERT INTO shard_objects VALUES (?1, 1, 99, 0, 1, 'x', 10, 'planned', NULL, 0, 0)",
             committed.get(),
         ),
         (
@@ -1482,16 +1522,18 @@ async fn database_backstops_guard_content_and_acknowledgement() {
         let result = sqlx::query(sql).bind(bind).execute(&pool).await;
         assert!(result.is_err(), "{sql}");
     }
-    sqlx::query("INSERT INTO shard_objects VALUES (?1, ?2, 500, 0, ?3, 'z0', 10, 'planned', NULL)")
-        .bind(staged.get())
-        .bind(host.get())
-        .bind(account)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO shard_objects VALUES (?1, ?2, 500, 0, ?3, 'z0', 10, 'planned', NULL, 0, 0)",
+    )
+    .bind(staged.get())
+    .bind(host.get())
+    .bind(account)
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(
         sqlx::query(
-            "INSERT INTO shard_objects VALUES (?1, ?2, 500, 1, ?3, 'z1', 10, 'planned', NULL)"
+            "INSERT INTO shard_objects VALUES (?1, ?2, 500, 1, ?3, 'z1', 10, 'planned', NULL, 0, 0)"
         )
         .bind(staged.get())
         .bind(host.get())
@@ -1504,7 +1546,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
     let foreign = w.accounts(other)[0].get();
     assert!(
         sqlx::query(
-            "INSERT INTO shard_objects VALUES (?1, ?2, 501, 0, ?3, 'f0', 10, 'planned', NULL)"
+            "INSERT INTO shard_objects VALUES (?1, ?2, 501, 0, ?3, 'f0', 10, 'planned', NULL, 0, 0)"
         )
         .bind(staged.get())
         .bind(host.get())

@@ -21,9 +21,11 @@ use super::dav::Dav;
 use super::dav::href::{href_under, path_under};
 use super::guard::OwnerSession;
 use super::html::render;
+use super::mirrors::{Card, card};
 use super::{AppState, internal_error};
 use crate::clock::utc_text;
 use crate::metadata::FenceRejected;
+use crate::mirrors::{Job, JobKind, JobState};
 use crate::namespace::{
     FileVersionId, ListCursor, MoveMode, Name, NamespaceError, NamespacePath, Node, NodeId,
     NodeKind, NodePin,
@@ -50,6 +52,7 @@ struct FilesPage {
     /// For a directory: totals over its direct children.
     summary: Option<Summary>,
     entries: Vec<Entry>,
+    mirrors: Card,
     /// Links to the first page (when past it) and the next page.
     first: Option<String>,
     next: Option<String>,
@@ -70,6 +73,9 @@ struct FileInfo {
     size: u64,
     modified: String,
     download: String,
+    /// The open mirror jobs of all its versions.
+    backlog: String,
+    backlog_problem: bool,
     /// `None` for an empty file, which has no content.
     version: Option<VersionView>,
 }
@@ -97,6 +103,7 @@ struct VersionView {
 
 struct HostRow {
     label: String,
+    target: bool,
     state: String,
     problem: bool,
     stored: String,
@@ -123,7 +130,7 @@ struct Entry {
     is_dir: bool,
     size: String,
     modified: String,
-    /// For a file: how many hosts hold a complete copy.
+    /// For a file: how many of its target hosts hold a complete copy.
     copies: String,
     copies_problem: bool,
 }
@@ -135,7 +142,7 @@ struct Message<'a> {
     message: &'a str,
 }
 
-fn message(status: StatusCode, title: &str, message: &str) -> Response {
+pub(super) fn message(status: StatusCode, title: &str, message: &str) -> Response {
     render(status, &Message { title, message })
 }
 
@@ -161,7 +168,7 @@ pub(super) async fn browse(
     Extension(session): Extension<OwnerSession>,
     uri: Uri,
 ) -> Response {
-    let Some(dav) = state.dav.as_ref() else {
+    let (Some(dav), Some(mirrors)) = (state.dav.as_ref(), state.mirrors.as_ref()) else {
         return no_data_key();
     };
     let ns = dav.namespace();
@@ -210,10 +217,23 @@ pub(super) async fn browse(
     } else {
         (Vec::new(), None)
     };
+    let jobs = if is_dir {
+        Vec::new()
+    } else {
+        match mirrors.open_jobs_of(node.id).await {
+            Ok(jobs) => jobs,
+            Err(e) => return internal_error("file browser", &e),
+        }
+    };
+    let card = match card(&state, dav, mirrors, &path, &node, &jobs).await {
+        Ok(card) => card,
+        Err(response) => return response,
+    };
     let file = if is_dir {
         None
     } else {
-        let version = match version_view(dav, &node).await {
+        let (backlog, backlog_problem) = backlog(&jobs);
+        let version = match version_view(dav, &node, &jobs).await {
             Ok(version) => version,
             Err(response) => return response,
         };
@@ -221,6 +241,8 @@ pub(super) async fn browse(
             size: node.size_bytes.unwrap_or(0),
             modified: utc_text(node.modified_at_ms),
             download: super::dav::href::href(&path, false),
+            backlog,
+            backlog_problem,
             version,
         })
     };
@@ -261,6 +283,7 @@ pub(super) async fn browse(
             file,
             summary,
             entries,
+            mirrors: card,
             first: after.map(|_| href_under(PREFIX, &path, true)),
             next,
         },
@@ -289,10 +312,6 @@ fn entry(dir: &NamespacePath, node: &Node) -> Option<Entry> {
 // shortcut: one shard-count query per listed file, proportional to its
 // size; a per-version coverage table (M5 jobs) would make it constant.
 async fn add_copies(dav: &Dav, listed: &mut [(&Node, Entry)]) -> Result<(), Response> {
-    let hosts = match dav.registry().hosts().await {
-        Ok(hosts) => hosts.len(),
-        Err(e) => return Err(internal_error("file browser", &e)),
-    };
     for (node, entry) in listed.iter_mut() {
         let Some(version) = node.current_version else {
             continue;
@@ -305,9 +324,16 @@ async fn add_copies(dav: &Dav, listed: &mut [(&Node, Entry)]) -> Result<(), Resp
             Ok(copies) => copies,
             Err(e) => return Err(internal_error("file browser", &e)),
         };
-        let complete = copies.iter().filter(|c| c.is_complete()).count();
-        entry.copies = format!("{complete} of {hosts} hosts complete");
-        entry.copies_problem = complete < hosts;
+        let targets = match dav.namespace().mirror_targets_of(node.id).await {
+            Ok(targets) => targets,
+            Err(e) => return Err(internal_error("file browser", &e)),
+        };
+        let complete = copies
+            .iter()
+            .filter(|c| c.is_complete() && targets.contains(&c.host))
+            .count();
+        entry.copies = format!("{complete} of {} target hosts complete", targets.len());
+        entry.copies_problem = complete < targets.len() || targets.is_empty();
     }
     Ok(())
 }
@@ -326,15 +352,44 @@ fn host_state(stored: u64, expected: u64, away: u64) -> (String, bool) {
     } else if stored > 0 {
         ("partial".to_owned(), true)
     } else {
-        let why = "no copy: not placed when written (the reason is recorded from M5 on)";
-        (why.to_owned(), true)
+        ("no copy yet".to_owned(), true)
     }
+}
+
+/// The same for a host the file does not target, with `held` shards that
+/// may exist there.
+fn excluded_state(held: u64, removing: bool) -> (String, bool) {
+    match (held, removing) {
+        (0, _) => ("not a target".to_owned(), false),
+        (_, true) => ("excluded; cleanup pending".to_owned(), true),
+        (_, false) => (
+            "not a target, but a copy is still here: exclude the host to delete it".to_owned(),
+            true,
+        ),
+    }
+}
+
+/// A file's open mirror jobs in words, and whether any is blocked.
+fn backlog(jobs: &[Job]) -> (String, bool) {
+    if jobs.is_empty() {
+        return ("none".to_owned(), false);
+    }
+    let blocked = jobs.iter().filter(|j| j.state == JobState::Blocked).count();
+    let text = format!(
+        "{} open jobs, {blocked} of them blocked (all versions)",
+        jobs.len()
+    );
+    (text, blocked > 0)
 }
 
 /// The current version of `file` and where its shards are; `None` for an
 /// empty file. Shards on accounts unavailable in this run count as stored
 /// but not readable now: unavailable is never missing.
-async fn version_view(dav: &Dav, file: &Node) -> Result<Option<VersionView>, Response> {
+async fn version_view(
+    dav: &Dav,
+    file: &Node,
+    jobs: &[Job],
+) -> Result<Option<VersionView>, Response> {
     let fail = |e: &dyn std::fmt::Display| internal_error("file browser", e);
     let Some(version) = file.current_version else {
         return Ok(None);
@@ -346,6 +401,11 @@ async fn version_view(dav: &Dav, file: &Node) -> Result<Option<VersionView>, Res
         Ok(v) => v.committed_at_ms.map(utc_text).unwrap_or_default(),
         Err(e) => return Err(fail(&e)),
     };
+    let targets = dav
+        .namespace()
+        .mirror_targets_of(file.id)
+        .await
+        .map_err(|e| fail(&e))?;
     let registry = dav.registry();
     let hosts = registry.hosts().await.map_err(|e| fail(&e))?;
     let mut labels = std::collections::HashMap::new();
@@ -370,9 +430,18 @@ async fn version_view(dav: &Dav, file: &Node) -> Result<Option<VersionView>, Res
                     away += a.stored;
                 }
             }
-            let (state, problem) = host_state(stored, expected, away);
+            let target = targets.contains(&host.id);
+            let (state, problem) = if target {
+                host_state(stored, expected, away)
+            } else {
+                let removing = jobs.iter().any(|j| {
+                    j.version == version && j.host == host.id && j.kind == JobKind::Remove
+                });
+                excluded_state(stored + unknown, removing)
+            };
             HostRow {
                 label: host.label.clone(),
+                target,
                 state,
                 problem,
                 stored: format!("{stored} of {expected}"),
@@ -621,7 +690,7 @@ fn to_listing(dir: &NamespacePath) -> Response {
     }
 }
 
-fn no_data_key() -> Response {
+pub(super) fn no_data_key() -> Response {
     message(
         StatusCode::NOT_IMPLEMENTED,
         "No data key",
@@ -630,7 +699,7 @@ fn no_data_key() -> Response {
 }
 
 /// A refused change as a page. Messages may name paths: the owner's own.
-fn refused(error: NamespaceError) -> Response {
+pub(super) fn refused(error: NamespaceError) -> Response {
     let (status, text) = match &error {
         NamespaceError::InvalidPath(e) => (
             StatusCode::BAD_REQUEST,
@@ -657,6 +726,11 @@ fn refused(error: NamespaceError) -> Response {
             StatusCode::LOCKED,
             format!("{path} is locked by a mount client. Try again when it is unlocked."),
         ),
+        NamespaceError::NoMirrorTarget(_) => (
+            StatusCode::CONFLICT,
+            "No host would be a mirror target of it afterwards.".to_owned(),
+        ),
+        NamespaceError::HostNotFound(_) => (StatusCode::NOT_FOUND, format!("{error}.")),
         NamespaceError::TooManyNodes { .. } => {
             (StatusCode::INSUFFICIENT_STORAGE, format!("{error}."))
         }
@@ -686,5 +760,9 @@ mod tests {
         assert_eq!(host_state(7, 10, 0), ("partial".to_owned(), true));
         let (state, problem) = host_state(0, 10, 0);
         assert!(state.starts_with("no copy") && problem, "{state}");
+        assert_eq!(excluded_state(0, true), ("not a target".to_owned(), false));
+        assert!(excluded_state(3, true).0.contains("cleanup pending"));
+        let (state, problem) = excluded_state(3, false);
+        assert!(state.contains("still here") && problem, "{state}");
     }
 }

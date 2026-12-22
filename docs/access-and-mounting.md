@@ -188,8 +188,10 @@ password: ONE-DEVICE-APP-PASSWORD
 Status (M3-4, 2026-12-09): tested with rclone v1.76.0 on Linux, and on
 Windows 11 with WinFsp against the server in WSL2, with local test accounts
 over loopback (ADR 0011 section 4). The server's tests pass on Windows,
-but no mount has been made against a server running on Windows. The server has no account UI yet: `cloude_pool
-add-local-account` adds local folders as simulated accounts for trying it.
+but no mount has been made against a server running on Windows. `cloude_pool add-local-account`
+adds local folders as simulated accounts for trying it. A new host stores
+nothing, and uploads are refused with 507, until the owner confirms the
+mirroring offer on its page under `/admin/hosts` (M5-4).
 Protect the rclone config with restrictive permissions and its supported
 config encryption where appropriate. Rclone password obscuring alone is not
 secure config encryption. Do not put credentials into shared example

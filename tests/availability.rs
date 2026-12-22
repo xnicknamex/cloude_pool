@@ -105,11 +105,7 @@ impl Site {
 }
 
 async fn host(store: &MetadataStore, label: &str) -> HostId {
-    Registry::new(store)
-        .create_host(label, "local")
-        .await
-        .unwrap()
-        .id
+    common::target_host(store, label).await.id
 }
 
 async fn open_set(store: &MetadataStore, plugins: &PluginSet) -> BackendSet {
@@ -432,8 +428,16 @@ async fn unavailable_accounts_get_no_data_and_their_files_are_not_missing() {
             "{result:?}"
         );
 
+        // Policies name hosts, never plugins: the host stays a target.
+        let targets: Vec<HostId> = ns
+            .write_targets(&p("/new"))
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(targets, [mixed, folders]);
         // New data goes to the five opened accounts of the mixed host only.
-        let version = put(&pool, "/new", &[mixed, folders], &bytes).await;
+        let version = put(&pool, "/new", &targets, &bytes).await;
         let raw = raw_pool(&metadata_path(site.state.path())).await;
         let used: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT a.backend FROM shard_objects s JOIN accounts a \

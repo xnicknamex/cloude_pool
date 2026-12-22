@@ -1,0 +1,32 @@
+<section class="card">
+<h2>Mirrors</h2>
+{% if mirrors.rows.is_empty() %}<p class="note">No hosts yet.</p>{% else %}
+{% if mirrors.no_target %}<p class="alert">No host is a mirror target here: new files are refused.</p>{% endif %}
+<table>
+<thead><tr><th>Host</th><th>Mirror target</th><th>Own choice</th>{% if mirrors.is_dir %}<th>Own choices below</th><th>Files below on this host</th>{% endif %}<th>Open jobs</th></tr></thead>
+<tbody>
+{% for r in mirrors.rows %}
+<tr><td>{{ r.label }}</td><td>{% if r.target %}yes{% else %}no{% endif %}</td><td>{{ r.choice }}</td>{% if mirrors.is_dir %}<td>{{ r.below }}</td><td{% if r.problem %} class="warn"{% endif %}>{{ r.copies }}</td>{% endif %}<td>{% for j in r.jobs %}{{ j }}{% if !loop.last %}<br>{% endif %}{% endfor %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% if mirrors.is_dir %}<p class="note">{% if mirrors.too_large %}This folder has too much below it to total on a page. Open a subfolder, or see the <a href="/admin/mirrors">mirror jobs</a>.{% else %}Current versions of all files below, subfolders included, counted at {{ mirrors.counted_at }}.{% endif %}</p>{% endif %}
+<h3>Change the mirrors</h3>
+<form method="get" action="/admin/mirrors/preview">
+<input type="hidden" name="path" value="{{ path }}">
+<p><label>Host <select name="host">{% for r in mirrors.rows %}<option value="{{ r.host }}">{{ r.label }}</option>{% endfor %}</select></label></p>
+<fieldset><legend>Mirror {% if mirrors.is_dir %}this folder{% else %}this file{% endif %} to the host</legend>
+{% if !is_root %}<p><label><input type="radio" name="choice" value="inherit" required> Inherit: follow the parent folder</label></p>{% endif %}
+<p><label><input type="radio" name="choice" value="include" required> Include: always mirror to it</label></p>
+<p><label><input type="radio" name="choice" value="exclude" required> Exclude: never mirror to it, and delete its copies</label></p>
+</fieldset>
+{% if mirrors.is_dir %}<p><label><input type="checkbox" name="below" value="1"> Also replace the own choices of everything below for this host</label></p>{% endif %}
+<p><button type="submit">Preview</button></p>
+</form>
+<h3>Repair</h3>
+<form method="get" action="/admin/mirrors/repair">
+<input type="hidden" name="path" value="{{ path }}">
+<p><label>Host <select name="host">{% for r in mirrors.rows %}<option value="{{ r.host }}">{{ r.label }}</option>{% endfor %}</select></label> <button type="submit">Preview repair</button></p>
+</form>
+{% endif %}
+</section>

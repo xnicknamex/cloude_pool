@@ -119,7 +119,7 @@ impl Server {
         let roots = tempfile::tempdir().unwrap();
         let registry = Registry::new(&t.store);
         let ledger = CapacityLedger::new(&t.store);
-        let host = registry.create_host("home", "local").await.unwrap();
+        let host = common::target_host(&t.store, "home").await;
         for i in 0..ACCOUNTS {
             let root = roots.path().join(format!("a{i}"));
             std::fs::create_dir_all(&root).unwrap();
@@ -322,6 +322,11 @@ async fn open_app(t: &TestPool) -> (Auth, Router) {
     .await
     .unwrap();
     let dav = Dav::new(&t.store, pool, Arc::clone(&wall), DavOptions::default());
+    let mirrors = Arc::new(
+        cloude_pool::mirrors::Mirrors::open(&t.store, dav.shared_pool())
+            .await
+            .unwrap(),
+    );
     let limiter = LoginLimiter::new(
         LoginLimits::default(),
         Arc::new(SystemClock::new()) as Arc<dyn Clock>,
@@ -336,7 +341,7 @@ async fn open_app(t: &TestPool) -> (Auth, Router) {
                 &t.store,
                 cloude_pool::plugins::PluginSet::builtin(),
             ),
-            Some(dav),
+            Some((dav, mirrors)),
             None,
         ),
     )

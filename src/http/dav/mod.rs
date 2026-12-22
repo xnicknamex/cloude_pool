@@ -125,12 +125,12 @@ impl Dav {
     /// `pool` must have been opened on `store` with the same `clock`.
     pub fn new(
         store: &MetadataStore,
-        pool: Pool,
+        pool: impl Into<Arc<Pool>>,
         clock: Arc<dyn WallClock>,
         options: DavOptions,
     ) -> Self {
         Self {
-            pool: Arc::new(pool),
+            pool: pool.into(),
             ns: Namespace::with_clock(store, Arc::clone(&clock)),
             registry: Registry::new(store),
             clock,
@@ -279,13 +279,14 @@ impl Dav {
         Ok(IfOutcome::Fails)
     }
 
-    /// Every host: until mirror policy exists (M5), new versions go to all
-    /// hosts (owner decision 2026-12-08). Hosts that cannot be placed are
-    /// skipped by the write; one complete host is still required.
-    async fn write_hosts(&self) -> Result<Vec<HostId>, Response> {
-        match self.registry.hosts().await {
-            Ok(hosts) => Ok(hosts.into_iter().map(|h| h.id).collect()),
-            Err(e) => Err(internal_error("listing hosts", &e)),
+    /// The hosts a new version at `path` goes to: its mirror targets
+    /// (ADR 0013). Hosts that cannot be placed are skipped by the write;
+    /// one complete host is still required. A policy change after this
+    /// read is reconciled by the mirror jobs (M5-2).
+    async fn write_hosts(&self, path: &NamespacePath) -> Result<Vec<HostId>, Response> {
+        match self.ns.write_targets(path).await {
+            Ok(hosts) => Ok(hosts.into_iter().collect()),
+            Err(e) => Err(namespace_error(e, path)),
         }
     }
 
@@ -297,6 +298,11 @@ impl Dav {
     /// The pool, for the file browser's placement views.
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    /// The pool, shared with the mirror worker.
+    pub fn shared_pool(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
     }
 
     pub(crate) fn registry(&self) -> &Registry {
@@ -544,7 +550,7 @@ impl Ctx<'_> {
         if let Err(e) = self.dav.ns.check_writable(&self.path, self.actor).await {
             return namespace_error(e, &self.path);
         }
-        let hosts = match self.dav.write_hosts().await {
+        let hosts = match self.dav.write_hosts(&self.path).await {
             Ok(hosts) => hosts,
             Err(response) => return response,
         };
@@ -719,7 +725,9 @@ impl Ctx<'_> {
                 .map(|_| ())
                 .map_err(PoolError::Namespace)
         } else {
-            let hosts = match self.dav.write_hosts().await {
+            // The copy is a new node: it inherits its new parent's targets.
+            let parent = to.split_last().map_or_else(NamespacePath::root, |(p, _)| p);
+            let hosts = match self.dav.write_hosts(&parent).await {
                 Ok(hosts) => hosts,
                 Err(response) => return response,
             };
@@ -1432,6 +1440,10 @@ fn namespace_error(error: NamespaceError, target: &NamespacePath) -> Response {
         }
         NamespaceError::TooManyLocks(_) => unavailable(),
         NamespaceError::TooManyNodes { .. } => status(StatusCode::INSUFFICIENT_STORAGE),
+        NamespaceError::NoMirrorTarget(_) => plain(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "the mirror policy names no host for this path",
+        ),
         NamespaceError::SizeTooLarge(_) => status(StatusCode::PAYLOAD_TOO_LARGE),
         NamespaceError::Fenced(rejected) => fenced(&rejected),
         other => internal_error("namespace", &other),

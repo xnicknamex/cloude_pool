@@ -54,7 +54,7 @@ pub async fn schema_0007() -> Schema {
 /// Takes a database that holds only localdisk accounts back to version 7, so
 /// tests can fill it through the library first. Checks that the result is
 /// what 0001-0007 produce. A later migration must be undone here too:
-/// 0009 by dropping its table and column.
+/// 0009 to 0012 (see [`undo_after_0008`]).
 pub async fn downgrade_to_0007(path: &Path) {
     let before = schema_0007().await;
     let mut accounts = String::new();
@@ -67,7 +67,7 @@ pub async fn downgrade_to_0007(path: &Path) {
         }
     }
     let pool = super::raw_pool(path).await;
-    undo_0009(&pool).await;
+    undo_after_0008(&pool).await;
     run(
         &pool,
         &format!(
@@ -92,11 +92,40 @@ pub async fn downgrade_to_0007(path: &Path) {
     pool.close().await;
 }
 
-/// Takes migration 0009 back out of the schema, keeping its record.
-pub async fn undo_0009(pool: &SqlitePool) {
+/// Takes migrations 0009 to 0012 back out of the schema, keeping their
+/// records. `shard_objects` gets its 0004 form back; its rows must not use
+/// mirror attempts.
+pub async fn undo_after_0008(pool: &SqlitePool) {
+    let old = schema_0007().await;
+    let text = |name: &str| {
+        let (_, _, sql) = old.iter().find(|(_, n, _)| n == name).unwrap();
+        format!("{sql};")
+    };
+    let rules = [
+        "shard_objects_account",
+        "shard_objects_insert_rules",
+        "shard_objects_update_rules",
+        "shard_objects_no_delete",
+        "capacity_reservations_require_staged",
+    ]
+    .map(text)
+    .concat();
     run(
         pool,
-        "DROP TABLE backup_runs; ALTER TABLE backup_settings DROP COLUMN schedule_minutes;",
+        &format!(
+            "PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; \
+             DROP TABLE mirror_jobs; \
+             CREATE TEMP TABLE kept_shards AS SELECT version_id, host_id, stripe, \
+             shard_index, account_id, object_name, object_len, state, mac FROM shard_objects; \
+             DROP TABLE shard_objects; DROP TRIGGER capacity_reservations_require_staged; \
+             {} INSERT INTO shard_objects SELECT * FROM temp.kept_shards; \
+             DROP TABLE temp.kept_shards; {rules} \
+             DROP TRIGGER mirror_settings_no_delete; DROP TABLE mirror_settings; \
+             DROP TABLE mirror_choices; \
+             DROP TABLE backup_runs; ALTER TABLE backup_settings DROP COLUMN schedule_minutes; \
+             COMMIT; PRAGMA foreign_keys = ON;",
+            text("shard_objects")
+        ),
     )
     .await
     .unwrap();

@@ -22,7 +22,7 @@
 mod ledger;
 
 pub use ledger::{CapacityLedger, PlacementError, Reservation};
-pub(crate) use ledger::{ReserveRequest, reserve_in};
+pub(crate) use ledger::{HostRoom, ReserveRequest, host_room, reserve_in, reserve_mirror_in};
 
 use crate::hosts::{AccountId, HostId, Lifecycle, Limit, Usage};
 use crate::storage::format::{FormatError, Profile, VersionIdentity};
@@ -190,6 +190,17 @@ fn room(usage: Usage, reserved: u64, headroom_percent: u8) -> Option<u64> {
     }
 }
 
+/// Shards one stripe needs on a host.
+#[derive(Clone, Debug)]
+pub(crate) struct StripeNeed {
+    pub(crate) stripe: u64,
+    pub(crate) object_len: u64,
+    /// How many shards to place, each on its own account.
+    pub(crate) count: usize,
+    /// Accounts that already hold another index of the stripe.
+    pub(crate) taken: Vec<AccountId>,
+}
+
 struct Slot {
     account: AccountId,
     bytes: u64,
@@ -232,6 +243,15 @@ fn eligibility(
     })
 }
 
+/// Bytes `candidate` could take for new data, or `None` if it is not
+/// eligible for any.
+fn free_bytes(candidate: &AccountCandidate, policy: PlacementPolicy) -> Option<u64> {
+    eligibility(candidate, 0, policy.repair_headroom_percent)
+        .ok()
+        .filter(|slot| slot.objects > 0)
+        .map(|slot| slot.bytes)
+}
+
 /// Plans one host. Pure: no I/O and no shared state.
 pub fn plan_host(
     host: HostId,
@@ -262,7 +282,13 @@ pub fn plan_host(
             eligible: slots.len(),
         })
     } else {
-        select(&mut slots, n, sizes)
+        let needs = (0..sizes.count).map(|stripe| StripeNeed {
+            stripe,
+            object_len: sizes.len_of(stripe),
+            count: n,
+            taken: Vec::new(),
+        });
+        select(&mut slots, needs, sizes.max_object_len())
     };
     HostPlan {
         host,
@@ -272,17 +298,48 @@ pub fn plan_host(
     }
 }
 
-fn select(slots: &mut [Slot], n: usize, sizes: StripeSizes) -> Result<Placement, Blocked> {
-    let needed = u8::try_from(n).unwrap_or(u8::MAX);
+/// Plans only the shards in `needs`, beside what the host already holds
+/// (ADR 0013 section 4). `stripes[i]` of the placement belongs to
+/// `needs[i]`. Restores protection, so it may use the repair headroom.
+pub(crate) fn plan_missing(
+    accounts: &[AccountCandidate],
+    total_shards: u8,
+    needs: Vec<StripeNeed>,
+) -> Result<Placement, Blocked> {
+    let largest = needs.iter().map(|n| n.object_len).max().unwrap_or(0);
+    let mut slots: Vec<Slot> = accounts
+        .iter()
+        .filter_map(|candidate| eligibility(candidate, largest, 0).ok())
+        .collect();
+    for need in &needs {
+        let free = slots
+            .iter()
+            .filter(|s| !need.taken.contains(&s.account))
+            .count();
+        if free < need.count {
+            return Err(Blocked::TooFewEligibleAccounts {
+                needed: total_shards,
+                eligible: free + need.taken.len(),
+            });
+        }
+    }
+    select(&mut slots, needs.into_iter(), largest)
+}
+
+fn select(
+    slots: &mut [Slot],
+    needs: impl Iterator<Item = StripeNeed>,
+    max_object_len: u64,
+) -> Result<Placement, Blocked> {
     let mut stripes = Vec::new();
     let mut order: Vec<usize> = (0..slots.len()).collect();
     // Objects an account can still take: the tighter of its byte room and
     // its object slots. Ordering by bytes alone can strand slot-limited
     // accounts and place fewer stripes than fit.
-    let unit = sizes.max_object_len().max(1);
+    let unit = max_object_len.max(1);
     let units = |s: &Slot| (s.bytes / unit).min(s.objects);
-    for stripe in 0..sizes.count {
-        let len = sizes.len_of(stripe);
+    for need in needs {
+        let len = need.object_len;
         order.sort_by(|&a, &b| {
             units(&slots[b])
                 .cmp(&units(&slots[a]))
@@ -292,17 +349,21 @@ fn select(slots: &mut [Slot], n: usize, sizes: StripeSizes) -> Result<Placement,
         let chosen: Vec<usize> = order
             .iter()
             .copied()
-            .filter(|&i| slots[i].bytes >= len && slots[i].objects >= 1)
-            .take(n)
+            .filter(|&i| {
+                slots[i].bytes >= len
+                    && slots[i].objects >= 1
+                    && !need.taken.contains(&slots[i].account)
+            })
+            .take(need.count)
             .collect();
-        if chosen.len() < n {
+        if chosen.len() < need.count {
             return Err(Blocked::InsufficientCapacity {
-                stripe,
-                needed,
+                stripe: need.stripe,
+                needed: u8::try_from(need.count).unwrap_or(u8::MAX),
                 fitting: chosen.len(),
             });
         }
-        let mut accounts = Vec::with_capacity(n);
+        let mut accounts = Vec::with_capacity(need.count);
         for i in chosen {
             let slot = &mut slots[i];
             slot.bytes -= len;
@@ -415,6 +476,34 @@ mod tests {
             assert!(max.zip(min).is_some_and(|(a, b)| a - b <= 1), "{counts:?}");
             assert_eq!(counts.iter().sum::<u64>(), 200);
         }
+    }
+
+    #[test]
+    fn missing_shards_never_join_an_account_that_holds_another_index() {
+        let mut accounts = host(1, 5, GIB);
+        // The accounts already used have the most room.
+        for taken in &mut accounts[..3] {
+            taken.capacity = Some(observed(4 * GIB, Limit::Unlimited, Limit::Unlimited));
+        }
+        let need = |count| StripeNeed {
+            stripe: 7,
+            object_len: 1000,
+            count,
+            taken: (1..=3).map(AccountId::new).collect(),
+        };
+        let placement = plan_missing(&accounts, 5, vec![need(2)]);
+        assert_eq!(
+            placement.map(|p| p.stripes),
+            Ok(vec![vec![AccountId::new(4), AccountId::new(5)]])
+        );
+        accounts.pop();
+        assert_eq!(
+            plan_missing(&accounts, 5, vec![need(2)]),
+            Err(Blocked::TooFewEligibleAccounts {
+                needed: 5,
+                eligible: 4
+            })
+        );
     }
 
     #[test]

@@ -1041,7 +1041,7 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
         .unwrap();
     let (keys, recovery) = Keyring::new(&t.store).initialize().await.unwrap();
     let registry = Registry::new(&t.store);
-    let host = registry.create_host("h", "local").await.unwrap();
+    let host = common::target_host(&t.store, "h").await;
     for i in 0..5 {
         let root = roots.path().join(format!("a{i}"));
         std::fs::create_dir(&root).unwrap();
@@ -1109,7 +1109,7 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
 
     // A restore revokes every credential, so the mount needs a new one.
     let (store, _) = common::open_at(state.path()).await;
-    assert_eq!(store.schema_version().await.unwrap(), 9);
+    assert_eq!(store.schema_version().await.unwrap(), 12);
     let device = Auth::new(&store, clock(), AuthPolicy::default())
         .unwrap()
         .create_device("mount", Capability::ReadOnly, None)
@@ -1118,12 +1118,12 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
     store.close().await;
 
     let server = ServeChild::start(state.path()).await;
-    // The backup service opens beside the pool (M4-4).
-    let opened = server
-        .lines
-        .iter()
-        .any(|l| l.starts_with("backups: opened"));
-    assert!(opened, "{:?}", server.lines);
+    // The backup service (M4-4) and the mirror jobs (M5-2) open beside
+    // the pool.
+    for service in ["backups: opened", "mirrors: opened"] {
+        let opened = server.lines.iter().any(|l| l.starts_with(service));
+        assert!(opened, "{service}: {:?}", server.lines);
+    }
     let reply = server
         .dav("GET", "/dav/kept.txt", &device.password.to_text(), "")
         .await;
@@ -1231,8 +1231,8 @@ async fn the_binary_serves_with_unavailable_accounts_and_names_them() {
     let password = device.password.to_text();
     let (keys, _) = Keyring::new(&t.store).initialize().await.unwrap();
     let registry = Registry::new(&t.store);
-    let disks = registry.create_host("disks", "local").await.unwrap().id;
-    let folders = registry.create_host("folders", "local").await.unwrap().id;
+    let disks = common::target_host(&t.store, "disks").await.id;
+    let folders = common::target_host(&t.store, "folders").await.id;
     let mut accounts = Vec::new();
     for i in 0..5 {
         let disk = roots.path().join(format!("d{i}"));

@@ -60,8 +60,9 @@ test suite also passes on Windows; no mount has been made against a server
 running on Windows yet. `add-local-account` adds a
 local folder as a simulated account of a host (5 per host for files, 3 for
 small ones). Names are case-insensitive, and a change that names an
-existing entry in another case is refused. Scheduled backups, the full admin
-UI, mirroring, and cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
+existing entry in another case is refused. A new host stores nothing until its
+mirroring offer is confirmed on its admin page. Mirror policies, previews, and
+jobs exist on the branch `m5-mirrors`. Cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 

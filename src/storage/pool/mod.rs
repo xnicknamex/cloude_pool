@@ -26,7 +26,10 @@
 
 mod copy;
 mod dropped;
+mod mirror;
+mod pins;
 mod read;
+mod retire;
 mod rows;
 mod write;
 
@@ -55,10 +58,14 @@ use crate::namespace::{
 };
 use crate::plugins::{OpenError, OpenRequest, PluginSet};
 use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
-use crate::storage::placement::{Blocked, HostPlan, PlacementError, PlacementPolicy};
+use crate::storage::placement::{
+    Blocked, HostPlan, HostRoom, PlacementError, PlacementPolicy, host_room,
+};
 
 pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use dropped::StagedGuard;
+pub use mirror::{MirrorClaim, MirrorOutcome};
+pub(crate) use retire::min_complete_mirrors;
 pub use write::StagedWrite;
 
 /// Most transfers one operation runs at once.
@@ -482,6 +489,7 @@ pub struct Pool {
     options: PoolOptions,
     next_staging: AtomicU64,
     dropped: Arc<dropped::Dropped>,
+    pins: Arc<pins::Pins>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -496,6 +504,16 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
+    /// What `host` could take now, for a preview.
+    pub(crate) async fn host_room(
+        &self,
+        conn: &mut SqliteConnection,
+        host: HostId,
+    ) -> Result<HostRoom, PoolError> {
+        let unavailable = self.unavailable_on(conn, host).await?;
+        Ok(host_room(conn, host, &unavailable, self.options.placement).await?)
+    }
+
     /// The accounts opened for this run, and why the others are not.
     pub fn backends(&self) -> &BackendSet {
         &self.backends
@@ -565,6 +583,7 @@ impl Pool {
             options,
             next_staging: AtomicU64::new(0),
             dropped: Arc::default(),
+            pins: Arc::default(),
         };
         let report = pool.recover().await?;
         Ok((pool, report))

@@ -104,11 +104,11 @@ impl Populated {
         dump
     }
 
-    /// Takes the later migration 0009 out again, so a comparison sees
+    /// Takes the later migrations 0009 to 0012 out again, so a comparison sees
     /// 0008's changes only.
-    async fn without_0009(&self) {
+    async fn without_later(&self) {
         let raw = raw_pool(&self.db()).await;
-        common::schema::undo_0009(&raw).await;
+        common::schema::undo_after_0008(&raw).await;
         raw.close().await;
     }
 
@@ -134,7 +134,7 @@ impl Dump {
 
 async fn add_host(store: &MetadataStore, roots: &Path, label: &str, accounts: usize) -> HostId {
     let registry = Registry::new(store);
-    let host = registry.create_host(label, "local").await.unwrap();
+    let host = common::target_host(store, label).await;
     for i in 0..accounts {
         let root = roots.join(format!("{label}-{i}"));
         std::fs::create_dir(&root).unwrap();
@@ -230,9 +230,9 @@ async fn a_populated_database_keeps_everything_but_the_backend_check() {
     assert!(before.count("capacity_reservations") > 0);
 
     w.open().await.unwrap().close().await;
-    w.without_0009().await;
+    w.without_later().await;
     let after = w.dump().await;
-    assert_eq!((before.version, after.version), (7, 9));
+    assert_eq!((before.version, after.version), (7, 12));
     assert_eq!(after.rows, before.rows, "rows or AUTOINCREMENT marks");
     assert_only_planned_changes(&before.schema, &after.schema);
 
@@ -464,10 +464,10 @@ async fn an_applied_but_unrecorded_migration_runs_again() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema version: 9"));
-    w.without_0009().await;
+    assert!(String::from_utf8_lossy(&out.stdout).contains("schema version: 12"));
+    w.without_later().await;
     let after = w.dump().await;
-    assert_eq!(after.version, 9);
+    assert_eq!(after.version, 12);
     assert_eq!(after.schema, applied.schema);
     assert_eq!(after.rows, before.rows);
 }
@@ -491,7 +491,7 @@ async fn a_failure_inside_the_script_changes_nothing() {
         assert_eq!(w.dump().await, before, "failed before {at}");
     }
     w.open().await.unwrap().close().await;
-    assert_eq!(w.dump().await.version, 9);
+    assert_eq!(w.dump().await.version, 12);
 }
 
 /// Opening fails on a broken reference, leaves the database as it was, and
@@ -520,5 +520,5 @@ async fn an_orphan_reference_stops_the_migration() {
         .unwrap();
     raw.close().await;
     w.open().await.unwrap().close().await;
-    assert_eq!(w.dump().await.version, 9);
+    assert_eq!(w.dump().await.version, 12);
 }
