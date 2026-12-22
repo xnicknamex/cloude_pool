@@ -1,8 +1,11 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-22: M5-4 (mirror pages, issue #25) is implemented on
-`m5-mirrors`, Linux only; M5-3 (owner actions on mirrors, issue #24) is
-committed there (`35d7e98`). All M5 slices exist; the gate #26 is next.
+Updated 2026-12-22: M5-4 (mirror pages, issue #25) is committed on
+`m5-mirrors` (`be2a3f2`); M5-3 (owner actions on mirrors, issue #24) is
+committed there (`35d7e98`). All M5 slices exist and a pull
+request to `main` is open; the suite passes on Linux and natively on
+Windows, and so do the 16 Linux and 13 Windows rclone mount cases. The gate
+#26 is next.
 Before that, 2026-12-21: M4 is complete and merged (PR #20, `cf67234`; gate #9
 accepted by the owner). M5 has started on branch `m5-mirrors`, pushed, no
 pull request yet (owner's instruction): M5-1 mirror policy (`9f4de91`,
@@ -54,7 +57,7 @@ is written down here for the first time.
 | M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
 | M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
 | M5-3 owner actions on mirrors | Committed 2026-12-22 (`35d7e98`) on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
-| M5-4 mirror pages | Implemented 2026-12-22 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 5 | `docs/verification.md` |
+| M5-4 mirror pages | Committed 2026-12-22 (`be2a3f2`) on `m5-mirrors`; Linux and Windows, not merged | ADR 0013 section 5 | `docs/verification.md` |
 
 This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
@@ -399,13 +402,13 @@ data. What a new machine needs:
 Planned work is on GitHub, one milestone per roadmap phase:
 [M5 - Mirror policies and safe admin actions](https://github.com/xnicknamex/cloude_pool/milestone/2),
 then M6-M9. M4 is closed (gate #9 accepted 2026-12-21).
-- Work in progress is on branch `m5-mirrors` (pushed, no pull request
-  yet; the owner opens one when asked): M5-1 (#22) and M5-2 (#23) are
+- Work in progress is on branch `m5-mirrors` (pull request to
+  `main` open): M5-1 (#22) and M5-2 (#23) are
   committed there. Their commits say `Closes #21`, `#22`, `#23`, so the
   issues close when the branch is merged; until then they stay open.
 - M5-3 (#24) is committed there too; M5-4 (#25) is implemented.
-- Next: the M5 gate (#26). It needs CI on Linux and Windows, so a push and
-  a pull request when the owner asks, and rerunning the rclone mounts.
+- Next: the M5 gate (#26): green CI on Linux and Windows on the pull
+  request, then the owner merges and closes #26.
 - Take the lowest-numbered open `slice` issue whose dependencies are
   closed, and assign it first (section 3).
 - #26 is the M5 gate; #27-#30 are the gates of M6-M9, whose slice

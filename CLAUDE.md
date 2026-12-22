@@ -97,8 +97,9 @@ M4 is complete and merged (PR #20, 2026-12-21; gate #9 accepted by the owner;
 ADR 0012 section 15, ADR 0008 section 3a): admin pages for files and versions,
 hosts and accounts, and backups, with scheduled backups inside `serve`.
 
-M5 is implemented on branch `m5-mirrors`, not merged (ADR 0013; Linux only, no
-CI yet):
+M5 is implemented on branch `m5-mirrors`, in a pull request to
+`main` (ADR 0013; tests and rclone mounts pass on Linux and Windows; check CI
+there):
 - M5-1 (issue #22): mirror policy, an include/exclude choice per host on files
   and directories, inherited otherwise (`src/namespace/policy.rs`, migration
   0010). Writes go to the targets of their path.

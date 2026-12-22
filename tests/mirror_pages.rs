@@ -662,8 +662,14 @@ async fn copies_on_unavailable_accounts_are_neither_complete_nor_missing() {
 
 #[tokio::test]
 async fn bad_requests_and_impossible_changes_are_refused_with_a_reason() {
-    let (site, ids) = Site::new(&[("A", 5), ("<b>&", 5)], 1).await;
-    let (a, b) = (ids[0].get(), ids[1].get());
+    let (site, ids) = Site::new(&[("A", 5)], 1).await;
+    // Without accounts: the harness names their folders after the host, and
+    // Windows allows no such name.
+    let odd = Registry::new(&site.w.t().store)
+        .create_host("<b>&", "local")
+        .await
+        .unwrap();
+    let (a, b) = (ids[0].get(), odd.id.get());
     for (query, status) in [
         (format!("path=/&host={a}&choice=maybe"), 400),
         (format!("path=nope&host={a}&choice=include"), 400),

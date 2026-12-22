@@ -41,6 +41,9 @@ new host. No migration, no new dependency; `Cargo.lock` unchanged.
 - The debug binary, driven with curl over TLS: three hosts from
   `add-local-account`, offers confirmed, a 3 MB upload, copies to two more
   hosts, removal of one (its objects gone, the file read back identical).
+- rclone v1.76.0 mounts on Linux, on the committed M5-4 code (`be2a3f2`):
+  `cargo test --locked --test mount -- --ignored --test-threads 2 --skip
+  windows::` gives 16 passed (99 s).
 - The folder, preview, and job pages looked at in headless Chrome.
 - Totals query on a synthetic SQLite database with 5,000 files on 3 hosts:
   1.65 s at 200,000 shards per host, so the limit was set to 50,000; not
@@ -49,7 +52,20 @@ new host. No migration, no new dependency; `Cargo.lock` unchanged.
   first and got tests: inheriting from a differing parent, the count of
   replaced choices, and listing a copy on a host that is no target.
 
-**Not executed:** CI (Linux, Windows), Windows at all; rclone mounts;
+- Windows 11 host, natively, from the WSL checkout (`cargo test --locked
+  --workspace --all-targets --no-fail-fast --target x86_64-pc-windows-msvc`):
+  the owner's first run failed in `tests/mirror_pages.rs`, whose escaping
+  case used a host label that is no valid Windows folder name (test only;
+  fixed). The rerun by the agent: 474 passed, 0 failed, 4 ignored, plus the
+  9 `plugin_startup` cases.
+
+- rclone.exe v1.76.0 with WinFsp against the server in WSL2: all 13
+  `windows::` cases of `tests/mount.rs` passed, one at a time. 12 in one run
+  (265 s); the one with a Linux client too failed there because
+  `CLOUDE_POOL_RCLONE` was not set, and passed alone with both variables set.
+
+**Not executed:** CI (Linux, Windows; it runs on the pull request); a mount
+against a server running on Windows;
 `cargo audit` (no dependency change); previews and totals on a real large
 pool; other browsers.
 
