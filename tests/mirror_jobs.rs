@@ -181,12 +181,19 @@ async fn an_interrupted_run_is_cleaned_up_and_finished_after_a_restart() {
     for account in w.accounts(b) {
         w.faults[account].set_latency(Duration::from_millis(100));
     }
-    // The worker stops mid-run, as at a crash or shutdown.
-    let stopped = tokio::time::timeout(Duration::from_millis(300), w.mirrors().step(NOW)).await;
-    assert!(stopped.is_err(), "the run should still be going");
+    // The worker stops mid-run, as at a crash or shutdown: once B holds the
+    // first stripe, however long that takes on this machine.
+    let first_stripe = async {
+        while w.objects_on(b) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = first_stripe => {}
+        report = w.mirrors().step(NOW) => panic!("the run should still be going: {report:?}"),
+    }
     assert_eq!(w.job_states().await[0].0, JobState::Running);
-    let uploaded = w.objects_on(b);
-    assert!(uploaded > 0, "some shards reached B before the stop");
 
     w.restart().await;
     assert_eq!(w.job_states().await[0].0, JobState::Queued);

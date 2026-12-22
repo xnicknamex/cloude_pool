@@ -64,7 +64,14 @@ new host. No migration, no new dependency; `Cargo.lock` unchanged.
   (265 s); the one with a Linux client too failed there because
   `CLOUDE_POOL_RCLONE` was not set, and passed alone with both variables set.
 
-**Not executed:** CI (Linux, Windows; it runs on the pull request); a mount
+- First CI run of PR #31: `an_interrupted_run_is_cleaned_up_and_finished_after_a_restart`
+  (M5-2) failed on both systems, so the test files after `mirror_jobs` did
+  not run there. The test stopped its run after a fixed 300 ms and expected
+  uploads by then; now it stops once the first stripe has arrived. Test
+  only. `mirror_jobs` then passed 8 runs on one core, and the whole suite on
+  two cores (476 passed, 0 failed, 33 ignored).
+
+**Not executed:** CI (see PR #31 for its later runs); a mount
 against a server running on Windows;
 `cargo audit` (no dependency change); previews and totals on a real large
 pool; other browsers.
