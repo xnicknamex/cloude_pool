@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+<p class="pager">{% if all_selected %}<strong aria-current="page">all</strong>{% else %}<a href="/admin/mirrors">all</a>{% endif %}{% for s in states %}{% if s.selected %}<strong aria-current="page">{{ s.name }} ({{ s.jobs }})</strong>{% else %}<a href="/admin/mirrors?state={{ s.name }}">{{ s.name }} ({{ s.jobs }})</a>{% endif %}{% endfor %}</p>
+{% if jobs.is_empty() %}<p class="note">No jobs here.</p>{% else %}
+<table>
+<thead><tr><th class="num">Job</th><th>File</th><th>Version</th><th>Host</th><th>Action</th><th>State</th><th>Progress</th><th>Detail</th><th>Next try</th><th>Updated</th><th></th></tr></thead>
+<tbody>
+{% for j in jobs %}
+<tr><td class="num">{{ j.id }}</td><td>{% if j.href.is_empty() %}{{ j.path }}{% else %}<a href="{{ j.href }}">{{ j.path }}</a>{% endif %}</td><td>{{ j.version }}</td><td>{{ j.host }}</td><td>{{ j.kind }}</td><td{% if j.problem %} class="warn"{% endif %}>{{ j.state }}</td><td>{{ j.progress }}</td><td>{{ j.detail }}</td><td>{{ j.retry_at }}</td><td>{{ j.updated }}</td>
+<td>{% if j.can_retry %}{% call m::button(format!("/admin/mirrors/jobs/{}/retry", j.id), "Retry", csrf, "") %}{% endcall %}{% endif %}{% if j.can_cancel %}{% call m::button(format!("/admin/mirrors/jobs/{}/cancel", j.id), "Cancel", csrf, "danger") %}{% endcall %}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+{% if let Some(next) = next %}<p class="pager"><a href="{{ next }}">Older jobs</a></p>{% endif %}
+<p class="note">Cancelling stops a job's work, not the policy: the host stays a target or stays excluded, and finished copies stay. A cancelled copy is queued again after the next policy change, or when you retry it.</p>
+</section>
+
+<section class="card">
+<h2>Settings</h2>
+<form method="post" action="/admin/mirrors/workers">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Files mirrored at once <input name="workers" value="{{ workers }}" inputmode="numeric" required size="3"></label> <button type="submit">Save</button></p>
+<p class="note">1 to {{ workers_max }}.</p>
+</form>
+</section>
+{% endblock %}

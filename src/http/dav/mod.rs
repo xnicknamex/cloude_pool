@@ -125,12 +125,12 @@ impl Dav {
     /// `pool` must have been opened on `store` with the same `clock`.
     pub fn new(
         store: &MetadataStore,
-        pool: Pool,
+        pool: impl Into<Arc<Pool>>,
         clock: Arc<dyn WallClock>,
         options: DavOptions,
     ) -> Self {
         Self {
-            pool: Arc::new(pool),
+            pool: pool.into(),
             ns: Namespace::with_clock(store, Arc::clone(&clock)),
             registry: Registry::new(store),
             clock,

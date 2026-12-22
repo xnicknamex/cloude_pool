@@ -72,7 +72,7 @@ impl App {
         let roots = tempfile::tempdir().unwrap();
         let registry = Registry::new(&t.store);
         let ledger = CapacityLedger::new(&t.store);
-        let host = registry.create_host("home", "local").await.unwrap();
+        let host = common::target_host(&t.store, "home").await;
         for i in 0..ACCOUNTS {
             let root = roots.path().join(format!("a{i}"));
             std::fs::create_dir_all(&root).unwrap();
@@ -274,6 +274,11 @@ async fn serve(
         .await
         .unwrap();
     let dav = Dav::new(&t.store, pool, Arc::clone(&wall), options);
+    let mirrors = Arc::new(
+        cloude_pool::mirrors::Mirrors::open(&t.store, dav.shared_pool())
+            .await
+            .unwrap(),
+    );
     let cleanup = Cleanup(tokio::spawn(dav.cleanup()));
     let limiter = LoginLimiter::new(LoginLimits::default(), Arc::clone(clock) as Arc<dyn Clock>);
     let router = router(
@@ -281,7 +286,7 @@ async fn serve(
         wall,
         limiter,
         cloude_pool::http::AccountAdmin::new(&t.store, cloude_pool::plugins::PluginSet::builtin()),
-        Some(dav),
+        Some((dav, mirrors)),
         None,
     );
     (auth, router, faults, cleanup)
@@ -2955,7 +2960,10 @@ async fn browser_pages_show_placements_and_folder_totals() {
     );
     assert!(root.contains("Subfolders are not counted"));
     assert!(!root.contains("Namespace only"));
-    assert!(root.contains("<td>1 of 1 hosts complete</td>"), "{root}");
+    assert!(
+        root.contains("<td>1 of 1 target hosts complete</td>"),
+        "{root}"
+    );
     assert!(root.contains("<td>no content</td>"), "{root}");
     let none = browse(&app, &session.0, "/admin/files/none/").await.text();
     assert!(none.contains("0 folders, 0 files (0 bytes)"), "{none}");
@@ -2968,10 +2976,10 @@ async fn browser_pages_show_placements_and_folder_totals() {
         "<dt>Stripes</dt><dd>1</dd>",
         "Readable. The weakest stripe has 3 of 3 shard indexes",
         "it survives 2 more lost shards",
-        "<td>home</td><td>complete</td>",
+        "<td>home</td><td>yes</td><td>complete</td>",
         "<td class=\"num\">3 of 3</td>",
         "<td>localdisk</td><td>yes</td>",
-        "not tracked yet (mirror jobs arrive in M5)",
+        "<dt>Mirror backlog</dt><dd>none</dd>",
         "not tracked yet (verification arrives in M6)",
     ] {
         assert!(file.contains(expected), "{expected}: {file}");
@@ -2983,18 +2991,15 @@ async fn browser_pages_show_placements_and_folder_totals() {
     );
 
     // A host added since has no copy: the column and the detail say so.
-    Registry::new(&app.t.store)
-        .create_host("later", "local")
-        .await
-        .unwrap();
+    common::target_host(&app.t.store, "later").await;
     let root = browse(&app, &session.0, "/admin/files/").await.text();
     assert!(
-        root.contains(r#"<td class="warn">1 of 2 hosts complete</td>"#),
+        root.contains(r#"<td class="warn">1 of 2 target hosts complete</td>"#),
         "{root}"
     );
     let file = browse(&app, &session.0, "/admin/files/a").await.text();
     assert!(
-        file.contains("<td>later</td><td class=\"warn\">no copy"),
+        file.contains("<td>later</td><td>yes</td><td class=\"warn\">no copy"),
         "{file}"
     );
 }

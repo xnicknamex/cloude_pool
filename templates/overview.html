@@ -2,7 +2,7 @@
 {% import "macros.html" as m %}
 {% block nav %}<span class="who">Signed in as <strong>{{ owner }}</strong></span>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
 {% block content %}
-<p><a href="/admin/files/">Browse files</a> · <a href="/admin/hosts">Hosts and accounts</a> · <a href="/admin/backups">Backups</a></p>
+<p><a href="/admin/files/">Browse files</a> · <a href="/admin/hosts">Hosts and accounts</a> · <a href="/admin/mirrors">Mirror jobs</a> · <a href="/admin/backups">Backups</a></p>
 
 <section class="card">
 <h2>Mount devices</h2>

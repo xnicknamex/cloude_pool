@@ -105,11 +105,7 @@ impl Site {
 }
 
 async fn host(store: &MetadataStore, label: &str) -> HostId {
-    Registry::new(store)
-        .create_host(label, "local")
-        .await
-        .unwrap()
-        .id
+    common::target_host(store, label).await.id
 }
 
 async fn open_set(store: &MetadataStore, plugins: &PluginSet) -> BackendSet {

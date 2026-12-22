@@ -10,8 +10,9 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 
 use cloude_pool::config::{Config, ReadConnections};
+use cloude_pool::hosts::{Host, Registry};
 use cloude_pool::metadata::MetadataStore;
-use cloude_pool::namespace::{Namespace, NamespacePath};
+use cloude_pool::namespace::{Actor, MirrorChoice, Namespace, NamespacePath};
 use cloude_pool::state::StateLock;
 
 pub struct TestPool {
@@ -40,6 +41,25 @@ impl TestPool {
         let (store, ns) = open_with(dir.path(), readers).await;
         Self { dir, store, ns }
     }
+}
+
+/// A new host that the whole pool is mirrored to, as after the owner
+/// confirmed the offer on its page.
+pub async fn target_host(store: &MetadataStore, label: &str) -> Host {
+    let host = Registry::new(store)
+        .create_host(label, "local")
+        .await
+        .expect("new host");
+    Namespace::new(store)
+        .set_mirror_choice(
+            &NamespacePath::root(),
+            host.id,
+            Some(MirrorChoice::Include),
+            &Actor::system(),
+        )
+        .await
+        .expect("root include");
+    host
 }
 
 pub fn metadata_path(state_dir: &Path) -> PathBuf {

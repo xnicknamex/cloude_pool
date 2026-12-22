@@ -67,7 +67,7 @@ async fn crash_child() {
     let (store, _ns) = open_at(Path::new(&state)).await;
     let registry = Registry::new(&store);
     let ledger = CapacityLedger::new(&store);
-    let host = registry.create_host("h", "local").await.unwrap();
+    let host = common::target_host(&store, "h").await;
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(0));
     let mut set = BackendSet::new();
     let mut slow = None;

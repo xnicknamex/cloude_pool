@@ -17,11 +17,7 @@ use common::{TestPool, metadata_path, open_at, p, put_file};
 use MirrorChoice::{Exclude, Include};
 
 async fn host(store: &MetadataStore, label: &str) -> HostId {
-    Registry::new(store)
-        .create_host(label, "local")
-        .await
-        .unwrap()
-        .id
+    common::target_host(store, label).await.id
 }
 
 async fn set(ns: &Namespace, path: &str, host: HostId, choice: Option<MirrorChoice>) -> u64 {
@@ -184,10 +180,13 @@ async fn writes_need_a_target_and_choices_are_checked() {
     );
     assert_eq!(ns.mirror_generation().await.unwrap(), start + 3);
 
-    // A new host joins the root's targets.
-    let b = host(&t.store, "B").await;
+    // A new host is no target, and no policy change, until the owner says so.
+    let b = Registry::new(&t.store).create_host("B", "local").await;
+    let b = b.unwrap().id;
+    assert!(targets(ns, "/").await.is_empty());
+    assert_eq!(ns.mirror_generation().await.unwrap(), start + 3);
+    assert_eq!(set(ns, "/", b, Some(Include)).await, start + 4);
     assert_eq!(targets(ns, "/").await, [b]);
-    assert_eq!(ns.mirror_generation().await.unwrap(), start + 4);
 }
 
 #[tokio::test]

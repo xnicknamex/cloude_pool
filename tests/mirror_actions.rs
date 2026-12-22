@@ -11,7 +11,7 @@ use std::time::Duration;
 use cloude_pool::hosts::{Condition, HostId};
 use cloude_pool::metadata::{FenceRejected, WriteFence};
 use cloude_pool::mirrors::{
-    Accepted, JobKind, JobState, MirrorAction, MirrorError, MirrorPreview, RETRY_AFTER_MS,
+    Accepted, JobKind, JobState, MirrorChange, MirrorError, MirrorPreview, RETRY_AFTER_MS,
 };
 use cloude_pool::namespace::{
     Actor, CommitPrecondition, FileVersionId, MirrorChoice, NamespaceError,
@@ -23,6 +23,17 @@ use tokio::io::AsyncReadExt;
 const NOW: i64 = 1_800_000_000_000;
 
 /// `labels.len()` hosts of five accounts, all root targets.
+const INHERIT: MirrorChange = change(None);
+const INCLUDE: MirrorChange = change(Some(MirrorChoice::Include));
+const EXCLUDE: MirrorChange = change(Some(MirrorChoice::Exclude));
+
+const fn change(choice: Option<MirrorChoice>) -> MirrorChange {
+    MirrorChange {
+        choice,
+        replace_below: false,
+    }
+}
+
 async fn hosts(labels: &[&str]) -> (World, Vec<HostId>) {
     let mut w = World::new().await;
     let mut ids = Vec::new();
@@ -35,8 +46,8 @@ async fn hosts(labels: &[&str]) -> (World, Vec<HostId>) {
     (w, ids)
 }
 
-async fn preview(w: &World, path: &str, host: HostId, action: MirrorAction) -> MirrorPreview {
-    w.mirrors().preview(&p(path), host, action).await.unwrap()
+async fn preview(w: &World, path: &str, host: HostId, change: MirrorChange) -> MirrorPreview {
+    w.mirrors().preview(&p(path), host, change).await.unwrap()
 }
 
 async fn confirm(w: &World, path: &str, seen: &MirrorPreview) -> Result<Accepted, MirrorError> {
@@ -44,7 +55,7 @@ async fn confirm(w: &World, path: &str, seen: &MirrorPreview) -> Result<Accepted
         .confirm(
             &p(path),
             seen.host,
-            seen.action,
+            seen.change,
             seen.token,
             &Actor::system(),
         )
@@ -52,7 +63,7 @@ async fn confirm(w: &World, path: &str, seen: &MirrorPreview) -> Result<Accepted
 }
 
 async fn remove(w: &World, path: &str, host: HostId) -> Result<Accepted, MirrorError> {
-    let seen = preview(w, path, host, MirrorAction::Remove).await;
+    let seen = preview(w, path, host, EXCLUDE).await;
     confirm(w, path, &seen).await
 }
 
@@ -125,7 +136,7 @@ async fn starting_previews_the_backfill_and_keeps_exceptions() {
     let outside = w.put("/g", &data(1000, 4)).await;
     w.choose("/d/x", b, Some(MirrorChoice::Exclude)).await;
 
-    let seen = preview(&w, "/d", b, MirrorAction::Start).await;
+    let seen = preview(&w, "/d", b, INCLUDE).await;
     assert_eq!((seen.versions, seen.exceptions), (2, 1));
     assert_eq!((seen.accounts_needed, seen.accounts_usable), (5, 5));
     assert!(seen.free_bytes > seen.object_bytes && seen.object_bytes > MIB);
@@ -139,7 +150,7 @@ async fn starting_previews_the_backfill_and_keeps_exceptions() {
         confirm(&w, "/d", &seen).await,
         Err(MirrorError::PreviewChanged)
     ));
-    let seen = preview(&w, "/d", b, MirrorAction::Start).await;
+    let seen = preview(&w, "/d", b, INCLUDE).await;
     let accepted = confirm(&w, "/d", &seen).await.unwrap();
     assert_eq!(accepted.generation, seen.generation + 1);
     assert_eq!(w.mirrors().step(NOW).await.unwrap().done, 2);
@@ -275,7 +286,7 @@ async fn removing_a_host_deletes_its_copies_and_nothing_brings_them_back() {
     let outside = w.put("/g", &data(1000, 4)).await;
     w.choose("/d/keep", a, Some(MirrorChoice::Include)).await;
 
-    let seen = preview(&w, "/d", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/d", a, EXCLUDE).await;
     // The overwritten version is retained, so it is in scope too.
     assert_eq!((seen.versions, seen.exceptions), (2, 1));
     assert_eq!((seen.unsafe_versions, seen.min_complete_mirrors), (0, 2));
@@ -298,7 +309,7 @@ async fn removing_a_host_deletes_its_copies_and_nothing_brings_them_back() {
     assert_eq!(live_rows(&w, later, a).await, 0);
 
     // Starting again is the owner's decision, and copies anew.
-    let seen = preview(&w, "/d", a, MirrorAction::Start).await;
+    let seen = preview(&w, "/d", a, INHERIT).await;
     confirm(&w, "/d", &seen).await.unwrap();
     assert_eq!(w.mirrors().step(NOW + 2).await.unwrap().done, 3);
     assert!(w.complete_on(new, a).await);
@@ -311,7 +322,7 @@ async fn removing_a_host_deletes_its_copies_and_nothing_brings_them_back() {
 async fn removing_a_needed_mirror_is_refused_and_changes_nothing() {
     let (w, ids) = hosts(&["A", "B"]).await;
     let version = w.put("/f", &data(1000, 1)).await;
-    let seen = preview(&w, "/f", ids[0], MirrorAction::Remove).await;
+    let seen = preview(&w, "/f", ids[0], EXCLUDE).await;
     assert_eq!(seen.unsafe_versions, 1);
     assert_eq!(seen.first_unsafe, [(version, 1)]);
     assert!(matches!(
@@ -342,7 +353,7 @@ async fn a_partial_or_retiring_or_untrusted_copy_is_no_surviving_mirror() {
     let (a, b) = (ids[0], ids[1]);
     let version = w.put("/f", &data(1000, 1)).await;
     let keeps = async || {
-        let seen = preview(&w, "/f", a, MirrorAction::Remove).await;
+        let seen = preview(&w, "/f", a, EXCLUDE).await;
         2 - seen.first_unsafe.first().map_or(0, |(_, n)| 2 - n)
     };
     assert_eq!(keeps().await, 2);
@@ -414,8 +425,8 @@ async fn a_partial_or_retiring_or_untrusted_copy_is_no_surviving_mirror() {
 async fn of_two_competing_removals_only_one_is_accepted() {
     let (w, ids) = hosts(&["A", "B", "C"]).await;
     let version = w.put("/f", &data(MIB, 1)).await;
-    let first = preview(&w, "/f", ids[0], MirrorAction::Remove).await;
-    let second = preview(&w, "/f", ids[1], MirrorAction::Remove).await;
+    let first = preview(&w, "/f", ids[0], EXCLUDE).await;
+    let second = preview(&w, "/f", ids[1], EXCLUDE).await;
     assert_eq!((first.unsafe_versions, second.unsafe_versions), (0, 0));
     let (one, two) = tokio::join!(confirm(&w, "/f", &first), confirm(&w, "/f", &second));
     let results = [one, two];
@@ -518,14 +529,14 @@ async fn a_change_between_preview_and_confirm_needs_a_new_preview() {
     w.t().ns.create_dir(&p("/d")).await.unwrap();
     w.put("/d/f", &data(1000, 1)).await;
 
-    let seen = preview(&w, "/d", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/d", a, EXCLUDE).await;
     w.put("/d/new", &data(1000, 2)).await;
     assert!(matches!(
         confirm(&w, "/d", &seen).await,
         Err(MirrorError::PreviewChanged)
     ));
     // Another directory under the same name.
-    let seen = preview(&w, "/d", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/d", a, EXCLUDE).await;
     w.t().ns.delete(&p("/d")).await.unwrap();
     w.t().ns.create_dir(&p("/d")).await.unwrap();
     assert!(matches!(
@@ -533,7 +544,7 @@ async fn a_change_between_preview_and_confirm_needs_a_new_preview() {
         Err(MirrorError::PreviewChanged)
     ));
     // The same with nothing in it: only the node differs.
-    let seen = preview(&w, "/d", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/d", a, EXCLUDE).await;
     assert_eq!(seen.versions, 0);
     w.t().ns.delete(&p("/d")).await.unwrap();
     w.t().ns.create_dir(&p("/d")).await.unwrap();
@@ -542,9 +553,9 @@ async fn a_change_between_preview_and_confirm_needs_a_new_preview() {
         Err(MirrorError::PreviewChanged)
     ));
     // A preview of one action does not confirm the other.
-    let seen = preview(&w, "/d", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/d", a, EXCLUDE).await;
     let wrong = MirrorPreview {
-        action: MirrorAction::Start,
+        change: INCLUDE,
         ..seen
     };
     assert!(matches!(
@@ -659,7 +670,7 @@ async fn a_copy_committed_after_the_confirmation_stays_until_removed_again() {
     assert_eq!(w.mirrors().step(NOW).await.unwrap().done, 1);
     assert!(w.complete_on(staged.version, a).await);
     // The owner sees and removes it like any other excluded copy.
-    let seen = preview(&w, "/f", a, MirrorAction::Remove).await;
+    let seen = preview(&w, "/f", a, EXCLUDE).await;
     assert_eq!(seen.versions, 1);
     confirm(&w, "/f", &seen).await.unwrap();
     assert_eq!(w.mirrors().step(NOW).await.unwrap().done, 1);
@@ -721,10 +732,10 @@ async fn a_revoked_session_changes_no_mirror() {
     let (w, ids) = hosts(&["A", "B", "C"]).await;
     w.put("/f", &data(1000, 1)).await;
     let actor = Actor::fenced(&Revoked);
-    let seen = preview(&w, "/f", ids[0], MirrorAction::Remove).await;
+    let seen = preview(&w, "/f", ids[0], EXCLUDE).await;
     let confirmed = w
         .mirrors()
-        .confirm(&p("/f"), ids[0], seen.action, seen.token, &actor)
+        .confirm(&p("/f"), ids[0], seen.change, seen.token, &actor)
         .await;
     assert!(matches!(
         confirmed,

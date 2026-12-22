@@ -29,7 +29,8 @@ use locks::{Scope, drop_locks_in_subtree, require_unlocked};
 pub use path::{Name, NamespacePath, PathError};
 pub use policy::MirrorChoice;
 pub(crate) use policy::{
-    effective_targets, node_id_in, policy_generation, require_host, set_targeted,
+    clear_choices_below, effective_targets, inherited_targets, node_id_in, policy_generation,
+    require_host, set_choice,
 };
 
 /// Largest page [`Namespace::list_dir`] returns.
@@ -125,6 +126,16 @@ pub struct Node {
     /// For files: the entity tag of the current version. Directories have
     /// none.
     pub etag: Option<ETag>,
+}
+
+/// The file a version belongs to; see [`Namespace::version_owner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionOwner {
+    /// Its path now, or its last one if it was deleted.
+    pub path: NamespacePath,
+    pub deleted: bool,
+    /// Whether this is the file's current version, not an older retained one.
+    pub current: bool,
 }
 
 /// Strong entity tag of a committed file version: its id and commit time.
@@ -852,6 +863,36 @@ impl Namespace {
                 let summary = tombstone_subtree(conn, node.id, now).await?;
                 touch(conn, parent, now).await?;
                 Ok(summary)
+            },
+        )
+        .await
+    }
+
+    /// The file a committed version belongs to; `None` for a version that
+    /// was never committed.
+    pub async fn version_owner(
+        &self,
+        version: FileVersionId,
+    ) -> Result<Option<VersionOwner>, NamespaceError> {
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let row: Option<(i64, bool, bool)> = sqlx::query_as(
+                    "SELECT n.id, n.deleted_at_ms IS NOT NULL, n.current_version_id = v.id \
+                     FROM file_versions v JOIN nodes n ON n.id = v.node_id WHERE v.id = ?",
+                )
+                .bind(version.0)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some((node, deleted, current)) = row else {
+                    return Ok(None);
+                };
+                Ok(Some(VersionOwner {
+                    path: locks::node_path(conn, node).await?,
+                    deleted,
+                    current,
+                }))
             },
         )
         .await

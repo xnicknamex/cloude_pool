@@ -18,6 +18,7 @@ use cloude_pool::clock::{Clock, FakeClock, WallClock};
 use cloude_pool::hosts::{Lifecycle, Registry};
 use cloude_pool::http::dav::{Dav, DavOptions};
 use cloude_pool::http::{AccountAdmin, LoginLimiter, LoginLimits, SESSION_COOKIE, router};
+use cloude_pool::mirrors::Mirrors;
 use cloude_pool::plugins::PluginSet;
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolKeys, PoolOptions};
@@ -76,12 +77,9 @@ impl Server {
             )
             .await
             .unwrap();
-            Some(Dav::new(
-                &t.store,
-                pool,
-                Arc::clone(&wall),
-                DavOptions::default(),
-            ))
+            let dav = Dav::new(&t.store, pool, Arc::clone(&wall), DavOptions::default());
+            let mirrors = Mirrors::open(&t.store, dav.shared_pool()).await.unwrap();
+            Some((dav, Arc::new(mirrors)))
         } else {
             None
         };

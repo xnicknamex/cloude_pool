@@ -416,6 +416,12 @@ async fn add_local_account(args: AccountArgs) -> Result<(), Box<dyn std::error::
         if count < 5 {
             println!("a host stores files once it has 5 accounts, small files from 3");
         }
+        if created {
+            println!(
+                "nothing is stored on a new host until it is a mirror target: \
+                 confirm the offer on its page under /admin/hosts"
+            );
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;
@@ -502,9 +508,9 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
-    let (dav, backups, mirrors) = match open_dav(store, clock.clone(), plugins).await? {
-        Some((dav, backups, mirrors)) => (Some(dav), Some(backups), Some(mirrors)),
-        None => (None, None, None),
+    let (content, backups) = match open_dav(store, clock.clone(), plugins).await? {
+        Some((dav, backups, mirrors)) => (Some((dav, Arc::new(mirrors))), Some(backups)),
+        None => (None, None),
     };
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
     let loaded = crate::http::tls::load(tls, store.state_dir(), now)?;
@@ -525,11 +531,13 @@ async fn serve_store(
         crate::http::LoginLimits::default(),
         Arc::new(crate::clock::SystemClock::new()),
     );
-    let cleanup = dav.as_ref().map(crate::http::dav::Dav::cleanup);
+    let cleanup = content.as_ref().map(|(dav, _)| dav.cleanup());
     let daemon = backups.clone().map(|b| backup_daemon(b, clock.clone()));
-    let mirror = mirrors.map(|m| mirror_daemon(m, clock.clone()));
+    let mirror = content
+        .as_ref()
+        .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
     let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
-    let app = crate::http::router(auth, clock, limiter, accounts, dav, backups);
+    let app = crate::http::router(auth, clock, limiter, accounts, content, backups);
     let server = crate::http::server::serve(
         listener,
         loaded.config,
@@ -607,7 +615,7 @@ const MIRROR_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Reconciles mirror policy and runs mirror jobs, first at once and then
 /// every [`MIRROR_TICK`], reporting what each step did. Never ends.
-async fn mirror_daemon(mirrors: crate::mirrors::Mirrors, clock: Arc<SystemWallClock>) {
+async fn mirror_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
     loop {
         match clock.unix_ms() {
             None => say!(stdout, "mirrors: the system clock is unavailable"),

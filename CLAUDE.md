@@ -84,9 +84,7 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - `serve --plugins <ID,...>` and the `cloude_pool plugins` listing;
   - `Registry::confirm_provider_account` records an account's provider
     account once; until then an account whose plugin needs it gets no data
-    (D6). Library only: no command or page calls it yet;
-- next: the M4 UI, tracked as GitHub issues in milestone M4
-  (`docs/handoff.md` section 6);
+    (D6). "Check account" on a host's page calls it;
 - owner decisions D1-D6 made 2026-12-10:
   - SDK crate and workspace;
   - SDK by git patch through M7, with publication and license still open;
@@ -95,8 +93,28 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - restart-based account activation only until M6;
   - one pool account per provider account.
 
-The Python prototype has been removed. The full admin UI, scheduled backups, mirrors, and providers
-do not exist. Do not report them as working.
+M4 is complete and merged (PR #20, 2026-12-21; gate #9 accepted by the owner;
+ADR 0012 section 15, ADR 0008 section 3a): admin pages for files and versions,
+hosts and accounts, and backups, with scheduled backups inside `serve`.
+
+M5 is implemented on branch `m5-mirrors`, not merged (ADR 0013; Linux only, no
+CI yet):
+- M5-1 (issue #22): mirror policy, an include/exclude choice per host on files
+  and directories, inherited otherwise (`src/namespace/policy.rs`, migration
+  0010). Writes go to the targets of their path.
+- M5-2 (issue #23): durable mirror jobs, the reconciler and the worker inside
+  `serve` (`src/mirrors.rs`, `src/storage/pool/mirror.rs`, migration 0011).
+- M5-3 (issue #24): previewed start and removal of a host, and repair
+  (`src/mirrors/actions.rs`, `src/storage/pool/retire.rs`, migration 0012). A
+  removal keeps at least 2 other complete mirrors.
+- M5-4 (issue #25): the policy, preview, repair, and job pages
+  (`src/http/mirrors.rs`, `src/mirrors/status.rs`). A new host is no mirror
+  target, and stores nothing, until the owner confirms the offer on its page.
+- Next: the M5 gate (issue #26), which only the owner closes.
+
+The Python prototype has been removed. Outage handling, drain, scrubbing and
+garbage collection (M6), account activation without a restart (M6), and real
+providers (M8) do not exist. Do not report them as working.
 
 ## Checks
 
@@ -152,8 +170,8 @@ crate names.
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
 questions, GitHub issues per slice), the verification practice, and the
-next step (GitHub milestone M4; `gh issue list --milestone "M4 - Plugin
-registry and admin browser"`).
+next step (GitHub milestone M5; `gh issue list --milestone "M5 - Mirror
+policies and safe admin actions"`).
 
 ## Read on demand
 

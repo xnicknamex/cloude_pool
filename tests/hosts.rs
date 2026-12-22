@@ -391,6 +391,7 @@ async fn add_local_account_sets_up_hosts_that_store_files() {
             "{text}"
         );
         assert_eq!(text.contains("stores files once"), i < 4, "{text}");
+        assert_eq!(text.contains("confirm the offer"), i == 0, "{text}");
     }
     // Refused: the same label again, a root inside the state directory, a
     // missing root. Nothing is added.

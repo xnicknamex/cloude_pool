@@ -23,6 +23,7 @@ use super::{AppState, internal_error};
 use crate::clock::utc_text;
 use crate::hosts::{Account, AccountId, HostId, Lifecycle, PluginConfig, Registry, RegistryError};
 use crate::metadata::MetadataStore;
+use crate::namespace::NamespacePath;
 use crate::plugins::PluginSet;
 use crate::storage::placement::{CapacityLedger, CapacityObservation};
 use crate::storage::pool::BackendSet;
@@ -182,7 +183,8 @@ pub(super) struct NewHost {
     failure_domain: String,
 }
 
-/// `POST /admin/hosts`.
+/// `POST /admin/hosts`. The host is no mirror target yet: its page offers
+/// that (owner decision 3 of issue #21).
 pub(super) async fn create_host(
     State(state): State<AppState>,
     Form(form): Form<NewHost>,
@@ -223,12 +225,15 @@ struct AddLink {
 #[derive(Template)]
 #[template(path = "host.html")]
 struct HostPage {
+    id: i64,
     title: String,
     csrf: String,
     failure_domain: String,
     created: String,
     accounts: Vec<AccountRow>,
     add: Vec<AddLink>,
+    /// Whether the root targets the host; `None` without a data key.
+    root_target: Option<bool>,
     /// No data key: no account is opened in this run.
     no_run: bool,
 }
@@ -377,6 +382,13 @@ pub(super) async fn host(
         .filter_map(|c| Some((c.account, c.capacity?)))
         .collect();
     let run = state.dav.as_ref().map(|dav| dav.pool().backends());
+    let root_target = match state.dav.as_ref() {
+        Some(dav) => match dav.namespace().mirror_targets(&NamespacePath::root()).await {
+            Ok(targets) => Some(targets.contains(&id)),
+            Err(e) => return internal_error("account pages", &e),
+        },
+        None => None,
+    };
     let accounts = accounts
         .into_iter()
         .map(|a| {
@@ -396,6 +408,8 @@ pub(super) async fn host(
     render(
         StatusCode::OK,
         &HostPage {
+            id: id.get(),
+            root_target,
             title: host.label,
             csrf: session.token.csrf_token().to_string(),
             failure_domain: host.failure_domain,

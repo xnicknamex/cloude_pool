@@ -1,7 +1,8 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-22: M5-3 (owner actions on mirrors, issue #24) is
-implemented on `m5-mirrors`, Linux only.
+Updated 2026-12-22: M5-4 (mirror pages, issue #25) is implemented on
+`m5-mirrors`, Linux only; M5-3 (owner actions on mirrors, issue #24) is
+committed there (`35d7e98`). All M5 slices exist; the gate #26 is next.
 Before that, 2026-12-21: M4 is complete and merged (PR #20, `cf67234`; gate #9
 accepted by the owner). M5 has started on branch `m5-mirrors`, pushed, no
 pull request yet (owner's instruction): M5-1 mirror policy (`9f4de91`,
@@ -52,11 +53,16 @@ is written down here for the first time.
 | M4 UI (templates #4, M4-1 to M4-4 #5-#8) | Merged 2026-12-21 (PR #20, `cf67234`); CI green on Linux and Windows; rclone mounts rerun (16 Linux, 13 Windows); **M4 gate #9 accepted by the owner** | ADR 0012 section 15, ADR 0008 section 3a | `docs/verification.md` |
 | M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
 | M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
-| M5-3 owner actions on mirrors | Implemented 2026-12-22 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
+| M5-3 owner actions on mirrors | Committed 2026-12-22 (`35d7e98`) on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
+| M5-4 mirror pages | Implemented 2026-12-22 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 5 | `docs/verification.md` |
 
 This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
+
+State after M5-4 (2026-12-22, Linux): 476 passed, 0 failed, 33 ignored,
+plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass. Schema
+version 12.
 
 State after M5-3 (2026-12-22, Linux): 460 passed, 0 failed, 33 ignored,
 plus the 9 `plugin_startup` cases; fmt, clippy (workspace and the SDK
@@ -115,13 +121,12 @@ Since M4: admin pages for files and versions (placements per host),
 hosts and accounts (created from plugin descriptors), and backups
 (settings, schedule, run now); scheduled backups run inside `serve`.
 Since M5-1/M5-2 (branch `m5-mirrors`): per-host include/exclude choices
-on directories and files (library API only, `Namespace::set_mirror_choice`;
-the pages are M5-4), writes go to their path's targets, and `serve` runs
+on directories and files, writes go to their path's targets, and `serve` runs
 the mirror worker, which copies committed versions to targeted hosts
-without a complete copy. Since M5-3, also library API only: previewed
-start and removal of a host for a file or directory, and repair
-(`Mirrors::preview`, `confirm`, `repair`). There is no policy page or job
-page yet. `CLAUDE.md` lists what must not be reported as working.
+without a complete copy. Since M5-4 the owner changes them on the file
+browser's pages, always through a preview; there are a repair and a job
+list (`/admin/mirrors`), and a new host is no mirror target until the offer
+on its page is confirmed. `CLAUDE.md` lists what must not be reported as working.
 
 ## 2. Owner decisions
 
@@ -398,14 +403,9 @@ then M6-M9. M4 is closed (gate #9 accepted 2026-12-21).
   yet; the owner opens one when asked): M5-1 (#22) and M5-2 (#23) are
   committed there. Their commits say `Closes #21`, `#22`, `#23`, so the
   issues close when the branch is merged; until then they stay open.
-- M5-3 (#24) is implemented there too (ADR 0013 section 4).
-- Next: M5-4 (#25): policy editor, previews, job pages; it replaces the
-  automatic root include of a new host with the confirmed offer (owner
-  decision 3 of #21) and nudges the worker after policy changes. Its
-  routes must accept browser sessions only: `Mirrors::confirm` and
-  `Mirrors::repair` check the actor's fence, which a writable device
-  credential passes too. The preview token is made to be carried in the
-  confirm form.
+- M5-3 (#24) is committed there too; M5-4 (#25) is implemented.
+- Next: the M5 gate (#26). It needs CI on Linux and Windows, so a push and
+  a pull request when the owner asks, and rerunning the rclone mounts.
 - Take the lowest-numbered open `slice` issue whose dependencies are
   closed, and assign it first (section 3).
 - #26 is the M5 gate; #27-#30 are the gates of M6-M9, whose slice

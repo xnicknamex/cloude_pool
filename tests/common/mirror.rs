@@ -26,8 +26,10 @@ pub struct World {
     pub roots: tempfile::TempDir,
     pub faults: HashMap<AccountId, Arc<Faults>>,
     pub hosts: Vec<(HostId, String, Vec<AccountId>)>,
+    /// Accounts the next `open` leaves out, as unavailable.
+    pub closed: Vec<AccountId>,
     pub pool: Option<Arc<Pool>>,
-    pub mirrors: Option<Mirrors>,
+    pub mirrors: Option<Arc<Mirrors>>,
 }
 
 impl World {
@@ -37,6 +39,7 @@ impl World {
             roots: tempfile::tempdir().unwrap(),
             faults: HashMap::new(),
             hosts: Vec::new(),
+            closed: Vec::new(),
             pool: None,
             mirrors: None,
         }
@@ -51,7 +54,6 @@ impl World {
         let registry = Registry::new(&self.t().store);
         let ledger = CapacityLedger::new(&self.t().store);
         let host = registry.create_host(label, "local").await.unwrap().id;
-        self.choose("/", host, None).await;
         let mut ids = Vec::new();
         for i in 0..accounts {
             let root = self.roots.path().join(format!("{label}-{i}"));
@@ -99,6 +101,9 @@ impl World {
         let clock = Arc::new(SystemClock::new()) as Arc<dyn Clock>;
         for host in registry.hosts().await.unwrap() {
             for account in registry.accounts(host.id).await.unwrap() {
+                if self.closed.contains(&account.id) {
+                    continue;
+                }
                 let disk = registry.open_localdisk(&account).await.unwrap();
                 let faulty = FaultyBackend::new(disk, Arc::clone(&clock));
                 self.faults.insert(account.id, faulty.faults());
@@ -114,11 +119,11 @@ impl World {
             .await
             .unwrap();
         let pool = Arc::new(pool);
-        self.mirrors = Some(
+        self.mirrors = Some(Arc::new(
             Mirrors::open(&self.t().store, Arc::clone(&pool))
                 .await
                 .unwrap(),
-        );
+        ));
         self.pool = Some(pool);
     }
 

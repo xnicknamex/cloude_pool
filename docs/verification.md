@@ -1,5 +1,58 @@
 # Verification record
 
+## M5-4: policy editor, previews, job pages (issue #25, 2026-12-22)
+
+**Scope.** The pages over M5-1 to M5-3 (ADR 0013 section 5): own choice per
+host on every file and folder, "replace the choices below", previews,
+repair, the job list, per-host folder totals, and the confirmed offer for a
+new host. No migration, no new dependency; `Cargo.lock` unchanged.
+
+**Environment:** as for M5-3 below.
+
+**Changed:**
+- `src/http/mirrors.rs`, `src/mirrors/status.rs`, and the templates
+  `mirror_card`, `mirror_preview`, `mirror_repair`, `jobs` (new).
+- `src/mirrors/actions.rs`: `MirrorChange` replaces the start/remove action;
+  `repair_preview`. `router` takes the mirrors with the DAV service.
+- `Registry::create_host` no longer makes the host a root target. Tests that
+  need one use `common::target_host`.
+- Fixed: moving an entry in the browser to where it would have no target
+  host answered 500; now 409 with the reason.
+
+**Gate (issue #25):**
+- *Every action is previewed, CSRF-guarded, and refused to devices:*
+  `tests/mirror_pages.rs` (14) reads the forms off the pages; refused are a
+  missing CSRF or preview token, a stale token, and a token for another
+  choice. `device_credentials_never_administer` covers the new routes.
+  Cancel, retry, and the worker count have no preview of their own.
+- *Truthful directory aggregates; pages stay bounded:*
+  `folder_totals_count_the_whole_subtree_truthfully_or_not_at_all`,
+  `copies_on_unavailable_accounts_are_neither_complete_nor_missing`,
+  `the_job_list_is_read_page_by_page`.
+- Also, for the M5 gate: `a_confirmation_sent_twice_takes_effect_once`,
+  `a_moved_file_is_mirrored_as_its_new_folder_says`.
+
+**Results:**
+- fmt, clippy (`-D warnings`, workspace and the SDK alone),
+  `cargo deny --locked --workspace check`: ok.
+- All 33 test binaries of `cargo test --locked --workspace --all-targets`,
+  run four at a time: 476 passed, 0 failed, 33 ignored, plus the 9
+  `plugin_startup` cases. `mirror_pages` three more runs.
+- The debug binary, driven with curl over TLS: three hosts from
+  `add-local-account`, offers confirmed, a 3 MB upload, copies to two more
+  hosts, removal of one (its objects gone, the file read back identical).
+- The folder, preview, and job pages looked at in headless Chrome.
+- Totals query on a synthetic SQLite database with 5,000 files on 3 hosts:
+  1.65 s at 200,000 shards per host, so the limit was set to 50,000; not
+  measured again at that limit.
+- Mutants (each alone in a copy): 20 applied, 20 killed. Three survived at
+  first and got tests: inheriting from a differing parent, the count of
+  replaced choices, and listing a copy on a host that is no target.
+
+**Not executed:** CI (Linux, Windows), Windows at all; rclone mounts;
+`cargo audit` (no dependency change); previews and totals on a real large
+pool; other browsers.
+
 ## M5-3: start mirroring, repair, remove a host (issue #24, 2026-12-22)
 
 **Scope.** Owner actions on mirrors as a library API (ADR 0013 section 4):

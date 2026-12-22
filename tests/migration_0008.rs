@@ -134,7 +134,7 @@ impl Dump {
 
 async fn add_host(store: &MetadataStore, roots: &Path, label: &str, accounts: usize) -> HostId {
     let registry = Registry::new(store);
-    let host = registry.create_host(label, "local").await.unwrap();
+    let host = common::target_host(store, label).await;
     for i in 0..accounts {
         let root = roots.join(format!("{label}-{i}"));
         std::fs::create_dir(&root).unwrap();

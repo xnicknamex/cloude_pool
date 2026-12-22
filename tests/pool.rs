@@ -62,7 +62,7 @@ impl World {
     async fn host(&mut self, label: &str, accounts: usize) -> HostId {
         let registry = Registry::new(&self.pool.store);
         let ledger = CapacityLedger::new(&self.pool.store);
-        let host = registry.create_host(label, "local").await.unwrap();
+        let host = common::target_host(&self.pool.store, label).await;
         let mut ids = Vec::new();
         for i in 0..accounts {
             let root = self.roots.path().join(format!("{label}-{i}"));

@@ -134,8 +134,8 @@ accounts", partial, or "no copy" (not placed when written; why is
 recorded from M5 on), with stored, outcome-unknown, and failed shards and
 bytes; a table per account gives its plugin, availability, shard indexes,
 and counts. Shards on unavailable accounts are stored, not missing.
-Mirror backlog and last verification show "not tracked yet" (owner,
-2026-12-21) until M5 and M6. A folder's page totals its direct children
+Last verification shows "not tracked yet" (owner, 2026-12-21) until M6;
+the mirror backlog is real since M5-4. A folder's page totals its direct children
 (folders, files, empty files, bytes; one aggregate, never the subtree),
 says "namespace only" when no direct file has content, and shows each
 listed file's complete hosts. Per page that is one shard-count query per
@@ -167,6 +167,12 @@ Include a jobs view with progress by version/bytes/objects, blocked reason,
 retry time, cancel/retry actions, and sanitized events. Include a separate host /
 account screen for outages, quota, login-required state, and reauthentication.
 Directory/file controls must not accidentally remove an entire host configuration.
+
+**As implemented (M5-4, issue #25, 2026-12-22).** The policy editor, its
+previews, repair, and the job list are in ADR 0013 section 5. Folder totals
+cover the whole subtree up to a limit, above which the page says it did not
+count. Sanitized event history, accounts used per folder, and actions
+inside the host table (one form with a host choice instead) are not there.
 
 ## 5. Start mirroring and repair
 

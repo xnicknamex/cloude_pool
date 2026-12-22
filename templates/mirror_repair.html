@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>Preview: repair on {{ host_label }}</h1>
+<p class="note">Nothing has changed yet.</p>
+<dl class="secret">
+<dt>Entry</dt><dd><a href="{{ entry_href }}">{{ path }}</a></dd>
+<dt>Versions</dt><dd>{{ p.versions }} that target the host, older ones included</dd>
+<dt>To check</dt><dd>{{ p.objects }} objects, {{ p.object_bytes }} bytes, all downloaded from the host</dd>
+<dt>Known to be missing</dt><dd>{{ p.missing_objects }} objects, {{ p.missing_bytes }} bytes</dd>
+</dl>
+<p class="note">Only missing and invalid shards are replaced. Shards on unavailable accounts are neither, and are left alone. A version whose job is running now is skipped.</p>
+{% if p.versions == 0 %}<p class="alert">Nothing here is mirrored to this host.</p>{% else %}
+<form method="post" action="/admin/mirrors/repair">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="path" value="{{ path }}"><input type="hidden" name="host" value="{{ host }}">
+<p><button type="submit">Confirm: repair</button></p>
+</form>
+{% endif %}
+<p><a href="{{ entry_href }}">Back without changing anything</a></p>
+</section>
+{% endblock %}

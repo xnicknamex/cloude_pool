@@ -16,8 +16,12 @@
 //! owner's [`actions`] and never by a scan.
 
 mod actions;
+mod status;
 
-pub use actions::{Accepted, MirrorAction, MirrorPreview, PREVIEW_UNSAFE, PreviewToken};
+pub use actions::{
+    Accepted, MirrorChange, MirrorPreview, PREVIEW_UNSAFE, PreviewToken, RepairPreview,
+};
+pub use status::{Below, HostBelow, TOTAL_ENTRIES, TOTAL_OBJECTS};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,7 +105,7 @@ impl JobState {
         }
     }
 
-    fn parse(raw: &str) -> Result<Self, MirrorError> {
+    pub fn parse(raw: &str) -> Result<Self, MirrorError> {
         Ok(match raw {
             "queued" => Self::Queued,
             "running" => Self::Running,
@@ -572,12 +576,33 @@ impl Mirrors {
 
     /// The most recent `limit` jobs, newest first.
     pub async fn jobs(&self, limit: u32) -> Result<Vec<Job>, MirrorError> {
-        let sql = format!("SELECT {JOB_COLUMNS} FROM mirror_jobs ORDER BY id DESC LIMIT ?");
+        self.jobs_page(None, None, limit).await
+    }
+
+    /// At most `limit` jobs, newest first: those in `state`, or all, with
+    /// an id below `before`.
+    pub async fn jobs_page(
+        &self,
+        state: Option<JobState>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<Job>, MirrorError> {
+        let filter = if state.is_some() {
+            "state = ?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let sql = format!(
+            "SELECT {JOB_COLUMNS} FROM mirror_jobs WHERE {filter} AND id < ?2 \
+             ORDER BY id DESC LIMIT ?3"
+        );
         in_transaction(
             &self.reader,
             BEGIN_READ,
             async |conn: &mut SqliteConnection| {
                 let rows: Vec<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                    .bind(state.map(JobState::as_str))
+                    .bind(before.unwrap_or(i64::MAX))
                     .bind(i64::from(limit))
                     .fetch_all(&mut *conn)
                     .await?;

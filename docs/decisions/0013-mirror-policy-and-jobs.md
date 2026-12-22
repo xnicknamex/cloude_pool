@@ -1,7 +1,7 @@
 # ADR 0013 - Mirror policy and reconciliation jobs
 
 Status: **accepted (owner decisions 2026-12-21, issue #21); M5-1 to
-M5-3 implemented.** Implementation decisions within
+M5-4 implemented.** Implementation decisions within
 `docs/namespace-and-mirrors.md` sections 2-7, ADR 0006 (placement), and
 ADR 0007 (write path). Slices: M5-1 policy model (#22), M5-2 jobs (#23),
 M5-3 admin actions (#24), M5-4 pages (#25).
@@ -56,9 +56,9 @@ targets stay until M5-2/M5-3 reconcile them.
 
 **Upgrade.** Before migration 0010 every version went to every host. The
 migration makes every existing host an explicit root include, so
-existing pools keep that behavior. `Registry::create_host` adds the new
-host as a root include in the same transaction (generation +1); M5-4
-turns that into the confirmed offer of decision 3, with backfill by M5-2.
+existing pools keep that behavior. Until M5-4 `Registry::create_host`
+added a new host as a root include; now it only creates the host (section
+5, decision 3).
 
 **Not in M5-1.** No backfill or removal of copies, no blocked reasons, no
 policy pages. The file page still lists every host and shows an
@@ -151,15 +151,16 @@ gaps may use the repair headroom; a whole new copy may not. Stored shards
 become observed usage with their stripe, and a confirmed delete takes them
 off again.
 
-**Preview and confirm.** `Mirrors::preview` and `Mirrors::confirm` for
-`Start` and `Remove`. The preview's token covers the action, node id, host,
+**Preview and confirm.** `Mirrors::preview` and `Mirrors::confirm`, for
+*start* and *remove* (since M5-4 both are one `MirrorChange`, section 5).
+The preview's token covers the action, node id, host,
 policy generation, and for a removal every version that would lose its
 copy. `confirm` checks the actor's fence, computes the plan again in the
 transaction that changes the policy, and refuses if the token differs.
 Overrides below the entry stay and are counted as exceptions.
-- *Start* makes the entry target the host (by inheriting where that is
-  enough, else by an include). The reconciler queues the copies.
-- *Remove* excludes the host likewise and queues one removal job per
+- *Start*: the entry targets the host afterwards. The reconciler queues
+  the copies.
+- *Remove*: it does not. This queues one removal job per
   version, current and retained, in the same transaction. It is refused if
   any version would keep fewer than `min_complete_mirrors` survivors, or
   if the entry would have no target.
@@ -199,3 +200,49 @@ has not deleted and the host stays excluded. No scan queues removals.
   shortcut).
 - `confirm` and `repair` check the actor's fence, not that it is a browser
   session: the pages of M5-4 must accept sessions only.
+
+## 5. Pages (M5-4, `src/http/mirrors.rs`, `src/mirrors/status.rs`)
+
+**One change type.** `MirrorChange` is the entry's own choice for one host
+(inherit, include, exclude) plus `replace_below`: also remove the own
+choices for that host of every live entry below, so that all of it follows.
+Without it they stay and are counted. Whether a change starts or removes
+follows from the result: the entry targets the host afterwards or it does
+not. The token also covers the choice and `replace_below`.
+
+**Routes**, all behind the owner-session guard; a request with a device
+credential is refused, also together with a session:
+- `GET /admin/mirrors/preview` and `/admin/mirrors/repair` show what would
+  happen and change nothing; the forms on them post to
+  `/admin/mirrors/confirm` (with the preview's token) and
+  `/admin/mirrors/repair`, with the CSRF token. A repair needs no preview
+  token: it replaces only missing and invalid shards.
+- `GET /admin/mirrors` lists jobs, 50 per page, by state, with progress,
+  reason, and next try; `POST .../jobs/{id}/{cancel|retry}` and
+  `.../workers`. These have no preview of their own: they stop or resume a
+  job that is shown, whose policy change was confirmed before.
+
+**New hosts (decision 3).** `create_host` changes no policy. The host's
+page offers mirroring the whole pool to it, through the same preview, for
+as long as the root does not target it. This holds for a pool's first host
+too: until its offer is confirmed, writes are refused with 507. The
+`add-local-account` command says so when it creates a host.
+
+**Desired and actual.** A file's page shows per host whether it is a target,
+its own choice, the copy, and open jobs of all its versions. A host that is
+no target is "not a target", "excluded; cleanup pending", or "a copy is
+still here". A folder's page totals the current versions of the whole
+subtree per host: complete, complete but partly on unavailable accounts,
+partial, without a copy, and copies left on hosts that are no target.
+
+**Bounds.** A subtree of more than 5,000 entries or 50,000 shards is not
+totalled, and the page says so. A preview names at most 20 unsafe versions
+and counts the rest.
+
+**Limits.**
+- Removing a host is refused if the entry itself would have no target. An
+  entry below that excludes the remaining hosts is not checked: if it holds
+  no file content, new writes there are refused until it gets a target.
+- Preview, confirm, and repair still walk the subtree in one transaction
+  (section 4); the browser routes' 30 s limit then ends a too large one
+  without a change.

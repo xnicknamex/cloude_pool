@@ -117,25 +117,64 @@ pub(crate) async fn require_host(
     }
 }
 
-/// Makes node `id` target `host` or not: by inheriting where its parent
-/// already gives that, else by its own choice. Returns the new policy
-/// generation.
-pub(crate) async fn set_targeted(
+/// What node `id` inherits: its parent's effective targets, none at the
+/// root.
+pub(crate) async fn inherited_targets(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> Result<BTreeSet<HostId>, NamespaceError> {
+    match parent_of(conn, id).await? {
+        Some(parent) => effective_targets(conn, parent).await,
+        None => Ok(BTreeSet::new()),
+    }
+}
+
+async fn parent_of(conn: &mut SqliteConnection, id: i64) -> Result<Option<i64>, NamespaceError> {
+    Ok(
+        sqlx::query_scalar("SELECT parent_id FROM nodes WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// Sets the own choice of node `id` for `host`, or with `None` removes it.
+/// At the root, where nothing is inherited, an exclude is no choice.
+/// Returns the new policy generation.
+pub(crate) async fn set_choice(
     conn: &mut SqliteConnection,
     id: i64,
     host: HostId,
-    targeted: bool,
+    choice: Option<MirrorChoice>,
 ) -> Result<u64, NamespaceError> {
-    put_choice(conn, id, host, None).await?;
-    if effective_targets(conn, id).await?.contains(&host) != targeted {
-        let choice = if targeted {
-            MirrorChoice::Include
-        } else {
-            MirrorChoice::Exclude
-        };
-        put_choice(conn, id, host, Some(choice)).await?;
-    }
+    let choice = match choice {
+        Some(MirrorChoice::Exclude) if parent_of(conn, id).await?.is_none() => None,
+        other => other,
+    };
+    put_choice(conn, id, host, choice).await?;
     next_generation(conn).await
+}
+
+/// Removes the own choices for `host` of every live node below `id`.
+pub(crate) async fn clear_choices_below(
+    conn: &mut SqliteConnection,
+    id: i64,
+    host: HostId,
+) -> Result<(), NamespaceError> {
+    sqlx::query(
+        "DELETE FROM mirror_choices WHERE host_id = ?2 AND node_id IN ( \
+             WITH RECURSIVE sub (id) AS ( \
+                 SELECT id FROM nodes WHERE parent_id = ?1 AND deleted_at_ms IS NULL \
+                 UNION ALL \
+                 SELECT n.id FROM sub JOIN nodes n ON n.parent_id = sub.id \
+                 WHERE n.deleted_at_ms IS NULL \
+             ) SELECT id FROM sub)",
+    )
+    .bind(id)
+    .bind(host.get())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn put_choice(
@@ -192,7 +231,8 @@ impl Namespace {
     }
 
     /// Sets the choice for `host` on `path`, or with `None` removes it, so
-    /// the node inherits again. At the root, where nothing is inherited,
+    /// the node inherits again. Nothing is previewed and no copy is removed:
+    /// the owner's changes go through `Mirrors::confirm`. At the root, where nothing is inherited,
     /// an exclude is the same as no choice. Returns the new policy
     /// generation.
     pub async fn set_mirror_choice(
@@ -202,10 +242,6 @@ impl Namespace {
         choice: Option<MirrorChoice>,
         actor: &Actor<'_>,
     ) -> Result<u64, NamespaceError> {
-        let choice = match choice {
-            Some(MirrorChoice::Exclude) if path.is_root() => None,
-            other => other,
-        };
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
@@ -213,8 +249,7 @@ impl Namespace {
                 actor.check_fence(conn).await?;
                 let node = resolve(conn, path).await?;
                 require_host(conn, host).await?;
-                put_choice(conn, node.id, host, choice).await?;
-                next_generation(conn).await
+                set_choice(conn, node.id, host, choice).await
             },
         )
         .await
