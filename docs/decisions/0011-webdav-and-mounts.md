@@ -685,6 +685,10 @@ staging stayed until the next start.
   objects, and removes its staging files, named by version. A version that
   was committed meanwhile is left alone, so a client that gives up just
   after the commit keeps its file.
+- An upload's client that goes away is noticed only between stripes: while a
+  stripe is being stored, the handler asks for no more of the body, and hyper
+  then does not read the connection. The upload ends once those transfers
+  are over; account deadlines bound them (ADR 0014 section 2).
 - A dropped write's blocking encoder, which outlives the request, removes
   its own stripe files.
 - Still left for the next start: a handler dropped while its first

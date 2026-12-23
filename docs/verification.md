@@ -1,5 +1,26 @@
 # Verification record
 
+## The rare failure of the dropped-upload test (2026-12-23, Linux)
+
+`on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+failed about once in several hundred runs under load, also on `main`. The test
+was at fault; no cleanup is lost and no server code changed.
+
+- **Cause:** while the server stores a stripe, the handler asks for no more of
+  the body, and hyper then does not read the connection (`poll_read_body` in its
+  `h1/dispatch.rs` is not reached). A client that goes away after the first
+  stripe has arrived, but before the second is read, is noticed only when the
+  transfers of the first end. In the test they waited on a fake clock that
+  never moved. Usually the client was gone before the first stripe was complete.
+- **Proof:** with the disconnect placed after the first stripe, the old test
+  setup hung 6 of 6 times in the reported state.
+- **Change:** the test covers that case on purpose and lets the clock move for
+  uploads. A copy is still cleaned up with the clock stopped. 800 of 800 runs
+  passed, 32 at once.
+- **In service:** the cleanup of such an upload is delayed until the running
+  transfers end or hit their deadline (30 s plus the length at 128 KiB/s for
+  each request). ADR 0011 now says so.
+
 ## M6-7: incidents, audit log, and pages (2026-12-23, Linux)
 
 Issue #39, ADR 0014 section 8; migration 0018. Local folders and synthetic
@@ -12,8 +33,7 @@ data only. This completes the slices of M6; the gate #27 is the owner's.
   failed once: 20 s after the client was gone the upload was still `staged`,
   with 5 reservations and 3 staging files. Repeated 500 times each on this tree
   and on `main` (`ff5d525`), up to 32 at once: 0 failures here, 1 on `main`
-  with the same state. The cause is not known: a race in the test or a missed
-  cleanup, which the next start would do. Not fixed here.
+  with the same state. Cause found afterwards, see the entry above.
 - **Issue gate (`tests/incidents.rs`, `tests/mirror_pages.rs`, `tests/http.rs`):**
   - *One incident for a host:* also when its accounts go out, or come back, one
     after the other.
