@@ -1,0 +1,16 @@
+[package]
+name = "deployment"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cloude_pool = { path = "@CORE@" }
+example_a = { path = "../plugin_a" }
+example_b = { git = "@GIT_URL@", rev = "@GIT_REV@" } # plugin-b
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[patch.crates-io]
+cloude_pool_backend = { path = "@CORE@/backend" }
+
+[workspace]

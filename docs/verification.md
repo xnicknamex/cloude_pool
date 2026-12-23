@@ -1,5 +1,29 @@
 # Verification record
 
+## M7-5: plugins from outside the repository (2026-12-23, Linux and Windows)
+
+Issue #46, ADR 0012 sections 9 and 19. `tests/composition.rs` builds real deployments
+with Cargo from the templates in `tests/composition/`:
+
+- **Two sources, one server:** a plugin used by path and one from a `file://` git
+  repository, both written against the SDK alone. The lockfile names the exact commit
+  and holds one SDK. The plugin's own project passes the SDK's contract suite.
+- **Reproducible:** another checkout with the same lockfile builds with `--locked`, and
+  the lockfile stays the same.
+- **Leaving and returning:** with a file on five accounts of each plugin, a server built
+  without one plugin reports its accounts as not in this build. After a round of mirror
+  jobs, verification, and reclaiming, every account, object count, and job is as before,
+  and the file is read from the other host. With the plugin back, its accounts alone
+  serve the file.
+- **Refused:** two plugins with one id (the server does not start and leaves the state
+  directory empty), a plugin for SDK 9.0 (Cargo names the versions), and a plugin with the
+  SDK from another repository (does not compile).
+- **Sources:** `cargo deny` accepts the plugin's repository only while the deployment's
+  list names it.
+- **The core is unchanged:** every file of it is the same before and after.
+- **Runs:** Linux passes (17 to 56 s), Windows 11 natively too (189 s). CI runs it on both systems, and the
+  `cargo deny` part on Linux.
+
 ## M7-4: logs, health, metrics, and packages (2026-12-23, Linux and Windows)
 
 Issue #45.

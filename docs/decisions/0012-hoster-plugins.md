@@ -485,8 +485,14 @@ Rules:
 - An optional `[package.metadata.cloude_pool]` records each plugin's
   expected id, which a deployment test compares with `PluginInfo::id`.
 
-A dedicated deploy tool is deferred to M7 and built only if real friction
-shows. `serve` never fetches, builds, or updates anything.
+A dedicated deploy tool was deferred to M7. The composition test
+(`tests/composition.rs`) showed no friction that needs one:
+- Two copies of the SDK are refused by Cargo or the compiler, whatever their source.
+- `cargo deny` cannot allow a `file://` repository, which has no host. A plugin
+  from a local repository needs `--path`, or an address that git maps to it.
+- Cargo fetches no git repository with `--offline`, not even a local one.
+
+`serve` never fetches, builds, or updates anything.
 
 ## 10. Plugin, host, account, and storage identity
 

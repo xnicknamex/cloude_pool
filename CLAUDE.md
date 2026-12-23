@@ -148,6 +148,9 @@ M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issu
 - M7-4 (issue #45): one log line per event (`src/log.rs`), `/healthz`, the
   owner-only metrics page (`/admin/metrics`), `packaging/` with the systemd unit
   and the archives, and `docs/operating.md`.
+- M7-5 (issue #46): `tests/composition.rs` builds a deployment with two plugins
+  from outside the workspace (templates in `tests/composition/`); ignored, a
+  step of its own in CI.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.
