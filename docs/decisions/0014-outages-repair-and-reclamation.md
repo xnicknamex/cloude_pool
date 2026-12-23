@@ -163,3 +163,36 @@ exists before M8.
   recorded only by an account that answers.
 - **Known limit.** A copy with an open but blocked job gets no repair until
   that job ends. The owner's repair replaces it at once.
+
+## 6. Draining an account and declaring one lost (M6-5, `src/storage/pool/relocate.rs`, `src/mirrors/leaving.rs`, migration 0016)
+
+- **Explicit only.** Both are owner actions behind the session fence. An
+  outage of any length leads to neither (decision 1).
+- **Drain.** The preview counts what moves, what does not (deleted files,
+  excluded hosts, objects being deleted), and whether backups are stored
+  there. The start is refused unless every shard has another account that
+  holds no other index of its stripe, and all of them have room together. The
+  account is then `draining`: it is read, but gets no new data. A drain can be
+  paused, resumed, and ended (the account becomes active again). An emptied
+  account stays `draining`; removing accounts is not part of M6.
+- **Declared lost.** The preview lists the versions of live files that no
+  combination of the other accounts can give back; the confirmation is refused
+  if that list changed. The account is closed and not asked again, nothing on
+  it counts (`damage = 'lost'`), and its shards are stored again elsewhere.
+- **Move.** A third kind of owner-caused job, `move`, one per version and
+  host. Each shard is read from its account if possible, else from another
+  host or rebuilt. It is stored on the new account, read back whole, and
+  verified. One transaction then stores the new row and marks the old one as
+  retiring, so exactly one counts at every moment. The old object is deleted
+  after the reads that may use it. During the overlap a slot has two rows;
+  only a running move may plan the second (trigger in 0016).
+- **No destination.** The job stays blocked with the reason and is tried again
+  every 15 minutes. Two indexes of a stripe never share an account.
+- **Return.** A lost account can be taken back. What is still recorded there
+  can be read at once, since every read verifies, but counts as protection
+  only after a repair or the background verification has checked it. What was
+  replaced, deleted, or excluded meanwhile does not come back; its objects are
+  reclaimed (section 7).
+- **Consequences.** Moves may use the repair headroom. A host with a draining
+  or lost account is no surviving mirror for the removal of another one until
+  its copies have moved. Backups on the account are not moved.

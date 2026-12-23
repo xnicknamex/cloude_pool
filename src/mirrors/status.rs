@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use sqlx::SqliteConnection;
 
-use super::{JOB_COLUMNS, Job, JobRow, JobState, MirrorError, Mirrors};
+use super::{JOB_COLUMNS, Job, JobRow, JobState, MirrorError, Mirrors, count};
 use crate::hosts::{AccountId, HostId};
 use crate::metadata::{BEGIN_READ, in_transaction};
 use crate::namespace::{self, NamespacePath, NodeId};
@@ -250,8 +250,4 @@ async fn open_jobs_below(
     rows.into_iter()
         .map(|(host, open, blocked)| Ok((HostId::new(host), (count(open)?, count(blocked)?))))
         .collect()
-}
-
-fn count(n: i64) -> Result<u64, MirrorError> {
-    u64::try_from(n).map_err(|_| MirrorError::Corrupt(format!("count {n}")))
 }

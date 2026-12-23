@@ -29,6 +29,7 @@ mod dropped;
 mod mirror;
 mod pins;
 mod read;
+mod relocate;
 mod retire;
 mod rows;
 mod scrub;
@@ -69,6 +70,7 @@ use crate::storage::placement::{
 pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use dropped::StagedGuard;
 pub use mirror::{MirrorClaim, MirrorOutcome};
+pub use relocate::{DrainRoom, LEAVING_NAMED, LossImpact};
 pub(crate) use retire::min_complete_mirrors;
 pub use scrub::{SCRUB_DAYS, ScrubReport};
 pub use write::StagedWrite;
@@ -125,10 +127,25 @@ pub enum AccountUnavailable {
     LayoutUnsupported(u32),
     #[error("it could not be opened: {0}")]
     OpenFailed(String),
+    #[error("it was declared lost")]
+    DeclaredLost,
 }
 
 /// Longest a plugin may take to open one account.
 const OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Account `id`, unless it was removed or declared lost: those are not
+/// opened.
+async fn usable_account(registry: &Registry, id: AccountId) -> Result<Account, RegistryError> {
+    let account = registry.account(id).await?;
+    match account.lifecycle {
+        Lifecycle::Removed | Lifecycle::DeclaredLost => Err(RegistryError::InvalidTransition {
+            id,
+            from: account.lifecycle,
+        }),
+        _ => Ok(account),
+    }
+}
 
 /// Opens one account, with `settings` and `credentials` instead of its stored
 /// ones if given.
@@ -318,6 +335,13 @@ impl BackendSet {
         }
     }
 
+    /// Stops using an account declared lost. Waits for a change of it that
+    /// is under way, which may have begun before the declaration.
+    pub(crate) async fn close_lost(&self, account: AccountId) {
+        let _changing = self.changing.lock().await;
+        self.close(account, AccountUnavailable::DeclaredLost);
+    }
+
     /// The accounts that could not be opened, in id order.
     pub fn unavailable(&self) -> BTreeMap<AccountId, AccountUnavailable> {
         self.read().unavailable.clone()
@@ -354,7 +378,9 @@ impl BackendSet {
         let set = Self::new();
         for host in registry.hosts().await? {
             for account in registry.accounts(host.id).await? {
-                if account.lifecycle != Lifecycle::Removed {
+                if account.lifecycle == Lifecycle::DeclaredLost {
+                    set.close(account.id, AccountUnavailable::DeclaredLost);
+                } else if account.lifecycle != Lifecycle::Removed {
                     let opened = open_account(registry, &account, plugins, None, None).await?;
                     set.install(&account, plugins, opened);
                 }
@@ -401,13 +427,7 @@ impl BackendSet {
         if self.get(id).is_some() {
             return Ok(Ok(()));
         }
-        let account = registry.account(id).await?;
-        if account.lifecycle == Lifecycle::Removed {
-            return Err(RegistryError::InvalidTransition {
-                id,
-                from: account.lifecycle,
-            });
-        }
+        let account = usable_account(registry, id).await?;
         let opened = open_account(registry, &account, plugins, None, None).await?;
         let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
         self.install(&account, plugins, opened);
@@ -424,7 +444,7 @@ impl BackendSet {
         settings: &Settings,
     ) -> Result<(), ReconfigureError> {
         let _changing = self.changing.lock().await;
-        let account = registry.account(id).await?;
+        let account = usable_account(registry, id).await?;
         let opened = open_account(registry, &account, plugins, Some(settings), None)
             .await?
             .map_err(ReconfigureError::Refused)?;
@@ -446,15 +466,7 @@ impl BackendSet {
         secret: Secret,
     ) -> Result<(), ReconfigureError> {
         let _changing = self.changing.lock().await;
-        let account = registry.account(id).await?;
-        if account.lifecycle == Lifecycle::Removed {
-            return Err(ReconfigureError::Registry(
-                RegistryError::InvalidTransition {
-                    id,
-                    from: account.lifecycle,
-                },
-            ));
-        }
+        let account = usable_account(registry, id).await?;
         let trial = Arc::new(TrialCredential::new(secret));
         let handle = Arc::clone(&trial) as Arc<dyn CredentialStore>;
         let backend = open_account(registry, &account, plugins, None, Some(handle))

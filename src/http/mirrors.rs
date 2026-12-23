@@ -199,11 +199,14 @@ fn refused(error: MirrorError) -> Response {
             "The policy or the affected files changed since the preview. Preview it again."
                 .to_owned(),
         ),
-        MirrorError::TooFewMirrors { .. } | MirrorError::WrongState { .. } => {
-            (StatusCode::CONFLICT, format!("{error}."))
-        }
+        MirrorError::TooFewMirrors { .. }
+        | MirrorError::WrongState { .. }
+        | MirrorError::DrainBlocked(_)
+        | MirrorError::WrongLifecycle { .. } => (StatusCode::CONFLICT, format!("{error}.")),
         MirrorError::InvalidWorkers => (StatusCode::BAD_REQUEST, format!("{error}.")),
-        MirrorError::JobNotFound(_) => (StatusCode::NOT_FOUND, format!("{error}.")),
+        MirrorError::JobNotFound(_) | MirrorError::AccountNotFound(_) => {
+            (StatusCode::NOT_FOUND, format!("{error}."))
+        }
         _ => return internal_error("mirrors", &error),
     };
     message(status, "Not changed", &text)

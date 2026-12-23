@@ -1,5 +1,29 @@
 # Verification record
 
+## M6-5: draining accounts and declaring them lost (2026-12-23, Linux)
+
+Issue #37, ADR 0014 section 6; migration 0016. Local folders and synthetic
+data only.
+
+- **Gate:** 525 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass. After that run one redundant
+  line was removed and `tests/leaving.rs` extended to 13 tests, which pass; the
+  whole suite next ran together with M6-6.
+- **Issue gate (`tests/leaving.rs`):**
+  - *No distinct destination:* the start is refused; if the destination
+    disappears later, the job is blocked, the old shards stay, and it finishes
+    once there is room. No stripe ever has two indexes on one account.
+  - *Stops at any point:* a drain is cut off again and again after growing
+    delays, with a restart each time. At every stop one whole copy counts; at
+    the end there are no strays and the bytes are exact.
+  - *A lost account that returns* resurrects nothing: replaced shards and those
+    of deleted files count for nothing; the others only once verified.
+- **Mutants:** 24 written, 16 killed at first and one did not compile. Of the
+  seven survivors one showed a redundant line, now removed; the other six and
+  the rewritten one are killed by stronger tests. In all 23 of 23.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, a process kill
+  (stops are cancelled futures plus a reopened store), a large account.
+
 ## M6-4: background verification and repair of damage (2026-12-23, Linux)
 
 Issue #36, ADR 0014 section 5. Local folders and synthetic data only.

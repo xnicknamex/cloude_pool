@@ -1,6 +1,7 @@
 //! SQL for version content and shard rows. Every function runs inside a
 //! transaction the caller owns.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use sqlx::SqliteConnection;
@@ -560,6 +561,17 @@ pub(super) async fn record_check(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The accounts the owner declared lost.
+pub(super) async fn lost_accounts(
+    conn: &mut SqliteConnection,
+) -> Result<HashSet<AccountId>, PoolError> {
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE lifecycle = 'declared_lost'")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(ids.into_iter().map(AccountId::new).collect())
 }
 
 enum ShrinkTo {

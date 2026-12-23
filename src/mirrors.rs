@@ -17,12 +17,14 @@
 //! the owner only.
 
 mod actions;
+mod leaving;
 mod scrub;
 mod status;
 
 pub use actions::{
     Accepted, MirrorChange, MirrorPreview, PREVIEW_UNSAFE, PreviewToken, RepairPreview,
 };
+pub use leaving::{DrainPreview, Leaving, LossPreview};
 pub use status::{Below, HostBelow, TOTAL_ENTRIES, TOTAL_OBJECTS};
 
 use std::sync::Arc;
@@ -32,7 +34,7 @@ use futures_util::{StreamExt, stream};
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{Mutex, Notify};
 
-use crate::hosts::HostId;
+use crate::hosts::{AccountId, HostId, Lifecycle};
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 use crate::namespace::{self, FileVersionId, NamespaceError};
 use crate::storage::pool::{MirrorClaim, MirrorOutcome, Pool, PoolError, SCRUB_DAYS};
@@ -60,6 +62,16 @@ pub enum MirrorError {
     PreviewChanged,
     #[error("{versions} file versions would keep fewer than {floor} complete mirrors")]
     TooFewMirrors { versions: u64, floor: usize },
+    #[error("the account cannot be drained: {0}")]
+    DrainBlocked(String),
+    #[error("account {} does not exist", .0.get())]
+    AccountNotFound(AccountId),
+    #[error("account {} is {}; it cannot be {action}", account.get(), state.as_str())]
+    WrongLifecycle {
+        account: AccountId,
+        state: Lifecycle,
+        action: &'static str,
+    },
     #[error("mirror job {0} does not exist")]
     JobNotFound(i64),
     #[error("mirror job {id} is {state}; only {allowed} jobs can be {action}")]
@@ -130,6 +142,8 @@ pub enum JobKind {
     Repair,
     /// Delete the copy: the owner removed the host.
     Remove,
+    /// Move shards off accounts that are drained or declared lost.
+    Move,
 }
 
 impl JobKind {
@@ -138,6 +152,7 @@ impl JobKind {
             Self::Copy => "copy",
             Self::Repair => "repair",
             Self::Remove => "remove",
+            Self::Move => "move",
         }
     }
 
@@ -146,6 +161,7 @@ impl JobKind {
             "copy" => Self::Copy,
             "repair" => Self::Repair,
             "remove" => Self::Remove,
+            "move" => Self::Move,
             _ => return Err(MirrorError::Corrupt(format!("job kind {raw:?}"))),
         })
     }
@@ -342,6 +358,7 @@ impl Mirrors {
                     JobKind::Copy => pool.mirror(version, host, claim).await,
                     JobKind::Repair => pool.repair(version, host, claim).await,
                     JobKind::Remove => pool.retire(version, host, claim).await,
+                    JobKind::Move => pool.relocate(version, host, claim).await,
                 };
                 self.finish(&job, outcome, now_ms).await
             })
@@ -382,9 +399,11 @@ impl Mirrors {
             report.queued += queued;
             match last {
                 Some(last) => after = last,
-                None => return Ok(report),
+                None => break,
             }
         }
+        report.queued += self.queue_moves(now_ms).await?;
+        Ok(report)
     }
 
     async fn cancel_obsolete(&self, now_ms: i64) -> Result<u64, MirrorError> {
@@ -396,6 +415,12 @@ impl Mirrors {
                     "SELECT j.id, j.host_id, v.node_id, j.kind FROM mirror_jobs j \
                      JOIN file_versions v ON v.id = j.version_id \
                      WHERE j.state IN ('queued', 'blocked')",
+                )
+                .fetch_all(&mut *conn)
+                .await?;
+                let leaving: Vec<i64> = sqlx::query_scalar(
+                    "SELECT a.host_id FROM account_leaving l \
+                     JOIN accounts a ON a.id = l.account_id WHERE l.paused = 0",
                 )
                 .fetch_all(&mut *conn)
                 .await?;
@@ -411,10 +436,13 @@ impl Mirrors {
                         .contains(&HostId::new(host));
                     let reason = match (JobKind::parse(&kind)?, target) {
                         _ if deleted.is_some() => "the file was deleted",
-                        (JobKind::Copy | JobKind::Repair, false) => {
+                        (JobKind::Copy | JobKind::Repair | JobKind::Move, false) => {
                             "the host is no longer a target of the file"
                         }
                         (JobKind::Remove, true) => "the host is a target of the file again",
+                        (JobKind::Move, true) if !leaving.contains(&host) => {
+                            "no account of the host is being emptied"
+                        }
                         _ => continue,
                     };
                     set_state(conn, id, JobState::Cancelled, reason, None, now_ms).await?;
@@ -662,7 +690,7 @@ async fn queue_batch(
                  created_at_ms, updated_at_ms) \
                  SELECT ?1, ?2, 'queued', ?3, ?4, ?4 WHERE NOT EXISTS ( \
                      SELECT 1 FROM mirror_jobs WHERE version_id = ?1 AND host_id = ?2 \
-                     AND kind <> 'remove' AND state = 'cancelled' AND generation = ?3)",
+                     AND kind IN ('copy', 'repair') AND state = 'cancelled' AND generation = ?3)",
             )
             .bind(version)
             .bind(host.get())
@@ -675,6 +703,10 @@ async fn queue_batch(
         }
     }
     Ok((queued, Some(last)))
+}
+
+fn count(n: i64) -> Result<u64, MirrorError> {
+    u64::try_from(n).map_err(|_| MirrorError::Corrupt(format!("count {n}")))
 }
 
 async fn job_in(conn: &mut SqliteConnection, id: i64) -> Result<Job, MirrorError> {

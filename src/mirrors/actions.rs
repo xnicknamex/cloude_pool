@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
-use super::{JobKind, MirrorError, Mirrors, now_ms, set_state};
+use super::{JobKind, MirrorError, Mirrors, count, now_ms, set_state};
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
 use crate::namespace::{
@@ -503,10 +503,6 @@ async fn held_on(
     .fetch_one(&mut *conn)
     .await?;
     Ok((count(objects)?, count(bytes)?, 0))
-}
-
-fn count(n: i64) -> Result<u64, MirrorError> {
-    u64::try_from(n).map_err(|_| MirrorError::Corrupt(format!("count {n}")))
 }
 
 fn small(n: i64) -> Result<u8, MirrorError> {

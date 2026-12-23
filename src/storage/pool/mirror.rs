@@ -38,7 +38,7 @@ use crate::storage::format::{
 };
 use crate::storage::placement::{Blocked, StripeNeed, reserve_mirror_in};
 
-type Mac = [u8; TRAILER_LEN];
+pub(super) type Mac = [u8; TRAILER_LEN];
 
 /// Plaintext buffered between the read of the source and the encoder.
 const MIRROR_PIPE_BYTES: usize = 256 * 1024;
@@ -53,7 +53,8 @@ pub struct MirrorClaim {
     pub attempt: u32,
 }
 
-/// How a [`Pool::mirror`], [`Pool::repair`], or [`Pool::retire`] run ended.
+/// How a [`Pool::mirror`], [`Pool::repair`], [`Pool::retire`], or
+/// [`Pool::relocate`] run ended.
 /// Errors are local or metadata failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirrorOutcome {
@@ -85,10 +86,10 @@ enum Plan {
 }
 
 /// A verified shard object in staging.
-struct Produced {
-    index: ShardIndex,
-    path: PathBuf,
-    mac: Mac,
+pub(super) struct Produced {
+    pub(super) index: ShardIndex,
+    pub(super) path: PathBuf,
+    pub(super) mac: Mac,
 }
 
 /// What a check of one stored object found.
@@ -197,7 +198,10 @@ impl Pool {
         identity.map(|identity| self.keys_of(&identity)).transpose()
     }
 
-    fn keys_of(&self, identity: &VersionIdentity) -> Result<Arc<VersionKeys>, PoolError> {
+    pub(super) fn keys_of(
+        &self,
+        identity: &VersionIdentity,
+    ) -> Result<Arc<VersionKeys>, PoolError> {
         if identity.key_id() != self.keys.key_id {
             return Err(PoolError::KeyUnavailable(identity.key_id().get()));
         }
@@ -332,7 +336,7 @@ impl Pool {
 
     /// Downloads a shard object to `path`, verifies all of it, and returns
     /// its MAC. An object that fails is [`BackendError::Integrity`].
-    async fn fetch_verified(
+    pub(super) async fn fetch_verified(
         &self,
         keys: &Arc<VersionKeys>,
         shard: &ShardRow,
@@ -383,8 +387,12 @@ impl Pool {
                     return Ok(Plan::Stop(MirrorOutcome::Complete));
                 };
                 let mut held: BTreeMap<u64, Vec<(u8, AccountId)>> = BTreeMap::new();
+                let lost = rows::lost_accounts(conn).await?;
                 for row in rows::live_on_host(conn, version, host).await? {
                     if !row.counts() {
+                        if row.retiring && lost.contains(&row.shard.account) {
+                            continue;
+                        }
                         return Ok(Plan::Stop(MirrorOutcome::Blocked(
                             "the host holds shards of unknown state".into(),
                         )));
@@ -442,20 +450,15 @@ impl Pool {
                 {
                     for (index, account) in indexes.into_iter().zip(accounts) {
                         let index = ShardIndex::new(index);
-                        sqlx::query(
-                            "INSERT INTO shard_objects (version_id, host_id, stripe, \
-                             shard_index, account_id, object_name, object_len, state, attempt) \
-                             VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)",
+                        insert_attempt(
+                            conn,
+                            &identity,
+                            host,
+                            stripe,
+                            index,
+                            account,
+                            claim.attempt,
                         )
-                        .bind(version.get())
-                        .bind(host.get())
-                        .bind(to_i64(stripe)?)
-                        .bind(i64::from(index.get()))
-                        .bind(account.get())
-                        .bind(rows::object_name(&identity, stripe, index)?.as_str())
-                        .bind(to_i64(identity.object_len(stripe)?)?)
-                        .bind(i64::from(claim.attempt))
-                        .execute(&mut *conn)
                         .await?;
                         slots.entry(stripe).or_default().push((index, account));
                     }
@@ -568,7 +571,7 @@ impl Pool {
     /// Builds verified shard objects `indexes` of `stripe` in staging, in
     /// that order, never from `host`'s own copy of them. The inner error
     /// says why they cannot be built now.
-    async fn produce(
+    pub(super) async fn produce(
         &self,
         version: FileVersionId,
         host: HostId,
@@ -760,7 +763,9 @@ impl Pool {
     }
 
     /// Deletes the objects of `shards` on `host` and records the confirmed
-    /// ones as absent. Returns the shards that may still exist, and why.
+    /// ones as absent. Returns the shards that may still exist, and why;
+    /// those on an account declared lost are left as they are and not
+    /// returned, since waiting for them would never end.
     pub(super) async fn delete_shards(
         &self,
         version: FileVersionId,
@@ -770,6 +775,15 @@ impl Pool {
         if shards.is_empty() {
             return Ok(Vec::new());
         }
+        let lost = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| rows::lost_accounts(conn).await,
+        )
+        .await?;
+        let shards = shards
+            .into_iter()
+            .filter(|row| !lost.contains(&row.shard.account));
         let outcomes: Vec<(LiveShard, Result<(), BackendError>)> = stream::iter(shards)
             .map(|row| async move {
                 let outcome = match self.backends.get(row.shard.account) {
@@ -802,6 +816,33 @@ impl Pool {
     }
 }
 
+/// Plans one shard for the running job's `attempt`.
+pub(super) async fn insert_attempt(
+    conn: &mut SqliteConnection,
+    identity: &VersionIdentity,
+    host: HostId,
+    stripe: u64,
+    index: ShardIndex,
+    account: AccountId,
+    attempt: u32,
+) -> Result<(), PoolError> {
+    sqlx::query(
+        "INSERT INTO shard_objects (version_id, host_id, stripe, shard_index, account_id, \
+         object_name, object_len, state, attempt) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)",
+    )
+    .bind(to_i64(identity.version_id())?)
+    .bind(host.get())
+    .bind(to_i64(stripe)?)
+    .bind(i64::from(index.get()))
+    .bind(account.get())
+    .bind(rows::object_name(identity, stripe, index)?.as_str())
+    .bind(to_i64(identity.object_len(stripe)?)?)
+    .bind(i64::from(attempt))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether `mac` equals every recorded copy of its slot in the stripe.
 fn matches_record(recorded: &HashMap<u8, Vec<Mac>>, index: ShardIndex, mac: &Mac) -> bool {
     recorded
@@ -809,7 +850,7 @@ fn matches_record(recorded: &HashMap<u8, Vec<Mac>>, index: ShardIndex, mac: &Mac
         .is_none_or(|macs| macs.iter().all(|m| m == mac))
 }
 
-async fn remove_produced(produced: &[Produced]) {
+pub(super) async fn remove_produced(produced: &[Produced]) {
     let paths: Vec<PathBuf> = produced.iter().map(|p| p.path.clone()).collect();
     remove_staging(&paths).await;
 }
@@ -877,7 +918,7 @@ async fn host_is_complete(
 
 /// Records one stripe's uploads: stored shards become observed usage in the
 /// same transaction. Returns the outcome that stops the run, if one failed.
-async fn record_uploads(
+pub(super) async fn record_uploads(
     conn: &mut SqliteConnection,
     version: FileVersionId,
     attempt: u32,
@@ -1001,7 +1042,7 @@ fn failure(upload: &Upload, error: Option<&BackendError>) -> String {
     )
 }
 
-fn describe(blocked: &Blocked) -> String {
+pub(super) fn describe(blocked: &Blocked) -> String {
     match blocked {
         Blocked::TooFewEligibleAccounts { needed, eligible } => format!(
             "the host has {eligible} usable accounts; this file needs {needed} on distinct accounts"

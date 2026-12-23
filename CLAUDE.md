@@ -124,9 +124,12 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
 - M6-4 (issue #36): paced background verification of every shard, and repair
   jobs for the damage it finds (`src/storage/pool/scrub.rs`,
   `src/mirrors/scrub.rs`, migration 0015).
+- M6-5 (issue #37): draining an account and declaring one lost, both explicit,
+  through `move` jobs (`src/storage/pool/relocate.rs`,
+  `src/mirrors/leaving.rs`, migration 0016). No pages yet (M6-7).
 
-The Python prototype has been removed. Drain, garbage collection, and incidents (M6-5 to
-M6-7, issues #37 to #39) and real providers (M8) do not exist until listed
+The Python prototype has been removed. Garbage collection and incidents (M6-6 and
+M6-7, issues #38 and #39) and real providers (M8) do not exist until listed
 above. Do not report them as working.
 
 ## Checks

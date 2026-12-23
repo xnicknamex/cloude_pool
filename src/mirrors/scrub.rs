@@ -87,8 +87,8 @@ async fn queue_repairs(
            AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
                WHERE j.version_id = s.version_id AND j.host_id = s.host_id \
                  AND (j.state IN ('queued', 'running', 'blocked') \
-                   OR (j.kind <> 'remove' AND j.updated_at_ms > ?2) \
-                   OR (j.kind <> 'remove' AND j.state = 'cancelled' \
+                   OR (j.kind IN ('copy', 'repair') AND j.updated_at_ms > ?2) \
+                   OR (j.kind IN ('copy', 'repair') AND j.state = 'cancelled' \
                      AND j.generation = (SELECT generation FROM mirror_settings)))) \
          LIMIT ?3",
     )

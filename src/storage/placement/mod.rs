@@ -22,7 +22,9 @@
 mod ledger;
 
 pub use ledger::{CapacityLedger, PlacementError, Reservation};
-pub(crate) use ledger::{HostRoom, ReserveRequest, host_room, reserve_in, reserve_mirror_in};
+pub(crate) use ledger::{
+    HostRoom, ReserveRequest, host_room, plan_missing_in, reserve_in, reserve_mirror_in,
+};
 
 use crate::hosts::{AccountId, HostId, Lifecycle, Limit, Usage};
 use crate::storage::format::{FormatError, Profile, VersionIdentity};

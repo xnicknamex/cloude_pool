@@ -94,6 +94,8 @@ cloude_pool/
     secrets.rs                   # EXISTS (M6-3): encrypted provider credentials and their per-account handles (ADR 0014)
     storage/pool/scrub.rs        # EXISTS (M6-4): paced verification of stored shards (ADR 0014)
     mirrors/scrub.rs             # EXISTS (M6-4): repair jobs for damage it found
+    storage/pool/relocate.rs     # EXISTS (M6-5): moves shards off draining and lost accounts (ADR 0014)
+    mirrors/leaving.rs           # EXISTS (M6-5): drain and declare-lost actions, previews
     mirrors.rs                   # EXISTS (M5-2): mirror jobs, reconciler, bounded worker (ADR 0013); mirrors/actions.rs (M5-3): previewed policy changes, repair; mirrors/status.rs (M5-4): jobs of a file, bounded folder totals
     health/                      # separate account conditions and retry decisions
     http/                        # EXISTS (M2-2, M2-3); mirrors.rs (M5-4): policy, preview, repair, and job pages
