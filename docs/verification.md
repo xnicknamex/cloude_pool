@@ -1,5 +1,30 @@
 # Verification record
 
+## M7-1: scenario matrix and a mixed run (2026-12-23, Linux and Windows)
+
+Issue #42. `docs/failure-handling.md` section 7 now names the test for each row.
+
+- **Gate (Linux):** 552 passed, 0 failed, 34 ignored; fmt, clippy (workspace and
+  SDK alone, `-D warnings`), and `cargo deny` pass. **Windows, natively:** the new
+  and changed files (`soak`, `scenarios`, `reclaim`, `backup`) pass; the rest was
+  not run again there.
+- **Mixed run (`tests/soak.rs`):** hosts of 6, 8, and 13 accounts; many kinds and
+  outcomes of steps drawn from a seed, jobs stopped midway, changes beside running
+  jobs. At the end each mirror alone serves every file and nothing is left over.
+  Seeds 1 to 24 (two failed: the defect below, and a wrong check in the test) and,
+  with both corrected, 15, 21, and 25 to 70 with 300 steps, and seeds 101 to
+  105 with 2,500 steps. All pass now. The normal suite runs seed 1 with 250 steps.
+- **Found by it, fixed:** a copy that was killed midway and whose host was then
+  excluded left its planned shards, their objects, and their reserved space
+  behind for as long as the file existed. ADR 0014 listed this as a limit; the
+  space on the account was never given back. Reclaiming now deletes them
+  (`tests/reclaim.rs`; the test fails without the change).
+- **New tests for rows without one:** staging that takes nothing, three accounts
+  of one host out, a rename or delete during a repair, the mirror policy after
+  a restore.
+- **Not covered here:** a really full disk (M7-3; here the staging folder is
+  missing), and real providers.
+
 ## M6: Windows, rclone mounts, and audit (2026-12-23)
 
 - **Native Windows 11, from the WSL checkout** (`cargo test --locked

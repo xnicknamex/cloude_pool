@@ -46,7 +46,8 @@ pub const GRACE_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
 pub struct ReclaimReport {
     /// Nothing was done: the owner has not allowed it since a restore.
     pub held: bool,
-    /// Objects of deleted files and of unfinished deletes now gone.
+    /// Objects of deleted files, of unfinished deletes, and of stopped
+    /// uploads now gone.
     pub deleted: u64,
     /// Objects that could not be deleted now; they stay queued.
     pub pending: u64,
@@ -128,6 +129,15 @@ impl Pool {
                            AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
                                WHERE j.version_id = s.version_id AND j.host_id = s.host_id \
                                  AND j.state IN ('queued', 'running', 'blocked')) \
+                         UNION \
+                         SELECT s.version_id, s.host_id FROM shard_objects s \
+                         JOIN file_versions v ON v.id = s.version_id \
+                         WHERE s.state = 'planned' AND s.retiring = 0 AND v.state = 'committed' \
+                           AND s.account_id NOT IN (SELECT value FROM json_each(?2)) \
+                           AND (s.version_id, s.host_id) > (?3, ?4) \
+                           AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
+                               WHERE j.version_id = s.version_id AND j.host_id = s.host_id \
+                                 AND j.state IN ('queued', 'running', 'blocked')) \
                          ORDER BY 1, 2 LIMIT ?5",
                     )
                     .bind(before)
@@ -187,7 +197,9 @@ impl Pool {
                     if due.is_some() && !row.retiring {
                         mark_retiring(conn, version, host, &row).await?;
                     }
-                    if (due.is_some() || row.retiring) && self.backends.readable(row.shard.account)
+                    // An upload that was stopped, and that no job goes on
+                    // with, never counted.
+                    if (due.is_some() || !row.counts()) && self.backends.readable(row.shard.account)
                     {
                         out.push(row);
                     }

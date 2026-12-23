@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use cloude_pool::hosts::{
 };
 use cloude_pool::keys::{KEYFILE_NAME, KeyError, Keyring, RecoveryKey};
 use cloude_pool::metadata::MetadataStore;
-use cloude_pool::namespace::{CommitPrecondition, Namespace};
+use cloude_pool::namespace::{Actor, CommitPrecondition, MirrorChoice, Namespace};
 use cloude_pool::state::StateLock;
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolKeys, PoolOptions};
@@ -278,6 +278,16 @@ async fn assert_restored(store: &MetadataStore, files: &[(&str, Vec<u8>)]) {
             .unwrap();
         assert!(out == *bytes, "{path} differs after restore");
     }
+}
+
+/// The choices and targets of the root and of a folder with its own.
+async fn policy_of(ns: &Namespace) -> Vec<(BTreeMap<HostId, MirrorChoice>, BTreeSet<HostId>)> {
+    let mut out = Vec::new();
+    for path in ["/", "/docs"] {
+        let choices = ns.mirror_choices(&p(path)).await.unwrap();
+        out.push((choices, ns.write_targets(&p(path)).await.unwrap()));
+    }
+    out
 }
 
 async fn checkpoint_states(w: &World) -> Vec<(i64, String)> {
@@ -620,6 +630,18 @@ async fn a_local_backup_restores_the_tree_keys_and_content() {
     let mut w = World::new().await;
     w.open(256).await;
     let files = w.populate().await;
+    let second = HostId::new(w.content_host.get() + 1);
+    w.pool
+        .ns
+        .set_mirror_choice(
+            &p("/docs"),
+            second,
+            Some(MirrorChoice::Exclude),
+            &Actor::system(),
+        )
+        .await
+        .unwrap();
+    let policy = policy_of(&w.pool.ns).await;
     w.configure(true, &[]).await;
     let report = w.backups().backup_now().await.unwrap();
     assert_eq!(report.seq, 1);
@@ -638,6 +660,9 @@ async fn a_local_backup_restores_the_tree_keys_and_content() {
     assert_eq!((restored.checkpoint, restored.highest_seen), (1, 1));
     assert!(restored.skipped.is_empty());
     assert_restored(&store, &files).await;
+    let restored_policy = policy_of(&Namespace::new(&store)).await;
+    assert_eq!(restored_policy, policy, "the mirror policy too");
+    assert_eq!((policy[0].1.len(), policy[1].1.len()), (2, 1));
     // The restored database records the restore and the checkpoint.
     let pool = raw_pool(&_dir.path().join("metadata.sqlite3")).await;
     let row: (i64, i64) = sqlx::query_as("SELECT checkpoint_seq, highest_seen_seq FROM restores")

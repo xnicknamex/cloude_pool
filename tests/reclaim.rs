@@ -370,3 +370,56 @@ async fn unfinished_deletes_are_completed_and_live_shards_stay() {
     assert!(refused.is_err());
     raw.close().await;
 }
+
+/// A copy stopped by a crash whose job never runs again, because the host is
+/// no target any more, leaves neither objects nor reserved space behind.
+#[tokio::test]
+async fn an_upload_no_job_goes_on_with_is_cleaned_up() {
+    let mut w = World::new().await;
+    let a = w.host("a", 5).await;
+    let b = w.host("b", 5).await;
+    w.choose("/", a, Some(MirrorChoice::Include)).await;
+    w.open().await;
+    let bytes = data(4_000_000, 1);
+    w.put("/f", &bytes).await;
+    w.choose("/", b, Some(MirrorChoice::Include)).await;
+    for account in w.accounts(b) {
+        w.faults[account].set_latency(Duration::from_millis(100));
+    }
+    let started = async {
+        while w.objects_on(b) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = started => {}
+        report = w.mirrors().step(now()) => panic!("still running: {report:?}"),
+    }
+    w.restart().await;
+    let planned = "SELECT COUNT(*) FROM shard_objects WHERE state = 'planned'";
+    let reserved = "SELECT COUNT(*) FROM capacity_reservations";
+    assert!(w.sql_i64(planned).await > 0 && w.sql_i64(reserved).await > 0);
+    // Its job is still to come, and does this itself.
+    assert_eq!(reclaim(&w, now()).await.deleted, 0);
+
+    w.choose("/", b, None).await;
+    assert_eq!(w.mirrors().step(now()).await.unwrap().obsolete, 1);
+    let out = w.accounts(b)[0];
+    w.faults[&out].set(Condition::Unavailable, None);
+    reclaim(&w, now()).await;
+    let elsewhere = format!("{planned} AND account_id <> {}", out.get());
+    assert_eq!(w.sql_i64(&elsewhere).await, 0);
+    w.faults[&out].clear(Condition::Unavailable);
+    // Each step goes on after the last copy, then starts over.
+    reclaim(&w, now()).await;
+    reclaim(&w, now()).await;
+    let left = (w.sql_i64(planned).await, w.sql_i64(reserved).await);
+    assert_eq!(left, (0, 0));
+    let stored = format!(
+        "SELECT COUNT(*) FROM shard_objects WHERE host_id = {} AND state = 'stored'",
+        b.get()
+    );
+    assert_eq!(w.objects_on(b) as i64, w.sql_i64(&stored).await);
+    assert_eq!(w.read("/f").await, bytes);
+}
