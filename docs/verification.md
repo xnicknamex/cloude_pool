@@ -1,5 +1,25 @@
 # Verification record
 
+## M7-2: process kills and recovery (2026-12-23, Linux and Windows)
+
+Issue #43. Tests only; no server code changed.
+
+- **Kills (`tests/job_crash.rs`):** a child process aborts right before and right
+  after its Nth provider call, for every N until the work ends by itself: a write
+  with its commit (12 calls), backfill (10), repair (18), move (8), removal (24),
+  reclaim (13). Right after each kill the file reads back exactly, the copies
+  that must survive are whole, and every shard that counts exists. Then the work
+  finishes with no stray object, planned shard, or reserved space.
+- **Restore without a plugin (`tests/availability.rs`):** into an empty state
+  directory, by a build that lacks the plugin of five accounts. They are
+  unavailable with a reason; three rounds of jobs, verification, and reclaiming
+  delete, repair, and mark nothing. With the plugin back everything reads.
+- **Mutants:** 4 of 4 killed, one only after the check that counted shards exist
+  was added.
+- **Windows, natively:** both files pass.
+- **Limit:** the processes are killed, not the machine. What a power cut does to
+  data the system had not yet written is up to SQLite's and localdisk's syncs.
+
 ## M7-1: scenario matrix and a mixed run (2026-12-23, Linux and Windows)
 
 Issue #42. `docs/failure-handling.md` section 7 now names the test for each row.

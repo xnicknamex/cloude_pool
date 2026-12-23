@@ -8,16 +8,20 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use cloude_pool::backup::{BackupOptions, Backups, Destination};
+use cloude_pool::backup::{BackupOptions, Backups, Destination, open_local_backup_dir, restore};
+use cloude_pool::config::{Config, ReadConnections};
 use cloude_pool::hosts::{
     AccountBackend, AccountId, Condition, FaultyBackend, HostId, LOCALDISK, Limit, LocalDisk,
     LocalDiskConfig, PluginConfig, Registry, RegistryError,
 };
-use cloude_pool::keys::Keyring;
+use cloude_pool::keys::{Keyring, RecoveryKey};
 use cloude_pool::metadata::MetadataStore;
-use cloude_pool::namespace::{CommitPrecondition, FileVersionId};
+use cloude_pool::mirrors::Mirrors;
+use cloude_pool::namespace::{Actor, CommitPrecondition, FileVersionId, MirrorChoice};
 use cloude_pool::plugins::{AccountConfig, PluginSet, Settings};
+use cloude_pool::state::StateLock;
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{
     AccountUnavailable, BackendSet, CleanupReport, Pool, PoolError, PoolOptions,
@@ -49,18 +53,20 @@ fn folder_disabled() -> PluginSet {
 struct Site {
     state: tempfile::TempDir,
     roots: tempfile::TempDir,
+    recovery: RecoveryKey,
 }
 
 impl Site {
     async fn new() -> Self {
-        let site = Self {
-            state: tempfile::tempdir().unwrap(),
-            roots: tempfile::tempdir().unwrap(),
-        };
-        let (store, _) = open_at(site.state.path()).await;
-        Keyring::new(&store).initialize().await.unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (store, _) = open_at(state.path()).await;
+        let (_, recovery) = Keyring::new(&store).initialize().await.unwrap();
         store.close().await;
-        site
+        Self {
+            state,
+            roots: tempfile::tempdir().unwrap(),
+            recovery,
+        }
     }
 
     fn root(&self, name: &str) -> PathBuf {
@@ -881,4 +887,99 @@ async fn a_backup_to_an_unavailable_account_names_the_reason() {
     );
     drop(backups);
     store.close().await;
+}
+
+/// Restored into an empty directory by a build without a plugin its accounts
+/// need: the restore succeeds, those accounts have a reason and are not lost,
+/// nothing is stored again or deleted for them, and with the plugin back
+/// everything is there.
+#[tokio::test]
+async fn a_restore_without_a_plugin_loses_nothing() {
+    let site = Site::new().await;
+    let (store, ns) = open_at(site.state.path()).await;
+    let disks = host(&store, "disks").await;
+    let folders = host(&store, "folders").await;
+    let mut folder_ids = BTreeSet::new();
+    for i in 0..5 {
+        site.add_disk(&store, disks, &format!("d{i}")).await;
+        folder_ids.insert(site.add_folder(&store, folders, &format!("f{i}")).await);
+    }
+    let pool = Arc::new(open_pool(&store, &with_folder()).await);
+    let (both, one) = (data(LEN, 1), data(LEN, 2));
+    put(&pool, "/both", &[disks, folders], &both).await;
+    ns.create_dir(&p("/only")).await.unwrap();
+    ns.set_mirror_choice(
+        &p("/only"),
+        disks,
+        Some(MirrorChoice::Exclude),
+        &Actor::system(),
+    )
+    .await
+    .unwrap();
+    put(&pool, "/only/folders", &[folders], &one).await;
+    let keys = Keyring::new(&store).load().await.unwrap();
+    let set = open_set(&store, &with_folder()).await;
+    let (backups, _) = Backups::open(&store, keys, set, BackupOptions::default())
+        .await
+        .unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    backups.set_local_dir(Some(kept.path())).await.unwrap();
+    backups.backup_now().await.unwrap();
+    drop((pool, backups));
+    store.close().await;
+    let objects = || -> usize {
+        (0..5)
+            .flat_map(|i| [format!("d{i}/objects"), format!("f{i}/objects")])
+            .map(|dir| std::fs::read_dir(site.root(&dir)).unwrap().count())
+            .sum()
+    };
+    let before = objects();
+
+    let new = tempfile::tempdir().unwrap();
+    let lock = StateLock::acquire(&Config::new(new.path()).unwrap()).unwrap();
+    let source = open_local_backup_dir(kept.path()).await.unwrap();
+    let (store, _) = restore(lock, ReadConnections::default(), &site.recovery, &[source])
+        .await
+        .unwrap();
+    let pool = Arc::new(open_pool(&store, &without_folder()).await);
+    let out = pool.backends().unavailable();
+    assert_eq!(out.keys().copied().collect::<BTreeSet<_>>(), folder_ids);
+    for reason in out.values() {
+        assert!(
+            matches!(reason, AccountUnavailable::PluginMissing(_)),
+            "{reason}"
+        );
+    }
+    assert!(read(&pool, "/both", LEN).await.unwrap() == both);
+    let missing = read(&pool, "/only/folders", LEN).await.unwrap_err();
+    assert!(
+        matches!(missing, PoolError::NotEnoughShards { found: 0, .. }),
+        "{missing}"
+    );
+    let mirrors = Mirrors::open(&store, Arc::clone(&pool)).await.unwrap();
+    let day = 24 * 3600 * 1000;
+    let soon = 1_900_000_000_000;
+    for i in 0..3 {
+        assert!(mirrors.step(soon + i * day).await.unwrap().is_empty());
+        mirrors.scrub(soon + i * day).await.unwrap();
+        assert!(mirrors.reclaim(soon + i * day).await.unwrap().held);
+    }
+    assert_eq!(objects(), before);
+    let raw = raw_pool(&metadata_path(new.path())).await;
+    let damaged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM shard_objects WHERE damage IS NOT NULL OR state <> 'stored'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    raw.close().await;
+    assert_eq!(damaged, 0, "out of reach is neither lost nor damaged");
+    drop((mirrors, pool));
+    store.close().await;
+
+    let (store, _) = open_at(new.path()).await;
+    let pool = open_pool(&store, &with_folder()).await;
+    assert!(pool.backends().unavailable().is_empty());
+    assert!(read(&pool, "/both", LEN).await.unwrap() == both);
+    assert!(read(&pool, "/only/folders", LEN).await.unwrap() == one);
 }

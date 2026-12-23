@@ -186,10 +186,10 @@ service. Do not promise a keepalive read prevents provider inactivity deletion.
 | Two removal jobs race | Retirement reservations prevent deletion of all safe mirrors | `mirror_actions`: of_two_competing_removals_only_one_is_accepted |
 | Host removed from one directory then returns | Exclusion persists; cleanup resumes; no new backfill | `mirror_actions`: cleanup_on_an_offline_account_stays_pending_until_it_returns, removing_a_host_deletes_its_copies_and_nothing_brings_them_back |
 | Rename/delete during repair | Generation/tombstone checks fence stale effects | `scenarios`: a_rename_or_delete_during_a_repair_leaves_nothing_stale |
-| Process killed at each copy/commit/delete boundary | Resumable job; old source remains until safe retirement | `pool_crash` (writes), `delete_failures`; the other jobs come with M7-2 |
+| Process killed at each copy/commit/delete boundary | Resumable job; old source remains until safe retirement | `job_crash` (all: a kill at every provider call of each job); `pool_crash`; `delete_failures` |
 | Restore while old token was revoked | Old auth does not return; data and mirror policy recover | `auth`: a_restored_database_revokes_every_session_and_device; `backup`: a_local_backup_restores_the_tree_keys_and_content |
 | Plugin removed from the build, then restored | Rows unchanged; reason shown; reads from other hosts; no placement or repair; same accounts reopen later | `availability`: every_account_opens_on_its_own_or_has_a_reason, unavailable_accounts_get_no_data_and_their_files_are_not_missing |
-| Restore into a binary lacking a referenced plugin | Restore succeeds; affected accounts unavailable with reason, not lost | comes with M7-2 |
+| Restore into a binary lacking a referenced plugin | Restore succeeds; affected accounts unavailable with reason, not lost | `availability`: a_restore_without_a_plugin_loses_nothing |
 | Staging disk full or stalled read | Admission/backpressure; bounded resources; previous version safe | `scenarios`: a_staging_disk_that_takes_nothing_keeps_the_previous_version; `dav`: on_the_wire_an_upload_that_stops_sending_times_out, concurrent_uploads_and_copies_are_bounded |
 
 "Shown by" names a file in `tests/` and tests in it. `tests/soak.rs` mixes most
