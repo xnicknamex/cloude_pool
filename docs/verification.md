@@ -1,5 +1,73 @@
 # Verification record
 
+## M7-3: load and scale (2026-12-23, Linux and Windows)
+
+Issue #44. Migration 0019 (an index), schema version 19.
+Machine: Intel Core Ultra 7 155H, 11 threads and 15 GB for WSL2, local SSD,
+release build, localdisk accounts. **Local folders have no network latency; the
+throughput figures say nothing about a real provider.**
+
+**Scale** (`cargo test --locked --release --test scale -- --ignored --nocapture`):
+100,000 files, 1 TB, 974,895 shards, simulated by metadata (255 MB) on hosts of 5, 8,
+and 13 accounts. "Others" is the longest another small change waited.
+
+| Operation | Before: time / others | Now: time / others |
+|---|---|---|
+| Worker pass with nothing to do | 10.0 s / 60 ms | 1.1 s / 6 ms |
+| Preview: remove a host from 10,000 files | 30 s | 0.2 s |
+| Confirm it | made other changes fail | 0.3 s / 0.3 s |
+| Preview: remove a host from every file | 23.8 s | 1.7 s |
+| Confirm it | 28.6 s / 28.6 s | 3.4 s / 3.4 s |
+| Take it back | 7.3 s / 7.3 s | 0.7 s / 0.7 s |
+| Pass that cancels those jobs | 22 s / 12.2 s | 3.4 s / 50 ms |
+| Preview of a drain, starting it | 5.9 s, 5.8 s / 5.8 s | 0.3 s, 0.3 s / 0.3 s |
+| Pass that queues its moves | made other changes fail | 3.9 s / 72 ms |
+| Preview of a loss, declaring it | not reached | 0.4 s, 0.7 s / 0.7 s |
+
+Also: restart 0.2 s, folder page of 100 files 36 ms, placement of a 100 GB file
+38 ms, deleting a folder of 10,000 files 61 ms.
+- **Targets set for this slice:** the write lock held for at most about 2 s, an idle
+  pass under 1 s, previews far below the browser's 30 s. **Two are missed
+  slightly:** confirming a removal for every file at once (3.4 s) and the idle pass
+  (1.1 s, only reads). Both stay as `shortcut:` comments.
+
+**Load** (`cargo test --locked --release --test load -- --ignored --nocapture
+--test-threads 1`), peak memory of the process and of the staging folder:
+
+| Work | Speed | Memory | Staging |
+|---|---|---|---|
+| Write 3 GB, one host | 225 MB/s | 41 MB | 167 MB |
+| Read it | 742 MB/s | 198 MB | 0 |
+| Write 1 GB, three hosts | 113 MB/s | 194 MB | 167 MB |
+| Write 8 files of 100 MB at once, three hosts | 71 MB/s | 203 MB | 1,333 MB |
+| 16 readers at once | 908 MB/s | 255 MB | 0 |
+| 2,000 small files, 8 at once, three hosts | 45 files/s | 213 MB | under 1 MB |
+| 200 MB with one account 500 ms late: write, read | 59, 153 MB/s | 227 MB | 167 MB |
+
+- 64 KiB from a random place: median 1.4 ms, 99 of 100 within 2.8 ms.
+- Staging is about 167 MB per running upload, whatever its size.
+- `serve` on a new pool listens after 17 to 51 ms and stops 5 ms after SIGTERM when
+  idle. With open connections it waits at most 10 s (`drain_timeout`).
+- **Full disk** (Linux, a 200 MB tmpfs as state directory): an upload that cannot
+  be staged is refused and leaves nothing, a change without room for the metadata
+  is refused, committed files stay readable, and with room again writes work.
+
+**Found and fixed:**
+- A read waited for a late account in every 1 MiB window, although spare shards
+  were elsewhere. Reading 200 MB did not end within the 40 s left to it; now 1.3 s.
+- A disk that ran full while staging was answered 500 instead of 507.
+
+**Checks:** Linux 562 tests pass (one, new in this slice, was wrong in the gate run
+and passes since it was corrected; the whole gate ran before that), fmt, clippy, SDK
+clippy, deny. Mixed run: 36 new seeds (200 to 235, 300 steps) pass, the last 12 with
+the final code. **Windows, natively:** the library
+tests and the 11 affected files (`pool`, `dav`, `mirror_*`, `leaving`, `scrub`, `soak`,
+`job_crash`, `migration_0008`, `persistence`) pass; the rest was not run again there.
+**Planted faults:** 15. 12 are caught, four of them only after new tests, one after
+its test was sharpened. Three change nothing that can be seen, because a second
+check decides.
+**Not covered:** a full disk on Windows, provider latency (M8).
+
 ## M7-2: process kills and recovery (2026-12-23, Linux and Windows)
 
 Issue #43. Tests only; no server code changed.

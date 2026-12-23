@@ -141,8 +141,14 @@ default 3+2 geometry, before its first byte, and did not overlap stripes.
   first window, so downloads overlap sending.
 
 **Open points:**
-- The values are defaults, not tuning: no throughput or latency was
-  measured, and the localdisk backend has no network latency.
+- The values are defaults, not tuning. Measured in M7-3 on local folders
+  (`docs/verification.md`). Windows are fetched one after the other, so with
+  accounts that all need a time T per request a read gets at most 1 MiB per T.
+  To be tuned with real providers in M8.
+- Since M7-3 a source that takes 200 ms or more, and four times as long as the
+  fastest one of its window, is replaced after that window while a copy on
+  another account is left: a read waits for a late account about once, not once
+  per window. A read of a single window gains nothing.
 - The number of reads running at once is not bounded here. The WebDAV
   handler bounds concurrent GET bodies (section 3).
 - Fetching the next window still waits for the current window's decode;

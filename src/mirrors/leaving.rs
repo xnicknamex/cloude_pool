@@ -270,64 +270,90 @@ impl Mirrors {
     /// leaving account of a host it targets, in bounded batches. Not after
     /// the owner cancelled one since the leaving began or was resumed.
     pub(super) async fn queue_moves(&self, now_ms: i64) -> Result<u64, MirrorError> {
-        let mut queued = 0;
-        let mut after = (0i64, 0i64);
-        loop {
-            let (n, last) = in_transaction(
+        let (lost, moves) = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let lost: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM account_leaving WHERE reason = 'loss')",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                Ok::<_, MirrorError>((lost, moves_to_queue(conn).await?))
+            },
+        )
+        .await?;
+        if lost {
+            in_transaction(
                 &self.writer,
                 BEGIN_WRITE,
-                async |conn: &mut SqliteConnection| {
-                    mark_lost(conn).await?;
-                    queue_move_batch(conn, after, now_ms).await
-                },
+                async |conn: &mut SqliteConnection| mark_lost(conn).await,
             )
             .await?;
-            queued += n;
-            match last {
-                Some(last) => after = last,
-                None => return Ok(queued),
-            }
         }
+        let mut queued = 0;
+        for batch in moves.chunks(SCAN_BATCH as usize) {
+            queued += in_transaction(
+                &self.writer,
+                BEGIN_WRITE,
+                async |conn: &mut SqliteConnection| queue_move_batch(conn, batch, now_ms).await,
+            )
+            .await?;
+        }
+        Ok(queued)
     }
 }
 
-async fn queue_move_batch(
-    conn: &mut SqliteConnection,
-    after: (i64, i64),
-    now_ms: i64,
-) -> Result<(u64, Option<(i64, i64)>), MirrorError> {
+/// Versions with shards on a leaving account that have no job yet, and that
+/// host, where the file still wants it.
+async fn moves_to_queue(conn: &mut SqliteConnection) -> Result<Vec<(i64, i64)>, MirrorError> {
     let found: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT DISTINCT s.version_id, s.host_id, v.node_id \
          FROM account_leaving l CROSS JOIN shard_objects s ON s.account_id = l.account_id \
          JOIN file_versions v ON v.id = s.version_id JOIN nodes n ON n.id = v.node_id \
          WHERE l.paused = 0 AND s.state = 'stored' AND s.retiring = 0 \
            AND v.state = 'committed' AND n.deleted_at_ms IS NULL \
-           AND (s.version_id, s.host_id) > (?1, ?2) \
            AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
                WHERE j.version_id = s.version_id AND j.host_id = s.host_id \
                  AND (j.state IN ('queued', 'running', 'blocked') \
                    OR (j.kind = 'move' AND j.state = 'cancelled' \
                      AND j.updated_at_ms > l.since_ms))) \
-         ORDER BY s.version_id, s.host_id LIMIT ?3",
+         ORDER BY s.version_id, s.host_id",
     )
-    .bind(after.0)
-    .bind(after.1)
-    .bind(SCAN_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    let last = found.last().map(|&(version, host, _)| (version, host));
+    let targets = namespace::Targets::default()
+        .of(conn, found.iter().map(|f| f.2))
+        .await?;
+    Ok(found
+        .into_iter()
+        .filter(|(_, host, node)| {
+            targets
+                .get(node)
+                .is_some_and(|t| t.contains(&HostId::new(*host)))
+        })
+        .map(|(version, host, _)| (version, host))
+        .collect())
+}
+
+/// Queues `moves`, unless the drain was paused or the owner cancelled one
+/// since they were read. What else changed stops the job when it runs.
+async fn queue_move_batch(
+    conn: &mut SqliteConnection,
+    moves: &[(i64, i64)],
+    now_ms: i64,
+) -> Result<u64, MirrorError> {
     let mut queued = 0;
-    for (version, host, node) in found {
-        if !namespace::effective_targets(conn, node)
-            .await?
-            .contains(&HostId::new(host))
-        {
-            continue;
-        }
+    for (version, host) in moves {
         queued += sqlx::query(
             "INSERT OR IGNORE INTO mirror_jobs (version_id, host_id, kind, state, generation, \
              created_at_ms, updated_at_ms) \
-             SELECT ?1, ?2, 'move', 'queued', generation, ?3, ?3 FROM mirror_settings",
+             SELECT ?1, ?2, 'move', 'queued', generation, ?3, ?3 FROM mirror_settings \
+             WHERE EXISTS (SELECT 1 FROM account_leaving l JOIN accounts a ON a.id = l.account_id \
+                 WHERE a.host_id = ?2 AND l.paused = 0 AND NOT EXISTS ( \
+                     SELECT 1 FROM mirror_jobs j WHERE j.version_id = ?1 AND j.host_id = ?2 \
+                       AND j.kind = 'move' AND j.state = 'cancelled' \
+                       AND j.updated_at_ms > l.since_ms))",
         )
         .bind(version)
         .bind(host)
@@ -336,7 +362,7 @@ async fn queue_move_batch(
         .await?
         .rows_affected();
     }
-    Ok((queued, last))
+    Ok(queued)
 }
 
 /// Nothing on a lost account counts, whatever was stored there since: a

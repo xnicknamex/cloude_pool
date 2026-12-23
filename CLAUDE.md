@@ -111,8 +111,8 @@ ADR 0013):
   (`src/http/mirrors.rs`, `src/mirrors/status.rs`). A new host is no mirror
   target, and stores nothing, until the owner confirms the offer on its page.
 
-M6 is implemented on branch `m6-outages`, not merged (ADR 0014; owner decisions
-in issue #32; gate #27 is open, and the owner's to accept):
+M6 is complete and merged (PR #40, 2026-12-23; gate #27 accepted by the owner;
+ADR 0014; owner decisions in issue #32):
 - M6-1 (issue #33): account health with deadlines, backoff, and a whole-host
   breaker around every opened backend (`src/hosts/health.rs`, migration 0013).
 - M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
@@ -134,6 +134,17 @@ in issue #32; gate #27 is open, and the owner's to accept):
   hours that change nothing, the audit log, and the pages for health, audit,
   settings, draining, and loss (`src/mirrors/incidents.rs`, `src/audit.rs`,
   `src/http/upkeep.rs`, migration 0018).
+
+M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issue
+#41; gate #28 is open, and the owner's to accept):
+- M7-1 (issue #42): the scenario matrix names its tests
+  (`docs/failure-handling.md` section 7), and a seeded mixed run
+  (`tests/soak.rs`).
+- M7-2 (issue #43): kills at every provider call of every job
+  (`tests/job_crash.rs`).
+- M7-3 (issue #44): whole-pool work asks per batch, not per file (migration
+  0019); reads replace a late account; the measurements `tests/scale.rs`
+  (100,000 files) and `tests/load.rs`, ignored, release builds only.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.

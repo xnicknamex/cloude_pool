@@ -119,7 +119,7 @@ cloude_pool/
     probe/                       # FUTURE M8: owned, bounded runs on backend trait, against any compiled plugin
   templates/                     # EXISTS (issue #4): askama page templates, compiled into the binary
   static/                        # EXISTS (issue #4): admin.css, embedded with include_str!
-  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs), 0010_mirror_policy.sql (mirror_choices, mirror_settings), 0011_mirror_jobs.sql (mirror_jobs, shard_objects attempts), 0012_mirror_actions.sql (job kinds, shards being retired)
+  migrations/                    # EXISTS: 0001_namespace.sql, 0002_hosts_accounts.sql, 0003_capacity.sql, 0004_content.sql, 0005_keys_backups.sql, 0006_auth.sql, 0007_locks.sql, 0008_plugin_accounts.sql (accounts rebuild + account_storage/account_settings, ADR 0012 section 11), 0009_backup_schedule.sql (schedule column, backup_runs), 0010_mirror_policy.sql (mirror_choices, mirror_settings), 0011_mirror_jobs.sql (mirror_jobs, shard_objects attempts), 0012_mirror_actions.sql (job kinds, shards being retired), 0013 to 0018 (M6, ADR 0014), 0019_mirror_job_lookup.sql (index)
   tests/                         # EXISTS: namespace/version/persistence/format tests
     mount.rs                     # EXISTS (M3-4): real rclone mounts, ignored unless CLOUDE_POOL_RCLONE is set
     mount/windows.rs             # EXISTS (M3-4): rclone.exe with WinFsp from WSL2, ignored unless CLOUDE_POOL_RCLONE_WINDOWS is set

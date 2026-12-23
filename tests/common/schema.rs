@@ -7,7 +7,7 @@ use std::path::Path;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 /// The newest migration.
-pub const LATEST: i64 = 18;
+pub const LATEST: i64 = 19;
 
 pub const SCRIPT_0008: &str = include_str!("../../migrations/0008_plugin_accounts.sql");
 

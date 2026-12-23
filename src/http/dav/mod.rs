@@ -40,6 +40,7 @@ use crate::namespace::{
     Actor, CommitPrecondition, ETag, LockDepth, LockHolder, LockInfo, LockRequest, LockToken,
     MoveMode, Namespace, NamespaceError, NamespacePath, Node, NodeKind, NodePin,
 };
+use crate::storage::format::FormatError;
 use crate::storage::pool::{CopyDepth, Pool, PoolError};
 
 /// Largest XML request body (PROPFIND, PROPPATCH, LOCK).
@@ -1474,6 +1475,10 @@ fn pool_error(error: PoolError, target: &NamespacePath) -> Response {
         | PoolError::NoCompleteHost { .. }
         | PoolError::HostsOut { .. } => unavailable(),
         PoolError::NoHostPlaced { .. } => status(StatusCode::INSUFFICIENT_STORAGE),
+        PoolError::Format(FormatError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => {
+            let _ = internal_error("staging", &e);
+            status(StatusCode::INSUFFICIENT_STORAGE)
+        }
         PoolError::Staging(e) => {
             let _ = internal_error("staging", &e);
             status(StatusCode::INSUFFICIENT_STORAGE)
@@ -1696,6 +1701,13 @@ mod tests {
         );
         assert_eq!(
             mapped(PoolError::NoHostPlaced { plans: Vec::new() }),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        // The disk ran full while a shard was staged.
+        assert_eq!(
+            mapped(PoolError::Format(FormatError::Io(
+                std::io::ErrorKind::StorageFull.into()
+            ))),
             StatusCode::INSUFFICIENT_STORAGE
         );
         assert_eq!(

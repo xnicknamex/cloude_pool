@@ -30,6 +30,7 @@ pub use incidents::{ALERT_HOURS, Incident};
 pub use leaving::{DrainPreview, Leaving, LossPreview};
 pub use status::{Below, HostBelow, TOTAL_ENTRIES, TOTAL_OBJECTS};
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +39,9 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{Mutex, Notify};
 
 use crate::hosts::{AccountId, HostId, Lifecycle};
-use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
+use crate::metadata::{
+    BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, id_list, in_transaction,
+};
 use crate::namespace::{self, FileVersionId, NamespaceError};
 use crate::storage::pool::{GRACE_DAYS, MirrorClaim, MirrorOutcome, Pool, PoolError, SCRUB_DAYS};
 
@@ -386,24 +389,34 @@ impl Mirrors {
     /// Queues a job for every committed version of a live file whose
     /// targets include a host without a complete copy, and cancels open
     /// jobs whose file was deleted or whose host is no longer a target, or
-    /// for a removal is one again. Metadata only, in bounded batches.
-    // shortcut: every pass scans every committed version, one recursive
-    // policy query per version; track changed subtrees instead if passes
-    // over large pools take too long.
+    /// for a removal is one again. Metadata only, in bounded batches that
+    /// only read, unless they find something to do.
+    // shortcut: every pass scans every committed version (about a
+    // second for 100,000 files); track changed subtrees instead if passes
+    // over larger pools take too long.
     pub async fn reconcile(&self, now_ms: i64) -> Result<StepReport, MirrorError> {
         let mut report = StepReport {
             obsolete: self.cancel_obsolete(now_ms).await?,
             ..StepReport::default()
         };
+        // A choice changed during the pass is seen by the next one.
+        let mut targets = namespace::Targets::default();
         let mut after = 0i64;
         loop {
-            let (queued, last) = in_transaction(
-                &self.writer,
-                BEGIN_WRITE,
-                async |conn: &mut SqliteConnection| queue_batch(conn, after, now_ms).await,
+            let (lacking, last) = in_transaction(
+                &self.reader,
+                BEGIN_READ,
+                async |conn: &mut SqliteConnection| lacking_after(conn, after, &mut targets).await,
             )
             .await?;
-            report.queued += queued;
+            if !lacking.is_empty() {
+                report.queued += in_transaction(
+                    &self.writer,
+                    BEGIN_WRITE,
+                    async |conn: &mut SqliteConnection| queue_copies(conn, &lacking, now_ms).await,
+                )
+                .await?;
+            }
             match last {
                 Some(last) => after = last,
                 None => break,
@@ -414,51 +427,42 @@ impl Mirrors {
     }
 
     async fn cancel_obsolete(&self, now_ms: i64) -> Result<u64, MirrorError> {
-        in_transaction(
-            &self.writer,
-            BEGIN_WRITE,
-            async |conn: &mut SqliteConnection| {
-                let open: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-                    "SELECT j.id, j.host_id, v.node_id, j.kind FROM mirror_jobs j \
-                     JOIN file_versions v ON v.id = j.version_id \
-                     WHERE j.state IN ('queued', 'blocked')",
-                )
-                .fetch_all(&mut *conn)
-                .await?;
-                let leaving: Vec<i64> = sqlx::query_scalar(
-                    "SELECT a.host_id FROM account_leaving l \
-                     JOIN accounts a ON a.id = l.account_id WHERE l.paused = 0",
-                )
-                .fetch_all(&mut *conn)
-                .await?;
-                let mut cancelled = 0;
-                for (id, host, node, kind) in open {
-                    let deleted: Option<i64> =
-                        sqlx::query_scalar("SELECT deleted_at_ms FROM nodes WHERE id = ?")
-                            .bind(node)
-                            .fetch_one(&mut *conn)
-                            .await?;
-                    let target = namespace::effective_targets(conn, node)
-                        .await?
-                        .contains(&HostId::new(host));
-                    let reason = match (JobKind::parse(&kind)?, target) {
-                        _ if deleted.is_some() => "the file was deleted",
-                        (JobKind::Copy | JobKind::Repair | JobKind::Move, false) => {
-                            "the host is no longer a target of the file"
-                        }
-                        (JobKind::Remove, true) => "the host is a target of the file again",
-                        (JobKind::Move, true) if !leaving.contains(&host) => {
-                            "no account of the host is being emptied"
-                        }
-                        _ => continue,
-                    };
-                    set_state(conn, id, JobState::Cancelled, reason, None, now_ms).await?;
-                    cancelled += 1;
-                }
-                Ok::<_, MirrorError>(cancelled)
-            },
+        let found = in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| obsolete_jobs(conn, None).await,
         )
-        .await
+        .await?;
+        let mut cancelled = 0;
+        for batch in found.chunks(SCAN_BATCH as usize) {
+            cancelled += in_transaction(
+                &self.writer,
+                BEGIN_WRITE,
+                async |conn: &mut SqliteConnection| {
+                    // The policy may have changed since.
+                    let still = obsolete_jobs(conn, Some(batch)).await?;
+                    let mut by_reason: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+                    for &(id, reason) in &still {
+                        by_reason.entry(reason).or_default().push(id);
+                    }
+                    for (reason, ids) in by_reason {
+                        sqlx::query(
+                            "UPDATE mirror_jobs SET state = 'cancelled', detail = ?, \
+                             retry_at_ms = NULL, updated_at_ms = ? \
+                             WHERE id IN (SELECT value FROM json_each(?))",
+                        )
+                        .bind(reason)
+                        .bind(now_ms)
+                        .bind(id_list(ids))
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                    Ok::<_, MirrorError>(still.len() as u64)
+                },
+            )
+            .await?;
+        }
+        Ok(cancelled)
     }
 
     /// Claims job `id` for its next attempt if it is queued, or blocked
@@ -652,17 +656,68 @@ impl Mirrors {
     }
 }
 
-/// Queues the jobs of the committed versions after `after`, at most
-/// [`SCAN_BATCH`]. Returns how many were queued and the last version
-/// examined (`None` when there were none).
-async fn queue_batch(
+/// The queued and blocked jobs that nothing wants any more, and why: all of
+/// them, or those among `among`.
+async fn obsolete_jobs(
+    conn: &mut SqliteConnection,
+    among: Option<&[(i64, &'static str)]>,
+) -> Result<Vec<(i64, &'static str)>, MirrorError> {
+    let jobs = match among {
+        None => "mirror_jobs j",
+        Some(_) => "json_each(?1) one CROSS JOIN mirror_jobs j ON j.id = one.value",
+    };
+    let sql = format!(
+        "SELECT j.id, j.host_id, v.node_id, j.kind, n.deleted_at_ms IS NOT NULL FROM {jobs} \
+         CROSS JOIN file_versions v ON v.id = j.version_id CROSS JOIN nodes n ON n.id = v.node_id \
+         WHERE j.state IN ('queued', 'blocked') AND ?1 = ?1"
+    );
+    let open: Vec<(i64, i64, i64, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(id_list(among.unwrap_or_default().iter().map(|job| job.0)))
+        .fetch_all(&mut *conn)
+        .await?;
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let leaving: Vec<i64> = sqlx::query_scalar(
+        "SELECT a.host_id FROM account_leaving l \
+         JOIN accounts a ON a.id = l.account_id WHERE l.paused = 0",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let targets = namespace::Targets::default()
+        .of(conn, open.iter().map(|job| job.2))
+        .await?;
+    let mut out = Vec::new();
+    for (id, host, node, kind, deleted) in open {
+        let target = targets
+            .get(&node)
+            .is_some_and(|t| t.contains(&HostId::new(host)));
+        let reason = match (JobKind::parse(&kind)?, target) {
+            _ if deleted => "the file was deleted",
+            (JobKind::Copy | JobKind::Repair | JobKind::Move, false) => {
+                "the host is no longer a target of the file"
+            }
+            (JobKind::Remove, true) => "the host is a target of the file again",
+            (JobKind::Move, true) if !leaving.contains(&host) => {
+                "no account of the host is being emptied"
+            }
+            _ => continue,
+        };
+        out.push((id, reason));
+    }
+    Ok(out)
+}
+
+/// The versions of live files, among the next [`SCAN_BATCH`] after `after`,
+/// that lack a complete copy on a target and have no job that settles it,
+/// and the last version looked at (`None`: there was none).
+async fn lacking_after(
     conn: &mut SqliteConnection,
     after: i64,
-    now_ms: i64,
-) -> Result<(u64, Option<i64>), MirrorError> {
-    let versions: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT v.id, v.node_id, c.stripe_count * (c.data_shards + c.parity_shards) \
-         FROM file_versions v JOIN nodes n ON n.id = v.node_id \
+    targets: &mut namespace::Targets,
+) -> Result<(Vec<i64>, Option<i64>), MirrorError> {
+    let versions: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT v.id, v.node_id FROM file_versions v JOIN nodes n ON n.id = v.node_id \
          JOIN version_content c ON c.version_id = v.id \
          WHERE v.state = 'committed' AND n.deleted_at_ms IS NULL AND v.id > ? \
          ORDER BY v.id LIMIT ?",
@@ -671,14 +726,60 @@ async fn queue_batch(
     .bind(SCAN_BATCH)
     .fetch_all(&mut *conn)
     .await?;
-    let Some(&(last, _, _)) = versions.last() else {
-        return Ok((0, None));
+    let Some(&(last, _)) = versions.last() else {
+        return Ok((Vec::new(), None));
     };
+    let settled: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT s.version_id, s.host_id FROM json_each(?1) j \
+         CROSS JOIN version_content c ON c.version_id = j.value \
+         CROSS JOIN shard_objects s ON s.version_id = j.value \
+         WHERE s.state = 'stored' AND s.retiring = 0 GROUP BY s.version_id, s.host_id \
+         HAVING COUNT(*) = c.stripe_count * (c.data_shards + c.parity_shards) \
+         UNION ALL \
+         SELECT m.version_id, m.host_id FROM json_each(?1) j \
+         CROSS JOIN mirror_jobs m ON m.version_id = j.value \
+         WHERE m.state IN ('queued', 'running', 'blocked') \
+            OR (m.kind IN ('copy', 'repair') AND m.state = 'cancelled' \
+                AND m.generation = (SELECT generation FROM mirror_settings))",
+    )
+    .bind(id_list(versions.iter().map(|v| v.0)))
+    .fetch_all(&mut *conn)
+    .await?;
+    let settled: HashSet<(i64, i64)> = settled.into_iter().collect();
+    let targets = targets.of(conn, versions.iter().map(|v| v.1)).await?;
+    let lacking = versions
+        .into_iter()
+        .filter(|(version, node)| {
+            targets
+                .get(node)
+                .is_some_and(|t| t.iter().any(|h| !settled.contains(&(*version, h.get()))))
+        })
+        .map(|(version, _)| version)
+        .collect();
+    Ok((lacking, Some(last)))
+}
+
+/// Queues a copy for every target of `versions` that lacks one, as far as
+/// that still holds.
+async fn queue_copies(
+    conn: &mut SqliteConnection,
+    versions: &[i64],
+    now_ms: i64,
+) -> Result<u64, MirrorError> {
     let generation: i64 = sqlx::query_scalar("SELECT generation FROM mirror_settings")
         .fetch_one(&mut *conn)
         .await?;
+    let live: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT v.id, v.node_id, c.stripe_count * (c.data_shards + c.parity_shards) \
+         FROM json_each(?) j CROSS JOIN file_versions v ON v.id = j.value \
+         JOIN nodes n ON n.id = v.node_id JOIN version_content c ON c.version_id = v.id \
+         WHERE v.state = 'committed' AND n.deleted_at_ms IS NULL",
+    )
+    .bind(id_list(versions.iter().copied()))
+    .fetch_all(&mut *conn)
+    .await?;
     let mut queued = 0;
-    for (version, node, expected) in versions {
+    for (version, node, expected) in live {
         let complete: Vec<i64> = sqlx::query_scalar(
             "SELECT host_id FROM shard_objects WHERE version_id = ? AND state = 'stored' \
              AND retiring = 0 GROUP BY host_id HAVING COUNT(*) = ?",
@@ -709,7 +810,7 @@ async fn queue_batch(
             queued += inserted;
         }
     }
-    Ok((queued, Some(last)))
+    Ok(queued)
 }
 
 fn count(n: i64) -> Result<u64, MirrorError> {
