@@ -1,0 +1,40 @@
+# systemd unit for cloude_pool; docs/operating.md section 3 says how to use it.
+[Unit]
+Description=cloude_pool storage server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/cloude_pool serve --state-dir /var/lib/cloude_pool --listen 127.0.0.1:8443
+User=cloude_pool
+Group=cloude_pool
+StateDirectory=cloude_pool
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# Open connections get 10 s to end; the rest is quick.
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# Local folders used as accounts must be named here: ReadWritePaths=/srv/pool
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

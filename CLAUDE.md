@@ -145,6 +145,9 @@ M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issu
 - M7-3 (issue #44): whole-pool work asks per batch, not per file (migration
   0019); reads replace a late account; the measurements `tests/scale.rs`
   (100,000 files) and `tests/load.rs`, ignored, release builds only.
+- M7-4 (issue #45): one log line per event (`src/log.rs`), `/healthz`, the
+  owner-only metrics page (`/admin/metrics`), `packaging/` with the systemd unit
+  and the archives, and `docs/operating.md`.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.
@@ -211,6 +214,7 @@ repair, and reclamation"`).
 - `docs/architecture.md`: Cargo/module map and dependency direction.
 - `docs/rust-implementation.md`: candidate crates, async ownership, DAV gates, checks.
 - `docs/access-and-mounting.md`: auth, mounts, cache/durability boundaries.
+- `docs/operating.md`: install, run as a service, watch, update, restore.
 - `docs/namespace-and-mirrors.md`: directory/admin behavior and safe retirement.
 - `docs/failure-handling.md`: outage states, repair, reconciliation, and tests.
 - `docs/decisions/`: accepted language and proposed detailed storage decisions.

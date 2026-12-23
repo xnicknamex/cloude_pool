@@ -108,6 +108,7 @@ existing 3+2 / small-file 1+2 intent remains a proposed fixed-layout default.
 - [Rust dependencies, integration checks, and tooling](docs/rust-implementation.md)
 - [Offline-first roadmap](docs/roadmap.md)
 - [Authentication and mounting](docs/access-and-mounting.md)
+- [Running the server](docs/operating.md)
 - [Directories, admin display, and mirror controls](docs/namespace-and-mirrors.md)
 - [Account and host failure handling](docs/failure-handling.md)
 - [Proposed storage contract](docs/decisions/0001-storage-contract.md)
@@ -136,7 +137,7 @@ Open this repository root in Claude Code and use:
 Read docs/handoff.md, then: /pool-change plan the next step.
 ```
 
-`docs/handoff.md` names the current state and the next slice (M4).
+`docs/handoff.md` names the current state and the next slice.
 
 The root `CLAUDE.md` is standalone. Scoped rules and the complete project skill
 are under `.claude/`. Detailed designs are read on demand, not imported into

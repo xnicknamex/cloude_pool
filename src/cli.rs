@@ -41,6 +41,13 @@ macro_rules! say {
     }};
 }
 
+/// One line of the server's log: level, area, and message.
+macro_rules! event {
+    ($level:ident, $area:literal, $($message:tt)*) => {
+        crate::log::write(crate::log::Level::$level, $area, &format_args!($($message)*))
+    };
+}
+
 const USAGE: &str = "\
 usage: cloude_pool --state-dir <ABSOLUTE_DIR> [--read-connections <1-64>]
        cloude_pool serve --state-dir <ABSOLUTE_DIR> [--listen <IP:PORT>]
@@ -618,23 +625,24 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
     loop {
         backups.wait(BACKUP_TICK).await;
         let Some(now) = clock.unix_ms() else {
-            say!(stdout, "backup: the system clock is unavailable");
+            event!(Error, "backup", "the system clock is unavailable");
             continue;
         };
         match backups.step(now).await {
             Ok(Some(run)) => {
-                say!(
-                    stdout,
-                    "backup ({:?}): {}",
+                event!(
+                    Info,
+                    "backup",
+                    "{:?}: {}",
                     run.trigger,
                     run.outcome.as_str()
                 );
                 for line in run.detail.lines() {
-                    say!(stdout, "backup failed for {line}");
+                    event!(Warn, "backup", "failed for {line}");
                 }
             }
             Ok(None) => {}
-            Err(e) => say!(stdout, "backup: {e}"),
+            Err(e) => event!(Error, "backup", "{e}"),
         }
     }
 }
@@ -649,25 +657,27 @@ async fn upkeep_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemW
     loop {
         tokio::time::sleep(UPKEEP_TICK).await;
         let Some(now) = clock.unix_ms() else {
-            say!(stdout, "verification: the system clock is unavailable");
+            event!(Error, "verification", "the system clock is unavailable");
             continue;
         };
         match mirrors.scrub(now).await {
-            Ok((found, repairs)) if found.missing + found.invalid + repairs > 0 => say!(
-                stdout,
-                "verification: {} shards missing, {} invalid; {repairs} repairs queued",
+            Ok((found, repairs)) if found.missing + found.invalid + repairs > 0 => event!(
+                Warn,
+                "verification",
+                "{} shards missing, {} invalid; {repairs} repairs queued",
                 found.missing,
                 found.invalid
             ),
             Ok(_) => {}
-            Err(e) => say!(stdout, "verification: {e}"),
+            Err(e) => event!(Error, "verification", "{e}"),
         }
         match mirrors.reclaim(now).await {
             Ok(done) if done.held => {
                 if !held {
-                    say!(
-                        stdout,
-                        "cleanup: waits for the owner's approval after the restore"
+                    event!(
+                        Warn,
+                        "cleanup",
+                        "waits for the owner's approval after the restore"
                     );
                 }
                 held = true;
@@ -675,16 +685,17 @@ async fn upkeep_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemW
             Ok(done) => {
                 held = false;
                 if done.deleted + done.orphans_found + done.orphans_deleted > 0 {
-                    say!(
-                        stdout,
-                        "cleanup: {} objects deleted, {} orphans found, {} orphans deleted",
+                    event!(
+                        Info,
+                        "cleanup",
+                        "{} objects deleted, {} orphans found, {} orphans deleted",
                         done.deleted,
                         done.orphans_found,
                         done.orphans_deleted
                     );
                 }
             }
-            Err(e) => say!(stdout, "cleanup: {e}"),
+            Err(e) => event!(Error, "cleanup", "{e}"),
         }
     }
 }
@@ -712,14 +723,14 @@ async fn health_daemon(
             reopened_at = tokio::time::Instant::now();
             match pool.backends().reopen_failed(&registry, &plugins).await {
                 Ok(opened) => back.extend(opened),
-                Err(e) => say!(stdout, "accounts: {e}"),
+                Err(e) => event!(Error, "accounts", "{e}"),
             }
         }
         if !back.is_empty() {
             let ids: Vec<i64> = back.iter().map(|id| id.get()).collect();
-            say!(stdout, "accounts available again: {ids:?}");
+            event!(Info, "accounts", "available again: {ids:?}");
             if let Err(e) = pool.cleanup_abandoned().await {
-                say!(stdout, "cleanup: {e}");
+                event!(Error, "cleanup", "{e}");
             }
             mirrors.nudge();
         }
@@ -728,9 +739,10 @@ async fn health_daemon(
                 Ok(alerts) => {
                     for i in alerts {
                         let account = i.account.map(|(_, label)| format!(" / {label}"));
-                        say!(
-                            stdout,
-                            "outage alert: {}{} since {}: {}",
+                        event!(
+                            Warn,
+                            "outage",
+                            "{}{} since {}: {}",
                             i.host_label,
                             account.unwrap_or_default(),
                             crate::clock::utc_text(i.since_ms),
@@ -738,7 +750,7 @@ async fn health_daemon(
                         );
                     }
                 }
-                Err(e) => say!(stdout, "incidents: {e}"),
+                Err(e) => event!(Error, "incidents", "{e}"),
             }
         }
         health.wait().await;
@@ -753,19 +765,20 @@ const MIRROR_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 async fn mirror_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
     loop {
         match clock.unix_ms() {
-            None => say!(stdout, "mirrors: the system clock is unavailable"),
+            None => event!(Error, "mirrors", "the system clock is unavailable"),
             Some(now) => match mirrors.step(now).await {
                 Ok(report) if report.is_empty() => {}
-                Ok(report) => say!(
-                    stdout,
-                    "mirrors: {} queued, {} done, {} blocked, {} stopped, {} obsolete",
+                Ok(report) => event!(
+                    Info,
+                    "mirrors",
+                    "{} queued, {} done, {} blocked, {} stopped, {} obsolete",
                     report.queued,
                     report.done,
                     report.blocked,
                     report.stopped,
                     report.obsolete
                 ),
-                Err(e) => say!(stdout, "mirrors: {e}"),
+                Err(e) => event!(Error, "mirrors", "{e}"),
             },
         }
         mirrors.wait(MIRROR_TICK).await;
@@ -794,9 +807,10 @@ async fn open_dav(
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
         Err(KeyError::NotInitialized) => {
-            say!(
-                stdout,
-                "WebDAV: unavailable until `cloude_pool init-keys` has run"
+            event!(
+                Warn,
+                "webdav",
+                "unavailable until `cloude_pool init-keys` has run"
             );
             return Ok(None);
         }
@@ -816,8 +830,9 @@ async fn open_dav(
     for (id, reason) in backends.unavailable() {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
-        say!(
-            stdout,
+        event!(
+            Warn,
+            "accounts",
             "account {:?} of host {:?} is unavailable: {reason}",
             account.label,
             host.label
@@ -829,8 +844,9 @@ async fn open_dav(
     for id in unconfirmed {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
-        say!(
-            stdout,
+        event!(
+            Warn,
+            "accounts",
             "account {:?} of host {:?} gets no data until its provider account is confirmed",
             account.label,
             host.label
@@ -843,14 +859,14 @@ async fn open_dav(
         crate::backup::BackupOptions::default(),
     )
     .await?;
-    say!(stdout, "backups: opened; cleanup: {cleanup:?}");
+    event!(Info, "backup", "opened; cleanup: {cleanup:?}");
     let (pool, report) =
         Pool::open_with_clock(store, keys, backends, PoolOptions::default(), clock.clone()).await?;
-    say!(stdout, "WebDAV: pool opened; recovery: {report:?}");
+    event!(Info, "webdav", "pool opened; recovery: {report:?}");
     let dav =
         crate::http::dav::Dav::new(store, pool, clock, crate::http::dav::DavOptions::default());
     let mirrors = crate::mirrors::Mirrors::open(store, dav.shared_pool()).await?;
-    say!(stdout, "mirrors: opened");
+    event!(Info, "mirrors", "opened");
     Ok(Some((
         dav,
         crate::backup::BackupHandle::new(backups),
@@ -865,7 +881,7 @@ async fn open_dav(
 async fn shutdown_signal() {
     async fn ctrl_c() {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            say!(stderr, "warning: Ctrl-C handler unavailable: {error}");
+            event!(Warn, "server", "Ctrl-C handler unavailable: {error}");
             std::future::pending::<()>().await;
         }
     }
@@ -880,7 +896,7 @@ async fn shutdown_signal() {
                 }
             }
             Err(error) => {
-                say!(stderr, "warning: SIGTERM handler unavailable: {error}");
+                event!(Warn, "server", "SIGTERM handler unavailable: {error}");
                 ctrl_c().await;
             }
         }

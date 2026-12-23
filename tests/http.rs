@@ -274,7 +274,7 @@ async fn public_routes_reveal_nothing_and_everything_else_is_denied() {
     assert_eq!(root.status, StatusCode::SEE_OTHER);
     assert_eq!(root.location(), Some("/admin/"));
 
-    for path in ["/nope", "/healthz", "/static/x.css", "/davx", "/adminx"] {
+    for path in ["/nope", "/healthz/", "/static/x.css", "/davx", "/adminx"] {
         let reply = send(&app, request("GET", path).body(Body::empty()).unwrap()).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
     }
@@ -299,6 +299,7 @@ async fn owner_routes_require_a_session_before_anything_else() {
         ("GET", "/admin"),
         ("GET", "/admin/devices"), // a POST-only route: still auth first
         ("GET", "/admin/anything"),
+        ("GET", "/admin/metrics"),
         ("POST", "/admin/devices"),
         ("POST", "/admin/devices/1/revoke"),
         ("POST", "/admin/sessions/revoke-others"),
@@ -893,6 +894,23 @@ async fn admin_forms_manage_devices_and_sessions_and_escape_labels() {
 // ---------------------------------------------------------------- devices
 
 #[tokio::test]
+async fn healthz_says_only_that_the_server_answers() {
+    let app = app().await;
+    let reply = send(
+        &app,
+        request("GET", "/healthz").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!((reply.status, reply.body.as_str()), (StatusCode::OK, "ok"));
+    let reply = send(
+        &app,
+        request("POST", "/healthz").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
 async fn device_credentials_never_administer() {
     let app = app().await;
     let password = device(&app, Capability::ReadWrite).await;
@@ -932,6 +950,7 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/mirrors/jobs/1/cancel"),
         ("POST", "/admin/mirrors/jobs/1/retry"),
         ("GET", "/admin/status"),
+        ("GET", "/admin/metrics"),
         ("GET", "/admin/audit"),
         ("GET", "/admin/settings"),
         ("POST", "/admin/settings"),

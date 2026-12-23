@@ -1123,8 +1123,8 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
     let server = ServeChild::start(state.path()).await;
     // The backup service (M4-4) and the mirror jobs (M5-2) open beside
     // the pool.
-    for service in ["backups: opened", "mirrors: opened"] {
-        let opened = server.lines.iter().any(|l| l.starts_with(service));
+    for service in ["area=backup msg=\"opened", "area=mirrors msg=\"opened\""] {
+        let opened = server.lines.iter().any(|l| l.contains(service));
         assert!(opened, "{service}: {:?}", server.lines);
     }
     let reply = server
@@ -1295,23 +1295,22 @@ async fn the_binary_serves_with_unavailable_accounts_and_names_them() {
     std::fs::rename(roots.path().join("d0"), roots.path().join("moved")).unwrap();
 
     let server = ServeChild::start(dir.path()).await;
-    let reported: Vec<&String> = server
+    let reported: Vec<String> = server
         .lines
         .iter()
         .filter(|l| l.contains(" is unavailable: "))
+        .map(|l| l.replace("\\\"", "\""))
         .collect();
     assert_eq!(reported.len(), 6, "{:?}", server.lines);
-    assert!(
-        reported
-            .iter()
-            .any(|l| l.starts_with("account \"d0\" of host \"disks\" is unavailable: it could not"))
-    );
+    assert!(reported.iter().any(|l| {
+        l.contains("msg=\"account \"d0\" of host \"disks\" is unavailable: it could not")
+    }));
     for i in 0..5 {
         let line = format!(
             "account \"f{i}\" of host \"folders\" is unavailable: \
              plugin \"test.folder\" is not in this build"
         );
-        assert!(reported.contains(&&line), "{reported:?}");
+        assert!(reported.iter().any(|l| l.contains(&line)), "{reported:?}");
     }
     let reply = server.dav("GET", "/dav/both.txt", &password, "").await;
     assert_eq!((reply.status.as_u16(), &*reply.body), (200, "/both.txt"));

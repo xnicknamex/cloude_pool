@@ -1,5 +1,32 @@
 # Verification record
 
+## M7-4: logs, health, metrics, and packages (2026-12-23, Linux and Windows)
+
+Issue #45.
+
+- **Log:** every event of `serve` is one line, `time= level= area= msg=`, on standard
+  output (errors too, which went to standard error before). The message is quoted and
+  escaped, so a file name with a line break cannot fake an event (unit test).
+  `tests/log_sites.rs` still allows only one place that writes, and
+  `tests/http_tls.rs` still searches the whole output for every secret it used. The
+  start lines (certificate, address) and `stopped` stay plain text.
+- **`/healthz`:** `ok` without a login, nothing else. **`/admin/metrics`:** only for the
+  owner's session; a device credential gets 403 (`tests/http.rs`). Its figures are
+  compared with the database (`tests/mirror_pages.rs`).
+- **Package (Linux):** `packaging/package.sh` makes the archive and its checksum, which
+  verifies. It holds the license texts of the dependencies (`THIRD-PARTY-NOTICES.txt`);
+  five of 256 crates ship none and are named with their license. The packed program ran under the sandbox settings of
+  `packaging/cloude_pool.service` in a user's systemd instance (with `ProtectHome=read-only`
+  instead of `true`, since it lay in a home folder): it started, answered `/healthz`, and
+  stopped in order. `systemd-analyze security` rates the unit 3.5 (OK).
+- **Not run:** the unit as a system service with its own user, the Windows archive and
+  the "Package" workflow (first run with the pull request), and the Task Scheduler setup in
+  `docs/operating.md`, which says so.
+- **Gate (Linux):** 565 passed, 0 failed, 39 ignored; fmt, clippy, SDK clippy, and deny
+  pass. **Windows, natively:** the library tests, `http`,
+  `http_tls`, `plugin_startup`, `mirror_pages`, and `log_sites` pass; the rest was not run
+  again there.
+
 ## M7-3: load and scale (2026-12-23, Linux and Windows)
 
 Issue #44. Migration 0019 (an index), schema version 19.

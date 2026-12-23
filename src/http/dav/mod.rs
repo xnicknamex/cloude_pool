@@ -1047,7 +1047,7 @@ fn prop_value(
     Some(match name {
         "creationdate" => format!(
             "<D:creationdate>{}</D:creationdate>",
-            iso_date(node.created_at_ms)
+            crate::clock::iso_date(node.created_at_ms)
         ),
         "displayname" => format!(
             "<D:displayname>{}</D:displayname>",
@@ -1501,18 +1501,6 @@ fn http_date(unix_ms: i64) -> String {
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms))
 }
 
-/// RFC 3339 UTC, e.g. `2026-12-08T10:15:30Z`.
-fn iso_date(unix_ms: i64) -> String {
-    let (year, month, day) = crate::clock::utc_date(unix_ms);
-    let secs = unix_ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1747,7 +1735,13 @@ mod tests {
             http_date(1_796_000_000_000),
             "Mon, 30 Nov 2026 00:53:20 GMT"
         );
-        assert_eq!(iso_date(1_796_000_000_000), "2026-11-30T00:53:20Z");
-        assert_eq!(iso_date(1_796_000_000_999), "2026-11-30T00:53:20Z");
+        assert_eq!(
+            crate::clock::iso_date(1_796_000_000_000),
+            "2026-11-30T00:53:20Z"
+        );
+        assert_eq!(
+            crate::clock::iso_date(1_796_000_000_999),
+            "2026-11-30T00:53:20Z"
+        );
     }
 }

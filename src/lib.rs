@@ -29,6 +29,7 @@ pub mod config;
 pub mod hosts;
 pub mod http;
 pub mod keys;
+mod log;
 pub mod metadata;
 pub mod mirrors;
 pub mod namespace;

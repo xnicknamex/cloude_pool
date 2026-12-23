@@ -28,7 +28,7 @@ pub use actions::{
 };
 pub use incidents::{ALERT_HOURS, Incident};
 pub use leaving::{DrainPreview, Leaving, LossPreview};
-pub use status::{Below, HostBelow, TOTAL_ENTRIES, TOTAL_OBJECTS};
+pub use status::{AccountFigures, Below, HostBelow, PoolFigures, TOTAL_ENTRIES, TOTAL_OBJECTS};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;

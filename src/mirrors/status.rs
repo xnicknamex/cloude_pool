@@ -52,6 +52,29 @@ pub struct HostBelow {
     pub blocked: u64,
 }
 
+/// Figures of the whole pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolFigures {
+    pub files: u64,
+    pub folders: u64,
+    /// Logical bytes of the current versions.
+    pub bytes: u64,
+    /// Bytes of the metadata database, without its write-ahead log.
+    pub metadata_bytes: u64,
+    /// One entry per account, by host and account id.
+    pub accounts: Vec<AccountFigures>,
+}
+
+/// What is recorded as stored on one account, by this pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountFigures {
+    pub account: AccountId,
+    pub objects: u64,
+    pub bytes: u64,
+    /// Those of `objects` that a check found missing or invalid.
+    pub damaged: u64,
+}
+
 const SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
          SELECT ?1 UNION ALL \
          SELECT n.id FROM sub JOIN nodes n ON n.parent_id = sub.id \
@@ -93,6 +116,59 @@ impl Mirrors {
                 rows.into_iter()
                     .map(|(state, n)| Ok((JobState::parse(&state)?, count(n)?)))
                     .collect()
+            },
+        )
+        .await
+    }
+
+    /// Counts the whole pool.
+    // shortcut: walks every file and every shard (0.3 s for a million
+    // shards), for one page the owner opens. Keep totals if that page is
+    // polled.
+    pub async fn figures(&self) -> Result<PoolFigures, MirrorError> {
+        in_transaction(
+            &self.reader,
+            BEGIN_READ,
+            async |conn: &mut SqliteConnection| {
+                let (files, folders, bytes): (i64, i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(v.id), COUNT(*) - COUNT(v.id), COALESCE(SUM(v.size_bytes), 0) \
+                     FROM nodes n LEFT JOIN file_versions v ON v.id = n.current_version_id \
+                     WHERE n.deleted_at_ms IS NULL",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                let metadata: i64 = sqlx::query_scalar(
+                    "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+                    "SELECT a.id, COUNT(s.account_id), COALESCE(SUM(s.object_len), 0), \
+                            COUNT(s.damage) \
+                     FROM accounts a LEFT JOIN shard_objects s \
+                       ON s.account_id = a.id AND s.state = 'stored' \
+                     GROUP BY a.id ORDER BY a.host_id, a.id",
+                )
+                .fetch_all(&mut *conn)
+                .await?;
+                let accounts = rows
+                    .into_iter()
+                    .map(|(account, objects, bytes, damaged)| {
+                        Ok(AccountFigures {
+                            account: AccountId::new(account),
+                            objects: count(objects)?,
+                            bytes: count(bytes)?,
+                            damaged: count(damaged)?,
+                        })
+                    })
+                    .collect::<Result<_, MirrorError>>()?;
+                Ok(PoolFigures {
+                    files: count(files)?,
+                    folders: count(folders)?,
+                    bytes: count(bytes)?,
+                    metadata_bytes: count(metadata)?,
+                    accounts,
+                })
             },
         )
         .await
