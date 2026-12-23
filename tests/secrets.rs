@@ -18,6 +18,7 @@ use cloude_pool::metadata::MetadataStore;
 use cloude_pool::namespace::CommitPrecondition;
 use cloude_pool::plugins::{AccountConfig, CredentialError, CredentialStore, PluginSet, Secret};
 use cloude_pool::secrets::SecretVault;
+use cloude_pool::state::LOCK_FILE_NAME;
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolKeys, PoolOptions, ReconfigureError};
 use common::plugin::TOKEN;
@@ -121,12 +122,20 @@ impl Site {
     }
 }
 
-/// Whether any file under `dir` contains `needle`.
+/// Whether any file under `dir` contains `needle`. Windows refuses to read
+/// the state lock and SQLite's lock index while they are in use; neither
+/// holds content.
 fn found(dir: &Path, needle: &str) -> bool {
     std::fs::read_dir(dir).unwrap().any(|entry| {
         let path = entry.unwrap().path();
+        let locks = path.ends_with(LOCK_FILE_NAME)
+            || path
+                .extension()
+                .is_some_and(|e| e.to_string_lossy().ends_with("-shm"));
         if path.is_dir() {
             found(&path, needle)
+        } else if locks {
+            false
         } else {
             let bytes = std::fs::read(&path).unwrap();
             bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
@@ -205,8 +214,9 @@ async fn credentials_are_encrypted_and_bound_to_account_and_generation() {
     set.get(a).unwrap().check().await.unwrap();
 
     // Without the data key there is nowhere to put one.
+    let nowhere = site.state.path().join("nowhere");
     let config = AccountConfig::new()
-        .with("root", "/nowhere")
+        .with("root", nowhere.to_str().unwrap())
         .with_secret("token", Secret::new("c:s3cret"));
     let refused = Registry::new(&site.store)
         .add_account(site.host, "c", &TOKEN, &config)

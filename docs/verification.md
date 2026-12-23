@@ -1,5 +1,23 @@
 # Verification record
 
+## M6: Windows, rclone mounts, and audit (2026-12-23)
+
+- **Native Windows 11, from the WSL checkout** (`cargo test --locked
+  --workspace --all-targets --no-fail-fast --target x86_64-pc-windows-msvc`):
+  544 passed, 1 failed, 4 ignored, plus the 9 `plugin_startup` cases. The
+  failure was in a test of M6-3, not in the server:
+  `credentials_are_encrypted_and_bound_to_account_and_generation` read the
+  locked state file, which Windows refuses, and behind that used `/nowhere`,
+  which is no absolute path there. Both corrected; `tests/secrets.rs` then
+  passed 3 of 3 runs on Windows, and on Linux. The other files were not run
+  again there after this test-only change.
+- **rclone v1.76.0:** 16 of 16 Linux cases (58 s), and 13 of 13 Windows cases
+  with WinFsp against the server in WSL2 (275 s, one at a time).
+- **`cargo audit`:** no advisory for the 258 dependencies.
+- **CI:** see draft PR #40.
+- **Not tested:** a mount against a server running on Windows; the new pages in
+  a browser.
+
 ## The rare failure of the dropped-upload test (2026-12-23, Linux)
 
 `on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
