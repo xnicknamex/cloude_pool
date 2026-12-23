@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<nav class="crumbs" aria-label="Path"><a href="/admin/hosts">Hosts</a><span aria-hidden="true">/</span><a href="/admin/hosts/{{ host }}">Host</a></nav>
+<section class="card">
+<h1>{{ title }}</h1>
+{% if let Some(l) = leaving %}
+<dl class="secret">
+<dt>State</dt><dd>{% if l.lost %}declared lost{% else if l.paused %}paused{% else if l.to_move == 0 %}nothing left to move{% else %}moving{% endif %} since {{ since }}</dd>
+<dt>To move</dt><dd>{{ l.to_move }} objects</dd>
+<dt>Others</dt><dd>{{ l.others }} objects of deleted files, or that are not wanted here any more</dd>
+</dl>
+{% if let Some(reason) = p.room.reason %}{% if l.to_move > 0 %}<p class="alert">{{ p.room.blocked_versions }} file versions have no other account to go to now: {{ reason }}. They stay as they are and are tried again.</p>{% endif %}{% endif %}
+{% if l.lost %}
+<p class="note">The account is not asked for anything. If it is back, take it into use again: what it still holds counts only after it was read and verified, and what was deleted or replaced meanwhile does not come back.</p>
+{% call m::button(format!("/admin/accounts/{}/returned", self.id), "The account is back", csrf, "") %}{% endcall %}
+{% else %}
+{% if l.paused %}{% call m::button(format!("/admin/accounts/{}/drain/resume", self.id), "Resume", csrf, "") %}{% endcall %}
+{% else %}{% call m::button(format!("/admin/accounts/{}/drain/pause", self.id), "Pause", csrf, "secondary") %}{% endcall %}{% endif %}
+{% call m::button(format!("/admin/accounts/{}/drain/stop", self.id), "Stop and use the account again", csrf, "secondary") %}{% endcall %}
+<p class="note">Stopping leaves what has moved where it is.</p>
+{% endif %}
+{% else %}
+<p class="note">Nothing has changed yet.</p>
+<dl class="secret">
+<dt>To move</dt><dd>{{ p.room.objects }} objects of {{ p.room.versions }} file versions, {{ p.room.object_bytes }} bytes, to other accounts of this host</dd>
+<dt>Others</dt><dd>{{ p.room.others }} objects of deleted files, or that are not wanted here any more: not moved</dd>
+</dl>
+{% if p.holds_backups %}<p class="note warn">Backups are stored on this account. A drain does not move them: choose other accounts on the backup page.</p>{% endif %}
+{% if let Some(reason) = p.room.reason %}<p class="alert">Not possible now: {{ p.room.blocked_versions }} file versions have no other account to go to: {{ reason }}.</p>{% else %}
+<p class="note">The account gets no new data. Each object is stored elsewhere and read back before the old one is given up. The account itself stays.</p>
+<form method="post" action="/admin/accounts/{{ id }}/drain">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><button type="submit">Confirm: drain the account</button></p>
+</form>
+{% endif %}
+{% endif %}
+<p><a href="/admin/hosts/{{ host }}">Back to the host</a></p>
+</section>
+{% endblock %}

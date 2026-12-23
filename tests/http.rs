@@ -931,6 +931,17 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/mirrors/workers"),
         ("POST", "/admin/mirrors/jobs/1/cancel"),
         ("POST", "/admin/mirrors/jobs/1/retry"),
+        ("GET", "/admin/status"),
+        ("GET", "/admin/audit"),
+        ("GET", "/admin/settings"),
+        ("POST", "/admin/settings"),
+        ("POST", "/admin/settings/allow-deletions"),
+        ("GET", "/admin/accounts/1/drain"),
+        ("POST", "/admin/accounts/1/drain"),
+        ("POST", "/admin/accounts/1/drain/stop"),
+        ("GET", "/admin/accounts/1/lost"),
+        ("POST", "/admin/accounts/1/lost"),
+        ("POST", "/admin/accounts/1/returned"),
     ] {
         let reply = send(
             &app,

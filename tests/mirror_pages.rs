@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cloude_pool::auth::{Auth, AuthPolicy, Password};
 use cloude_pool::clock::{Clock, FakeClock, WallClock};
-use cloude_pool::hosts::{HostId, Registry};
+use cloude_pool::hosts::{Condition, HostId, Lifecycle, Registry};
 use cloude_pool::http::dav::{Dav, DavOptions};
 use cloude_pool::http::{AccountAdmin, LoginLimiter, LoginLimits, SESSION_COOKIE, router};
 use cloude_pool::mirrors::{Below, JobState, MirrorChange, RETRY_AFTER_MS, TOTAL_ENTRIES};
@@ -45,7 +45,14 @@ impl Site {
     /// Hosts of 5 accounts, except those named with another number; the
     /// first `targets` of them are root targets.
     async fn new(hosts: &[(&str, usize)], targets: usize) -> (Self, Vec<HostId>) {
+        Self::build(hosts, targets, false).await
+    }
+
+    /// With `observed`, the accounts' health is watched on the fake clock.
+    async fn build(hosts: &[(&str, usize)], targets: usize, observed: bool) -> (Self, Vec<HostId>) {
+        let clock = Arc::new(FakeClock::new(NOW as u64));
         let mut w = World::new().await;
+        w.clock = observed.then(|| Arc::clone(&clock));
         let mut ids = Vec::new();
         for (i, (label, accounts)) in hosts.iter().enumerate() {
             let host = w.host(label, *accounts).await;
@@ -56,7 +63,6 @@ impl Site {
         }
         w.open().await;
         let store = &w.t().store;
-        let clock = Arc::new(FakeClock::new(NOW as u64));
         let wall = Arc::clone(&clock) as Arc<dyn WallClock>;
         let auth = Auth::new(store, Arc::clone(&wall), AuthPolicy::default()).unwrap();
         let password = Password::new("correct horse battery staple").unwrap();
@@ -84,6 +90,15 @@ impl Site {
             csrf: session.token.csrf_token(),
         };
         (site, ids)
+    }
+
+    async fn sign_in(&mut self) {
+        let clock = Arc::new(FakeClock::new(NOW as u64));
+        let auth = Auth::new(&self.w.t().store, clock, AuthPolicy::default()).unwrap();
+        let password = Password::new("correct horse battery staple").unwrap();
+        let session = auth.login("owner", &password).await.unwrap();
+        self.cookie = format!("{SESSION_COOKIE}={}", *session.token.to_text());
+        self.csrf = session.token.csrf_token();
     }
 
     async fn send(&self, request: Request<Body>) -> Reply {
@@ -764,4 +779,201 @@ async fn a_moved_file_is_mirrored_as_its_new_folder_says() {
     let file = site.page("/admin/files/on-b/f").await;
     assert!(file.contains("a copy is still here"), "{file}");
     assert_eq!(site.w.read("/on-b/f").await, [1; 100]);
+}
+
+/// Text of the audit page.
+async fn audit(site: &Site) -> String {
+    site.page("/admin/audit").await
+}
+
+#[tokio::test]
+async fn a_long_host_outage_is_one_alert_that_offers_a_preview() {
+    let (site, ids) = Site::build(&[("A", 5), ("B", 5)], 2, true).await;
+    let (w, clock) = (&site.w, site.w.clock.as_ref().unwrap());
+    let page = site.page("/admin/status").await;
+    assert!(page.contains("<p class=\"note\">None.</p>"), "{page}");
+    assert!(!site.page("/admin/").await.contains("outages"));
+    for &account in w.accounts(ids[0]) {
+        w.faults[&account].set(Condition::Unavailable, None);
+        for _ in 0..5 {
+            let _ = w.health().check(account).await;
+        }
+    }
+    w.mirrors().update_incidents(NOW).await.unwrap();
+    let page = site.page("/admin/status").await;
+    assert_eq!(page.matches("(whole host)").count(), 1);
+    assert!(page.contains("all 5 accounts: does not answer"));
+    assert!(!page.contains("Preview a repair"), "not long yet");
+    assert!(site.page("/admin/").await.contains("1 outages now"));
+
+    clock.advance(std::time::Duration::from_secs(24 * 3600));
+    let later = NOW + 24 * 3600 * 1000;
+    assert_eq!(w.mirrors().update_incidents(later).await.unwrap().len(), 1);
+    let page = site.page("/admin/status").await;
+    let href = format!("/admin/mirrors/repair?path=%2F&amp;host={}", ids[0].get());
+    let escaped = href.replace("&amp;", "&#38;");
+    assert!(page.contains(&href) || page.contains(&escaped), "{page}");
+    assert!(!page.contains("/lost"), "a whole host is not declared lost");
+    let overview = site.page("/admin/").await;
+    assert!(overview.contains("1 long outages need a decision"));
+    let jobs = w.sql_i64("SELECT COUNT(*) FROM mirror_jobs").await;
+    assert_eq!(jobs, 0);
+}
+
+#[tokio::test]
+async fn an_account_is_drained_through_its_pages() {
+    let (site, ids) = Site::build(&[("A", 6), ("B", 5)], 1, false).await;
+    site.w.put("/f", &common::data(1_500_000, 1)).await;
+    let account = site.w.accounts(ids[0])[0];
+    let href = format!("/admin/accounts/{}/drain", account.get());
+    let host = site.page(&format!("/admin/hosts/{}", ids[0].get())).await;
+    assert!(host.contains(&href) && host.contains(&href.replace("drain", "lost")));
+
+    let preview = site.page(&href).await;
+    assert!(preview.contains("Nothing has changed yet"), "{preview}");
+    assert_eq!(
+        site.post(&href, String::new()).await.status,
+        403,
+        "no token"
+    );
+    let reply = site.post(&href, form(&preview, &href)).await;
+    assert_eq!(
+        (reply.status, &reply.location),
+        (StatusCode::SEE_OTHER, &href)
+    );
+    assert!(site.page(&href).await.contains("moving"));
+    let pause = format!("{href}/pause");
+    assert_eq!(site.act(&pause).await.location, href);
+    assert!(site.page(&href).await.contains("paused"));
+    assert_eq!(site.act(&format!("{href}/resume")).await.location, href);
+    site.step().await;
+    assert!(site.page(&href).await.contains("nothing left to move"));
+    assert_eq!(site.act(&format!("{href}/stop")).await.location, href);
+    assert!(site.page(&href).await.contains("Nothing has changed yet"));
+    assert_eq!(site.act(&pause).await.status, StatusCode::CONFLICT);
+    assert_eq!(site.act(&format!("{href}/x")).await.status, 404);
+    assert_eq!(site.get("/admin/accounts/999/drain").await.status, 404);
+
+    // No sixth account: refused, with the reason on the page.
+    let full = site.w.accounts(ids[1])[0];
+    site.change("/", ids[1], "include", false).await;
+    site.step().await;
+    let href = format!("/admin/accounts/{}/drain", full.get());
+    let page = site.page(&href).await;
+    assert!(page.contains("Not possible now") && !page.contains("Confirm: drain"));
+    assert_eq!(site.act(&href).await.status, StatusCode::CONFLICT);
+    let log = audit(&site).await;
+    for entry in ["drain started", "drain paused", "drain ended", "A / a0"] {
+        assert!(log.contains(entry), "{entry}: {log}");
+    }
+    assert!(!log.contains(site.cookie.split('=').nth(1).unwrap()));
+}
+
+#[tokio::test]
+async fn a_loss_is_previewed_declared_and_taken_back() {
+    let (site, ids) = Site::build(&[("A", 5)], 1, false).await;
+    site.w.put("/f", &common::data(1_500_000, 1)).await;
+    let accounts = site.w.accounts(ids[0]).to_vec();
+    let registry = Registry::new(&site.w.t().store);
+    let lost = |i: usize| format!("/admin/accounts/{}/lost", accounts[i].get());
+    for i in 0..2 {
+        let page = site.page(&lost(i)).await;
+        assert!(page.contains("0 file versions</dd>"), "{page}");
+        let reply = site.post(&lost(i), form(&page, &lost(i))).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text);
+    }
+    // The third would take the file with it, and the page names it.
+    let page = site.page(&lost(2)).await;
+    assert!(page.contains("1 file versions</dd>") && page.contains("<li>/f (version"));
+    assert_eq!(site.act(&lost(2)).await.status, StatusCode::BAD_REQUEST);
+    let back = format!("/admin/accounts/{}/returned", accounts[0].get());
+    let reply = site.act(&back).await;
+    assert_eq!(reply.location, format!("/admin/hosts/{}", ids[0].get()));
+    assert!(
+        site.w.pool().backends().get(accounts[0]).is_some(),
+        "opened"
+    );
+    let state = registry.account(accounts[0]).await.unwrap().lifecycle;
+    assert_eq!(state, Lifecycle::Active);
+    assert_eq!(site.act(&back).await.status, StatusCode::CONFLICT);
+    // The lost account's own page offers the way back.
+    let progress = site.get(&lost(1)).await.location;
+    assert!(site.page(&progress).await.contains("The account is back"));
+    // Not what the page showed: refused.
+    let wrong = format!("csrf={}&token={}", site.csrf, "0".repeat(64));
+    assert_eq!(
+        site.post(&lost(2), wrong).await.status,
+        StatusCode::CONFLICT
+    );
+    let state = registry.account(accounts[2]).await.unwrap().lifecycle;
+    assert_eq!(state, Lifecycle::Active);
+}
+
+#[tokio::test]
+async fn settings_are_checked_together_and_deletions_allowed_by_hand() {
+    let (mut site, _) = Site::new(&[("A", 5)], 1).await;
+    let m = site.w.mirrors();
+    let save = |scrub: &str, grace: &str, alert: &str| {
+        let body = format!(
+            "csrf={}&scrub_days={scrub}&grace_days={grace}&alert_hours={alert}",
+            site.csrf
+        );
+        site.post("/admin/settings", body)
+    };
+    for bad in [("60", "0", "24"), ("60", "7", "721"), ("x", "7", "24")] {
+        let status = save(bad.0, bad.1, bad.2).await.status;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+    assert_eq!(m.scrub_days().await.unwrap(), 30, "nothing was stored");
+    let reply = save("60", "14", "48").await;
+    assert_eq!(reply.location, "/admin/settings");
+    let stored = (
+        m.scrub_days().await.unwrap(),
+        m.grace_days().await.unwrap(),
+        m.alert_hours().await.unwrap(),
+    );
+    assert_eq!(stored, (60, 14, 48));
+
+    let allow = "/admin/settings/allow-deletions";
+    assert!(!site.page("/admin/settings").await.contains(allow));
+    let sql = raw_pool(&metadata_path(site.w.t().dir.path())).await;
+    sqlx::query(
+        "INSERT INTO restores (restored_at_ms, checkpoint_seq, highest_seen_seq) VALUES (1, 4, 4)",
+    )
+    .execute(&sql)
+    .await
+    .unwrap();
+    // A restore ends every session.
+    assert_eq!(site.get("/admin/settings").await.location, "/login");
+    site.sign_in().await;
+    let m = site.w.mirrors();
+    assert!(site.page("/admin/settings").await.contains(allow));
+    assert!(m.reclamation_held().await.unwrap());
+    assert_eq!(site.act(allow).await.location, "/admin/settings");
+    assert!(!m.reclamation_held().await.unwrap());
+    let log = audit(&site).await;
+    for entry in ["checkpoint 4", "deletions allowed after a restore"] {
+        assert!(log.contains(entry), "{entry}");
+    }
+}
+
+#[tokio::test]
+async fn the_audit_log_is_read_page_by_page() {
+    let (site, _) = Site::new(&[("A", 1)], 1).await;
+    let sql = raw_pool(&metadata_path(site.w.t().dir.path())).await;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150) \
+         INSERT INTO audit_log (action, subject) SELECT 'test', '<b>' || i || '.' FROM n",
+    )
+    .execute(&sql)
+    .await
+    .unwrap();
+    let first = audit(&site).await;
+    assert!(first.contains("150.") && first.contains(">Older entries<"));
+    assert!(!first.contains("<b>"), "labels are escaped");
+    let next = first.split("/admin/audit?before=").nth(1).unwrap();
+    let next = next.split_once('"').unwrap().0;
+    let second = site.page(&format!("/admin/audit?before={next}")).await;
+    assert!(second.contains("50.</td>") && second.contains("host added"));
+    assert!(!second.contains("Older entries"));
 }

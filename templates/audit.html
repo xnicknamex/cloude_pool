@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+<p class="note">Changes by the owner or by a command on the server. It holds no passwords, tokens, credentials, or setting values of accounts. The latest 10000 entries are kept.</p>
+{% if entries.is_empty() %}<p class="note">No entries.</p>{% else %}
+<table>
+<thead><tr><th>When</th><th>What</th><th>Which</th></tr></thead>
+<tbody>
+{% for e in entries %}
+<tr><td>{{ e.at }}</td><td>{{ e.entry.action }}</td><td>{{ e.entry.subject }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+{% if let Some(id) = next %}<p class="pager"><a href="/admin/audit?before={{ id }}">Older entries</a></p>{% endif %}
+</section>
+{% endblock %}

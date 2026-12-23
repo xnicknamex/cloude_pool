@@ -21,6 +21,7 @@ use cloude_pool_backend::{
 
 use super::localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 use super::{Backend, BackendError};
+use crate::audit;
 use crate::keys::KeyError;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 use crate::secrets::SecretVault;
@@ -865,6 +866,14 @@ impl Registry {
                     record_identity(conn, id, identity).await?;
                 }
                 vault.store(conn, id, secret, None).await?;
+                let subject: String = sqlx::query_scalar(
+                    "SELECT h.label || ' / ' || a.label FROM accounts a \
+                     JOIN hosts h ON h.id = a.host_id WHERE a.id = ?",
+                )
+                .bind(id.0)
+                .fetch_one(&mut *conn)
+                .await?;
+                audit::record(conn, "account credential replaced", &subject).await?;
                 Ok::<_, RegistryError>(())
             },
         )

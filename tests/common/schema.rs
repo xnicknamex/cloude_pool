@@ -7,7 +7,7 @@ use std::path::Path;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 /// The newest migration.
-pub const LATEST: i64 = 17;
+pub const LATEST: i64 = 18;
 
 pub const SCRIPT_0008: &str = include_str!("../../migrations/0008_plugin_accounts.sql");
 
@@ -117,7 +117,8 @@ pub async fn undo_after_0008(pool: &SqlitePool) {
         pool,
         &format!(
             "PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; \
-             DROP TABLE orphan_objects; DROP INDEX nodes_deleted; DROP TABLE account_leaving; DROP TABLE upkeep_settings; DROP TABLE account_secrets; DROP TABLE account_health; DROP TABLE mirror_jobs; \
+             DROP TRIGGER audit_owner_created; DROP TRIGGER audit_password_reset; DROP TRIGGER audit_session_started; DROP TRIGGER audit_session_ended; DROP TRIGGER audit_device_created; DROP TRIGGER audit_device_revoked; DROP TRIGGER audit_host_created; DROP TRIGGER audit_account_created; DROP TRIGGER audit_account_lifecycle; DROP TRIGGER audit_localdisk_settings; DROP TRIGGER audit_plugin_settings; DROP TRIGGER audit_restored; \
+             DROP TABLE audit_log; DROP TABLE incidents; DROP TABLE orphan_objects; DROP INDEX nodes_deleted; DROP TABLE account_leaving; DROP TABLE upkeep_settings; DROP TABLE account_secrets; DROP TABLE account_health; DROP TABLE mirror_jobs; \
              CREATE TEMP TABLE kept_shards AS SELECT version_id, host_id, stripe, \
              shard_index, account_id, object_name, object_len, state, mac FROM shard_objects; \
              DROP TABLE shard_objects; DROP TRIGGER capacity_reservations_require_staged; \

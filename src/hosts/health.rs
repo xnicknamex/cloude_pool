@@ -166,6 +166,29 @@ impl AccountHealth {
         self.readable() && !self.full
     }
 
+    /// Why the account cannot be used at all, in words; `None` while it can
+    /// be read.
+    pub fn problem(&self) -> Option<String> {
+        let auth = match self.auth {
+            AuthState::Valid => None,
+            AuthState::Expired => Some("login required"),
+            AuthState::Blocked if self.last_error == BackendError::IdentityMismatch.to_string() => {
+                Some("its credential belongs to another provider account; log in again")
+            }
+            AuthState::Blocked => Some("blocked by the provider; check it there"),
+        };
+        let reach = match self.reach {
+            Reachability::Healthy | Reachability::Suspect => None,
+            Reachability::RateLimited => Some("rate limited"),
+            Reachability::Unavailable => Some("does not answer"),
+        };
+        match (auth, reach) {
+            (None, None) => None,
+            (Some(one), None) | (None, Some(one)) => Some(one.to_owned()),
+            (Some(auth), Some(reach)) => Some(format!("{auth}; {reach}")),
+        }
+    }
+
     /// What the guard answers instead of asking the account.
     fn refusal(&self, now: i64) -> Option<BackendError> {
         match (self.auth, self.reach) {
@@ -402,6 +425,15 @@ impl Health {
     /// The health of an observed account.
     pub fn status(&self, account: AccountId) -> Option<AccountHealth> {
         self.lock().get(&account).map(|slot| slot.health.clone())
+    }
+
+    /// The health of every observed account.
+    pub fn statuses(&self) -> Vec<(AccountId, AccountHealth)> {
+        let slots = self.lock();
+        slots
+            .iter()
+            .map(|(&id, s)| (id, s.health.clone()))
+            .collect()
     }
 
     /// Whether `account` may be read now; true for one not observed.

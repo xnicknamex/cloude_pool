@@ -27,7 +27,9 @@
 <td>{% if let Some(enabled) = a.enabled %}{% if enabled %}{% call m::button(format!("/admin/accounts/{}/disable", a.id), "Disable", csrf, "secondary") %}{% endcall %}{% else %}{% call m::button(format!("/admin/accounts/{}/enable", a.id), "Enable", csrf, "secondary") %}{% endcall %}{% endif %}{% endif %}
 {% if a.can_check %}{% call m::button(format!("/admin/accounts/{}/check", a.id), "Check account", csrf, "secondary") %}{% endcall %}{% endif %}
 {% if let Some(href) = a.settings_href %}<a href="{{ href }}">Settings</a>{% endif %}
-{% if let Some(href) = a.login_href %}<a href="{{ href }}">Log in again</a>{% endif %}</td></tr>
+{% if let Some(href) = a.login_href %}<a href="{{ href }}">Log in again</a>{% endif %}
+{% if let Some(href) = a.drain_href %}<a href="{{ href }}">{% if a.lost_href.is_some() %}Drain{% else %}Lost: progress{% endif %}</a>{% endif %}
+{% if let Some(href) = a.lost_href %}<a href="{{ href }}">Declare lost</a>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>

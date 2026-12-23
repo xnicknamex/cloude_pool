@@ -17,6 +17,7 @@
 //! the owner only.
 
 mod actions;
+mod incidents;
 mod leaving;
 mod reclaim;
 mod scrub;
@@ -25,6 +26,7 @@ mod status;
 pub use actions::{
     Accepted, MirrorChange, MirrorPreview, PREVIEW_UNSAFE, PreviewToken, RepairPreview,
 };
+pub use incidents::{ALERT_HOURS, Incident};
 pub use leaving::{DrainPreview, Leaving, LossPreview};
 pub use status::{Below, HostBelow, TOTAL_ENTRIES, TOTAL_OBJECTS};
 
@@ -61,6 +63,8 @@ pub enum MirrorError {
     InvalidScrubDays,
     #[error("days must be between {} and {}", GRACE_DAYS.start(), GRACE_DAYS.end())]
     InvalidGraceDays,
+    #[error("hours must be between {} and {}", ALERT_HOURS.start(), ALERT_HOURS.end())]
+    InvalidAlertHours,
     #[error("the preview is out of date: the policy or the files changed")]
     PreviewChanged,
     #[error("{versions} file versions would keep fewer than {floor} complete mirrors")]

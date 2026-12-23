@@ -1,9 +1,9 @@
 # Handoff: state, working agreements, and the next step
 
 Updated 2026-12-23: M5 is merged (PR #31, `ff5d525`; gate #26 accepted by the
-owner; CI green on Linux and Windows). M6 has started on branch
+owner; CI green on Linux and Windows). All of M6 is implemented on branch
 `m6-outages`, not pushed: one commit per issue (#33 to #39), decisions in
-issue #32 and ADR 0014. What each slice did and what was not run is in
+issue #32 and ADR 0014. CI, Windows, and the mount tests have not run on it. What each slice did and what was not run is in
 `docs/verification.md`.
 Before that, 2026-12-22: M5-4 (mirror pages, issue #25) is committed on
 `m5-mirrors` (`be2a3f2`); M5-3 (owner actions on mirrors, issue #24) is
@@ -59,7 +59,7 @@ is written down here for the first time.
 | M4-0b-2 account opening with reasons | Implemented 2026-12-17, Linux only so far | ADR 0012 section 14 | `docs/verification.md` |
 | M4-0b-3 plugin allowlist, listing, provider accounts | Implemented 2026-12-17, Linux only so far | ADR 0012 sections 8, 10 | `docs/verification.md` |
 | M4 UI (templates #4, M4-1 to M4-4 #5-#8) | Merged 2026-12-21 (PR #20, `cf67234`); CI green on Linux and Windows; rclone mounts rerun (16 Linux, 13 Windows); **M4 gate #9 accepted by the owner** | ADR 0012 section 15, ADR 0008 section 3a | `docs/verification.md` |
-| M6 outages, repair, reclamation | In progress on `m6-outages`, one commit per issue #33-#39 | ADR 0014 | `docs/verification.md` |
+| M6 outages, repair, reclamation | Implemented 2026-12-23 on `m6-outages`, one commit per issue #33-#39; Linux only, not pushed; gate #27 open | ADR 0014 | `docs/verification.md` |
 | M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
 | M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
 | M5-3 owner actions on mirrors | Committed 2026-12-22 (`35d7e98`) on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
@@ -68,6 +68,10 @@ is written down here for the first time.
 This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
+
+State after M6-7 (2026-12-23, Linux): 547 passed, 0 failed, 33 ignored,
+plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass; audit was not
+run. Schema version 18.
 
 State after M5-4 (2026-12-22, Linux): 476 passed, 0 failed, 33 ignored,
 plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass. Schema

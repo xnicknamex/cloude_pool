@@ -551,6 +551,7 @@ async fn serve_store(
             Arc::clone(mirrors),
             accounts.registry().clone(),
             plugins.clone(),
+            clock.clone(),
         ))
     });
     let app = crate::http::router(auth, clock, limiter, accounts, content, backups);
@@ -693,14 +694,16 @@ const REOPEN_TICK: std::time::Duration = std::time::Duration::from_secs(15 * 60)
 
 /// Probes accounts that are out when their delay has passed. When some are
 /// back, resumes the cleanup and the mirror jobs that waited for them.
-/// Every [`REOPEN_TICK`] it also tries accounts that failed to open. Never
-/// ends.
+/// Every [`REOPEN_TICK`] it also tries accounts that failed to open. After
+/// each round it brings the incidents up to date and reports new alerts.
+/// Never ends.
 async fn health_daemon(
     health: Arc<crate::hosts::Health>,
     pool: Arc<crate::storage::pool::Pool>,
     mirrors: Arc<crate::mirrors::Mirrors>,
     registry: crate::hosts::Registry,
     plugins: PluginSet,
+    clock: Arc<SystemWallClock>,
 ) {
     let mut reopened_at = tokio::time::Instant::now();
     loop {
@@ -719,6 +722,24 @@ async fn health_daemon(
                 say!(stdout, "cleanup: {e}");
             }
             mirrors.nudge();
+        }
+        if let Some(now) = clock.unix_ms() {
+            match mirrors.update_incidents(now).await {
+                Ok(alerts) => {
+                    for i in alerts {
+                        let account = i.account.map(|(_, label)| format!(" / {label}"));
+                        say!(
+                            stdout,
+                            "outage alert: {}{} since {}: {}",
+                            i.host_label,
+                            account.unwrap_or_default(),
+                            crate::clock::utc_text(i.since_ms),
+                            i.problem
+                        );
+                    }
+                }
+                Err(e) => say!(stdout, "incidents: {e}"),
+            }
         }
         health.wait().await;
     }

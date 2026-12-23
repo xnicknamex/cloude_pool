@@ -111,8 +111,8 @@ ADR 0013):
   (`src/http/mirrors.rs`, `src/mirrors/status.rs`). A new host is no mirror
   target, and stores nothing, until the owner confirms the offer on its page.
 
-M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
-#32; gate #27):
+M6 is implemented on branch `m6-outages`, not merged (ADR 0014; owner decisions
+in issue #32; gate #27 is open, and the owner's to accept):
 - M6-1 (issue #33): account health with deadlines, backoff, and a whole-host
   breaker around every opened backend (`src/hosts/health.rs`, migration 0013).
 - M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
@@ -126,14 +126,17 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
   `src/mirrors/scrub.rs`, migration 0015).
 - M6-5 (issue #37): draining an account and declaring one lost, both explicit,
   through `move` jobs (`src/storage/pool/relocate.rs`,
-  `src/mirrors/leaving.rs`, migration 0016). No pages yet (M6-7).
+  `src/mirrors/leaving.rs`, migration 0016).
 - M6-6 (issue #38): the objects of deleted files are reclaimed after a grace
   period, and orphans of this pool swept; held after a restore until the owner
   allows it (`src/storage/pool/reclaim.rs`, migration 0017).
+- M6-7 (issue #39): incidents (one per whole-host outage), alerts after 24
+  hours that change nothing, the audit log, and the pages for health, audit,
+  settings, draining, and loss (`src/mirrors/incidents.rs`, `src/audit.rs`,
+  `src/http/upkeep.rs`, migration 0018).
 
-The Python prototype has been removed. Incidents and the audit log (M6-7,
-issue #39) and real providers (M8) do not exist until listed
-above. Do not report them as working.
+The Python prototype has been removed. Removing an emptied account from the pool, notifications
+outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.
 
 ## Checks
 

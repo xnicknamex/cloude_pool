@@ -9,6 +9,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
+use cloude_pool::audit::AuditLog;
 use cloude_pool::backup::{BackupOptions, Backups, open_local_backup_dir, restore};
 use cloude_pool::config::{Config, ReadConnections};
 use cloude_pool::hosts::{AccountId, BackendError, HostId, Registry, RegistryError};
@@ -338,6 +339,17 @@ async fn a_credential_of_another_provider_account_is_refused() {
     std::fs::write(site.file("b", "rotate"), "").unwrap();
     site.login(&set, b, "b:s3cret").await.unwrap();
     assert_eq!(site.token(b).await, ("b:s3cret+".to_owned(), 3));
+    // The audit log has the two logins that were accepted, no refused one,
+    // and nothing of a credential.
+    let log = AuditLog::new(&site.store).entries(None, 100).await.unwrap();
+    let logins: Vec<&str> = log
+        .iter()
+        .filter(|e| e.action == "account credential replaced")
+        .map(|e| e.subject.as_str())
+        .collect();
+    assert_eq!(logins.len(), 2, "{log:?}");
+    assert!(logins.iter().all(|s| s.ends_with(" / b")), "{logins:?}");
+    assert!(!format!("{log:?}").contains("s3cret"));
 }
 
 #[tokio::test]

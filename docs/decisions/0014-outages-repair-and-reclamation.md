@@ -225,3 +225,34 @@ exists before M8.
 - **Limits.** The figures of one step: 200 copies, 1000 orphans, one account
   listed. An upload of unknown outcome on a host that its file no longer
   targets goes only with the file.
+
+## 8. Incidents, audit log, and pages (M6-7, `src/mirrors/incidents.rs`, `src/audit.rs`, `src/http/upkeep.rs`, migration 0018)
+
+- **Incidents** are derived from what health knows, and from accounts that did
+  not open, after every probe round (at most a minute apart). One is open per
+  account, or one for the whole host while all its accounts (more than one)
+  are out. Accounts that go out shortly before, or come back shortly after (15
+  minutes), are part of the host's. An outage within an hour of the last one
+  continues its incident and counts as another occurrence. Ended incidents are
+  kept for 90 days. A full account is no outage; it shows on the status page.
+- **A long outage** (24 hours, 1 to 720) becomes an alert once: a line in the
+  server's output, a notice on the overview, and links to the repair preview
+  and, for a single account, the declare-lost preview. Nothing else reads
+  incidents: no repair, move, or loss follows from one (owner decision 1).
+- **Audit log.** Triggers write an entry in the transaction of the change:
+  owner, sessions, devices, hosts, accounts and their lifecycle, drains,
+  settings, restores. Policy changes, removals, repairs, and replaced
+  credentials are recorded by the code that makes them. Entries name columns
+  one by one and hold no password, token, verifier, credential, or value of an
+  account's settings; labels and paths are the owner's own. Entries never
+  change; the latest 10,000 are kept.
+- **Limits.** Failed logins are not recorded (they are rate limited), nor which
+  session made a change: there is one owner. The log is in the metadata, so a
+  restore returns it to the backup's state and adds the restore. Changes to the
+  backup settings and job retries are not recorded. No notification leaves the
+  server.
+- **Pages** (owner session only): `/admin/status`, `/admin/audit`,
+  `/admin/settings` with the approval after a restore, and per account the
+  previews and actions for draining, declaring lost, and taking back. Logging
+  in again exists since M6-3. An emptied account stays; removing it from the
+  pool is not part of M6.

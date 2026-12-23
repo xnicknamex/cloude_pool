@@ -89,7 +89,7 @@ cloude_pool/
     storage/
       format/                    # EXISTS (M1b-1): frames, AEAD, coding, shard objects
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
-      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); mirror.rs (M5-2, M5-3): fills and repairs a host's copy under a job claim; retire.rs, pins.rs (M5-3): gated removal of a copy (ADR 0013 sections 3-4); BackendSet stays static per run until M6, then a shared account-backend registry (ADR 0012 section 12)
+      pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); mirror.rs (M5-2, M5-3): fills and repairs a host's copy under a job claim; retire.rs, pins.rs (M5-3): gated removal of a copy (ADR 0013 sections 3-4); BackendSet is a shared live registry since M6-2 (ADR 0014 section 3)
     hosts/health.rs              # EXISTS (M6-1): deadlines, backoff, and health of every opened account (ADR 0014)
     secrets.rs                   # EXISTS (M6-3): encrypted provider credentials and their per-account handles (ADR 0014)
     storage/pool/scrub.rs        # EXISTS (M6-4): paced verification of stored shards (ADR 0014)
@@ -97,6 +97,9 @@ cloude_pool/
     storage/pool/relocate.rs     # EXISTS (M6-5): moves shards off draining and lost accounts (ADR 0014)
     mirrors/leaving.rs           # EXISTS (M6-5): drain and declare-lost actions, previews
     storage/pool/reclaim.rs      # EXISTS (M6-6): deletes objects of deleted files, and orphans (ADR 0014)
+    mirrors/incidents.rs         # EXISTS (M6-7): one record per outage, whole hosts included; informs only (ADR 0014)
+    audit.rs                     # EXISTS (M6-7): the audit log, mostly written by triggers
+    http/upkeep.rs               # EXISTS (M6-7): status, audit, settings, drain and loss pages
     mirrors.rs                   # EXISTS (M5-2): mirror jobs, reconciler, bounded worker (ADR 0013); mirrors/actions.rs (M5-3): previewed policy changes, repair; mirrors/status.rs (M5-4): jobs of a file, bounded folder totals
     health/                      # separate account conditions and retry decisions
     http/                        # EXISTS (M2-2, M2-3); mirrors.rs (M5-4): policy, preview, repair, and job pages

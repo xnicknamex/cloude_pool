@@ -16,17 +16,15 @@ use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cloude_pool_backend::{
-    AccountConfig, BackendError, BackendPlugin, Field, FieldKind, FieldRole, Limit,
-};
+use cloude_pool_backend::{AccountConfig, BackendPlugin, Field, FieldKind, FieldRole, Limit};
 
 use super::guard::OwnerSession;
 use super::html::render;
 use super::{AppState, internal_error};
+use crate::audit::AuditLog;
 use crate::clock::utc_text;
 use crate::hosts::{
-    Account, AccountHealth, AccountId, AuthState, HostId, Lifecycle, PluginConfig, Reachability,
-    Registry, RegistryError,
+    Account, AccountHealth, AccountId, HostId, Lifecycle, PluginConfig, Registry, RegistryError,
 };
 use crate::metadata::MetadataStore;
 use crate::namespace::NamespacePath;
@@ -42,6 +40,7 @@ pub struct AccountAdmin {
     registry: Registry,
     ledger: CapacityLedger,
     plugins: Arc<PluginSet>,
+    audit: AuditLog,
 }
 
 impl AccountAdmin {
@@ -50,6 +49,7 @@ impl AccountAdmin {
             registry: Registry::new(store),
             ledger: CapacityLedger::new(store),
             plugins: Arc::new(plugins),
+            audit: AuditLog::new(store),
         }
     }
 
@@ -61,6 +61,14 @@ impl AccountAdmin {
 
     pub(crate) fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    pub(super) fn plugins(&self) -> &PluginSet {
+        &self.plugins
+    }
+
+    pub(super) fn audit(&self) -> &AuditLog {
+        &self.audit
     }
 
     /// A compiled plugin enabled in this run.
@@ -76,11 +84,11 @@ struct Message<'a> {
     message: &'a str,
 }
 
-fn message(status: StatusCode, title: &str, message: &str) -> Response {
+pub(super) fn message(status: StatusCode, title: &str, message: &str) -> Response {
     render(status, &Message { title, message })
 }
 
-fn see_host(host: HostId) -> Response {
+pub(super) fn see_host(host: HostId) -> Response {
     match HeaderValue::try_from(format!("/admin/hosts/{}", host.get())) {
         Ok(location) => (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response(),
         Err(e) => internal_error("account pages redirect", &e),
@@ -88,7 +96,7 @@ fn see_host(host: HostId) -> Response {
 }
 
 /// Registry errors the owner can act on, as a page; others are internal.
-fn refused(error: &RegistryError) -> Response {
+pub(super) fn refused(error: &RegistryError) -> Response {
     let status = match error {
         RegistryError::HostNotFound(_) | RegistryError::AccountNotFound(_) => StatusCode::NOT_FOUND,
         RegistryError::InvalidLabel { .. }
@@ -228,6 +236,9 @@ struct AccountRow {
     capacity: String,
     settings_href: Option<String>,
     login_href: Option<String>,
+    /// The pages for leaving the pool; nothing leaves without a data key.
+    drain_href: Option<String>,
+    lost_href: Option<String>,
     /// `Some(true)` offers "Disable", `Some(false)` "Enable".
     enabled: Option<bool>,
     can_check: bool,
@@ -311,19 +322,7 @@ fn availability(account: &Account, run: Option<&BackendSet>, unconfirmed: bool) 
 
 /// Why an opened account is not fully usable.
 fn health_text(h: &AccountHealth) -> String {
-    let mut parts = Vec::new();
-    match h.auth {
-        AuthState::Valid => {}
-        AuthState::Expired => parts.push("login required".to_owned()),
-        AuthState::Blocked if h.last_error == BackendError::IdentityMismatch.to_string() => parts
-            .push("its credential belongs to another provider account; log in again".to_owned()),
-        AuthState::Blocked => parts.push("blocked by the provider; check it there".to_owned()),
-    }
-    match h.reach {
-        Reachability::Healthy | Reachability::Suspect => {}
-        Reachability::RateLimited => parts.push("rate limited".to_owned()),
-        Reachability::Unavailable => parts.push("does not answer".to_owned()),
-    }
+    let mut parts: Vec<String> = h.problem().into_iter().collect();
     if let Some(since) = h.out_since_ms {
         parts.push(format!("since {}", utc_text(since)));
     }
@@ -415,6 +414,14 @@ fn account_row(
                 .enabled(&plugin_id)
                 .is_some_and(|p| secret_field(p.info().fields).is_some()))
         .then(|| format!("/admin/accounts/{}/login", account.id.get())),
+        drain_href: (run.is_some() && account.lifecycle != Lifecycle::Removed)
+            .then(|| format!("/admin/accounts/{}/drain", account.id.get())),
+        lost_href: (run.is_some()
+            && !matches!(
+                account.lifecycle,
+                Lifecycle::Removed | Lifecycle::DeclaredLost
+            ))
+        .then(|| format!("/admin/accounts/{}/lost", account.id.get())),
         can_check: run.is_some() && admin.enabled(&plugin_id).is_some() && enabled.is_some(),
     }
 }
@@ -839,7 +846,7 @@ fn no_login() -> Response {
 }
 
 /// An account may take data now that jobs waited for.
-fn nudge(state: &AppState) {
+pub(super) fn nudge(state: &AppState) {
     if let Some(mirrors) = &state.mirrors {
         mirrors.nudge();
     }

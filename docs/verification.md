@@ -1,5 +1,40 @@
 # Verification record
 
+## M6-7: incidents, audit log, and pages (2026-12-23, Linux)
+
+Issue #39, ADR 0014 section 8; migration 0018. Local folders and synthetic
+data only. This completes the slices of M6; the gate #27 is the owner's.
+
+- **Gate:** 547 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass.
+- **A failure in the run before that one, not from M6:**
+  `tests/dav.rs` `on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+  failed once: 20 s after the client was gone the upload was still `staged`,
+  with 5 reservations and 3 staging files. Repeated 500 times each on this tree
+  and on `main` (`ff5d525`), up to 32 at once: 0 failures here, 1 on `main`
+  with the same state. The cause is not known: a race in the test or a missed
+  cleanup, which the next start would do. Not fixed here.
+- **Issue gate (`tests/incidents.rs`, `tests/mirror_pages.rs`, `tests/http.rs`):**
+  - *One incident for a host:* also when its accounts go out, or come back, one
+    after the other.
+  - *Nothing automatic:* after 31 days out there is one alert and no job, no
+    drain, no loss, and no changed shard.
+  - *No credentials in the audit log:* passwords, the session token, the app
+    password, hashes, provider credentials, and account folders are looked for
+    and absent.
+  - *Device credentials* get 403 on every new page and action, also together
+    with a valid session.
+- **Run by hand:** `serve` on loopback with throwaway local accounts, pages
+  read with curl. A host whose folders were moved away showed one outage. The
+  first run also showed a mistake the tests had missed: accounts that came back
+  one by one each left an incident of their own. Corrected (15 minutes for a
+  host to return), tested, and seen right in a second run.
+- **Mutants:** 21 written. Of the first 18, 17 were killed; the survivor (a host
+  with a single account) got a test. After the correction the 12 on incidents
+  ran again with 3 new ones: 15 of 15 killed.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, the pages in a
+  browser.
+
 ## M6-6: reclaiming space (2026-12-23, Linux)
 
 Issue #38, ADR 0014 section 7; migration 0017. Local folders and synthetic
