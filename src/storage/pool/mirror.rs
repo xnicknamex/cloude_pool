@@ -92,7 +92,7 @@ struct Produced {
 }
 
 /// What a check of one stored object found.
-enum Checked {
+pub(super) enum Checked {
     Good,
     /// Authoritatively absent (G1).
     Missing,
@@ -235,11 +235,13 @@ impl Pool {
             .buffer_unordered(self.options.parallel_transfers)
             .collect()
             .await;
+        let now = now_ms()?;
+        let mut good = Vec::new();
         let (mut missing, mut invalid, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
         for check in checks {
             let (row, checked) = check?;
             match checked {
-                Checked::Good => {}
+                Checked::Good => good.push(row),
                 Checked::Missing => missing.push(row),
                 Checked::Invalid => invalid.push(row),
                 Checked::Unknown(e) => unknown.push(e),
@@ -248,6 +250,7 @@ impl Pool {
         // An invalid object goes only once its replacement can be built.
         let mut stuck = None;
         let mut replaceable = Vec::new();
+        let mut damaged = Vec::new();
         for row in invalid {
             let (stripe, index) = (row.shard.stripe, row.shard.index);
             match self.produce(version, host, &keys, stripe, &[index]).await? {
@@ -260,6 +263,7 @@ impl Pool {
                         "stripe {stripe} shard {} is invalid and cannot be rebuilt now: {reason}",
                         index.get()
                     ));
+                    damaged.push(row);
                 }
             }
         }
@@ -270,6 +274,12 @@ impl Pool {
                 if let Some(reason) = check_claim(conn, version, host, claim, Wants::Target).await?
                 {
                     return Ok::<_, PoolError>(Some(reason));
+                }
+                for row in &good {
+                    rows::record_check(conn, version, host, row, None, now).await?;
+                }
+                for row in &damaged {
+                    rows::record_check(conn, version, host, row, Some("invalid"), now).await?;
                 }
                 for row in &missing {
                     record_absent(conn, version, host, row).await?;
@@ -300,7 +310,7 @@ impl Pool {
         })))
     }
 
-    async fn check_shard(
+    pub(super) async fn check_shard(
         &self,
         keys: &Arc<VersionKeys>,
         row: &LiveShard,

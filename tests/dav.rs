@@ -2980,7 +2980,7 @@ async fn browser_pages_show_placements_and_folder_totals() {
         "<td class=\"num\">3 of 3</td>",
         "<td>localdisk</td><td>yes</td>",
         "<dt>Mirror backlog</dt><dd>none</dd>",
-        "not tracked yet (verification arrives in M6)",
+        "none yet since the upload",
     ] {
         assert!(file.contains(expected), "{expected}: {file}");
     }

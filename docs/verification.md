@@ -1,5 +1,26 @@
 # Verification record
 
+## M6-4: background verification and repair of damage (2026-12-23, Linux)
+
+Issue #36, ADR 0014 section 5. Local folders and synthetic data only.
+
+- **Gate:** 514 passed, 0 failed, 33 ignored. fmt, clippy (workspace and SDK alone, `-D warnings`), and
+  `cargo deny` pass.
+- **Issue gate:** a corrupt and a missing shard next to a healthy mirror are
+  never returned, are recorded, and are replaced by identical bytes. Two
+  emptied accounts under 3+2 give exact bytes and are rebuilt; with three
+  lost, reads fail with `NotEnoughShards` and the repair is visibly blocked.
+  An outage records no damage and queues nothing new (`tests/scrub.rs`).
+- **Mutants:** 15 in the first run, 12 killed. The survivors led to one fix
+  (a shard that keeps failing now waits a quarter of a pass, so it cannot
+  hold up a small pool), one redundant limit removed, and one assertion added;
+  the three, adapted, were then killed.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, the daemon's
+  own timer (its step is tested), a large pool.
+
+Correction to the M6-1 record below: it says 17 mutants; there were 16
+distinct ones, all killed.
+
 ## M6-3: encrypted provider credentials (issue #35, 2026-12-23)
 
 **Scope.** ADR 0014 section 4; migration 0014. The SDK gains `Secret`,

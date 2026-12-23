@@ -30,6 +30,7 @@ use crate::namespace::{
     FileVersionId, ListCursor, MoveMode, Name, NamespaceError, NamespacePath, Node, NodeId,
     NodeKind, NodePin,
 };
+use crate::storage::pool::AccountShards;
 
 /// Where the browser is mounted.
 pub(super) const PREFIX: &str = "/admin/files";
@@ -97,6 +98,8 @@ struct VersionView {
     stripes: u64,
     protection: String,
     readable: bool,
+    verified: String,
+    verified_problem: bool,
     hosts: Vec<HostRow>,
     accounts: Vec<AccountRow>,
 }
@@ -369,6 +372,24 @@ fn excluded_state(held: u64, removing: bool) -> (String, bool) {
     }
 }
 
+/// When the version's stored shards were last read and checked, in words,
+/// and whether some were found damaged.
+fn verification(accounts: &[AccountShards]) -> (String, bool) {
+    let damaged: u64 = accounts.iter().map(|a| a.damaged).sum();
+    let unverified: u64 = accounts.iter().map(|a| a.unverified).sum();
+    let mut text = match accounts.iter().filter_map(|a| a.verified_at_ms).min() {
+        Some(oldest) => format!("oldest check {}", utc_text(oldest)),
+        None => "none yet since the upload".to_owned(),
+    };
+    if unverified > 0 && accounts.iter().any(|a| a.verified_at_ms.is_some()) {
+        text.push_str(&format!("; {unverified} shards not checked yet"));
+    }
+    if damaged > 0 {
+        text.push_str(&format!("; {damaged} shards are missing or damaged"));
+    }
+    (text, damaged > 0)
+}
+
 /// A file's open mirror jobs in words, and whether any is blocked.
 fn backlog(jobs: &[Job]) -> (String, bool) {
     if jobs.is_empty() {
@@ -479,6 +500,7 @@ async fn version_view(
             }
         })
         .collect();
+    let (verified, verified_problem) = verification(&placement.accounts);
     let min = placement.min_available_indexes;
     let readable = min >= k;
     let protection = if readable {
@@ -501,6 +523,8 @@ async fn version_view(
         stripes: placement.stripes,
         protection,
         readable,
+        verified,
+        verified_problem,
         hosts: host_rows,
         accounts,
     }))
@@ -746,6 +770,37 @@ pub(super) fn refused(error: NamespaceError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_verification_names_its_gaps() {
+        let account = |damaged, unverified, verified_at_ms| AccountShards {
+            host: crate::hosts::HostId::new(1),
+            account: crate::hosts::AccountId::new(1),
+            stored: 3,
+            unknown: 0,
+            absent: 0,
+            stored_bytes: 3,
+            damaged,
+            unverified,
+            verified_at_ms,
+            indexes: 1,
+            available: true,
+        };
+        let (text, problem) = verification(&[account(0, 3, None)]);
+        assert_eq!(
+            (text.as_str(), problem),
+            ("none yet since the upload", false)
+        );
+        let checked = [account(0, 0, Some(86_400_000)), account(0, 0, Some(0))];
+        let (text, problem) = verification(&checked);
+        assert_eq!(
+            (text, problem),
+            (format!("oldest check {}", utc_text(0)), false)
+        );
+        let (text, problem) = verification(&[account(2, 1, Some(0))]);
+        assert!(text.contains("1 shards not checked yet"), "{text}");
+        assert!(text.contains("2 shards are missing or damaged") && problem);
+    }
 
     #[test]
     fn host_states_tell_complete_degraded_partial_and_missing_copies_apart() {

@@ -540,6 +540,9 @@ async fn serve_store(
     let mirror = content
         .as_ref()
         .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
+    let scrub = content
+        .as_ref()
+        .map(|(_, mirrors)| scrub_daemon(Arc::clone(mirrors), clock.clone()));
     let health = content.as_ref().and_then(|(dav, mirrors)| {
         let health = dav.pool().backends().health()?;
         Some(health_daemon(
@@ -579,6 +582,12 @@ async fn serve_store(
             async {
                 match mirror {
                     Some(mirror) => mirror.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match scrub {
+                    Some(scrub) => scrub.await,
                     None => std::future::pending().await,
                 }
             },
@@ -625,6 +634,31 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
             }
             Ok(None) => {}
             Err(e) => say!(stdout, "backup: {e}"),
+        }
+    }
+}
+
+/// How often the background verification reads its next shards.
+const SCRUB_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Verifies stored shards at the owner's pace and reports damage. Never
+/// ends.
+async fn scrub_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
+    loop {
+        tokio::time::sleep(SCRUB_TICK).await;
+        let Some(now) = clock.unix_ms() else {
+            say!(stdout, "verification: the system clock is unavailable");
+            continue;
+        };
+        match mirrors.scrub(now).await {
+            Ok((found, repairs)) if found.missing + found.invalid + repairs > 0 => say!(
+                stdout,
+                "verification: {} shards missing, {} invalid; {repairs} repairs queued",
+                found.missing,
+                found.invalid
+            ),
+            Ok(_) => {}
+            Err(e) => say!(stdout, "verification: {e}"),
         }
     }
 }

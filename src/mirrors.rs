@@ -12,10 +12,12 @@
 //! does not change. A cancelled job is not queued again until the policy
 //! generation changes or the owner retries it.
 //!
-//! The reconciler queues copies only. Repairs and removals are queued by the
-//! owner's [`actions`] and never by a scan.
+//! The reconciler queues copies only. Repairs are queued by the owner's
+//! [`actions`] and for damage the background verification found; removals by
+//! the owner only.
 
 mod actions;
+mod scrub;
 mod status;
 
 pub use actions::{
@@ -33,7 +35,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 use crate::namespace::{self, FileVersionId, NamespaceError};
-use crate::storage::pool::{MirrorClaim, MirrorOutcome, Pool, PoolError};
+use crate::storage::pool::{MirrorClaim, MirrorOutcome, Pool, PoolError, SCRUB_DAYS};
 
 /// Versions one reconciler transaction examines.
 const SCAN_BATCH: i64 = 500;
@@ -52,6 +54,8 @@ pub enum MirrorError {
     Pool(#[from] PoolError),
     #[error("workers must be between {} and {}", WORKERS.start(), WORKERS.end())]
     InvalidWorkers,
+    #[error("days must be between {} and {}", SCRUB_DAYS.start(), SCRUB_DAYS.end())]
+    InvalidScrubDays,
     #[error("the preview is out of date: the policy or the files changed")]
     PreviewChanged,
     #[error("{versions} file versions would keep fewer than {floor} complete mirrors")]

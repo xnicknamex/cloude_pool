@@ -121,9 +121,12 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
 - M6-3 (issue #35): provider credentials, encrypted in the metadata database,
   with a per-account handle for plugins and a login page (`src/secrets.rs`,
   migration 0014). Synthetic plugins only.
+- M6-4 (issue #36): paced background verification of every shard, and repair
+  jobs for the damage it finds (`src/storage/pool/scrub.rs`,
+  `src/mirrors/scrub.rs`, migration 0015).
 
-The Python prototype has been removed. Scrubbing, drain, garbage collection, and incidents (M6-4 to
-M6-7, issues #36 to #39) and real providers (M8) do not exist until listed
+The Python prototype has been removed. Drain, garbage collection, and incidents (M6-5 to
+M6-7, issues #37 to #39) and real providers (M8) do not exist until listed
 above. Do not report them as working.
 
 ## Checks

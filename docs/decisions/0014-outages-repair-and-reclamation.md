@@ -132,3 +132,34 @@ exists before M8.
   nothing to compare and only checks that the credential works.
 - **Restore.** Checkpoints carry the encrypted rows. Tokens rotated since may
   be invalid, and then need a login.
+
+## 5. Verification and repair of damage (M6-4, `src/storage/pool/scrub.rs`, `src/mirrors/scrub.rs`)
+
+- **What.** Every stored shard of every committed version of a live file is
+  read whole and must match its recorded MAC. The oldest check comes first;
+  shards never verified come before all others. Checkpoints of the metadata
+  are not covered.
+- **Pace.** A pass takes three quarters of the interval (30 days, 1 to 365);
+  the rest is slack. Each minute the daemon may read the share of all stored
+  bytes that the elapsed time is of the pass, two shards at a time and at
+  most 256 a step. Time beyond one hour is not saved up, so an outage or a
+  pause causes no burst. Many new uploads can delay older shards, because they
+  are checked first.
+- **Evidence.** Only `NotFound` (G1) means missing, and only a whole object
+  that fails its check means invalid. Any other error says nothing: the shard
+  waits a quarter of a pass, so that one that keeps failing does not take the
+  turns of the others. Accounts that are out are not asked.
+- **Record.** `shard_objects` gains `verified_at_ms` and `damage`
+  (migration 0015). A damaged shard keeps its row, but no longer counts for a
+  complete copy, the protection shown, or the mirrors that must survive a
+  removal. Reads try it last, and verify what they return in any case.
+- **Repair.** Each damaged copy its file still wants gets one repair job. That
+  job (ADR 0013 section 4) checks the whole copy, takes identical shards from
+  another host or else rebuilds them, and is visibly blocked without a source
+  or a destination. No repair is queued while the damaged shard's account is
+  out, within 24 hours of the last one, or after the owner cancelled one at
+  the same policy generation.
+- **Not an exception to decision 1.** An outage leads to no repair: damage is
+  recorded only by an account that answers.
+- **Known limit.** A copy with an open but blocked job gets no repair until
+  that job ends. The owner's repair replaces it at once.

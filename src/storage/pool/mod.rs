@@ -31,6 +31,7 @@ mod pins;
 mod read;
 mod retire;
 mod rows;
+mod scrub;
 mod write;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -69,6 +70,7 @@ pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use dropped::StagedGuard;
 pub use mirror::{MirrorClaim, MirrorOutcome};
 pub(crate) use retire::min_complete_mirrors;
+pub use scrub::{SCRUB_DAYS, ScrubReport};
 pub use write::StagedWrite;
 
 /// Most transfers one operation runs at once.
@@ -570,7 +572,8 @@ pub struct HostCopy {
     /// k+m times the stripe count.
     pub expected: u64,
     pub stored: u64,
-    /// Planned shards whose upload outcome is not known.
+    /// Planned shards whose upload outcome is not known, and stored ones
+    /// being retired or found damaged.
     pub unknown: u64,
     pub absent: u64,
 }
@@ -608,6 +611,13 @@ pub struct AccountShards {
     pub unknown: u64,
     pub absent: u64,
     pub stored_bytes: u64,
+    /// Stored shards the last check found missing or invalid; they are not
+    /// in `stored`.
+    pub damaged: u64,
+    /// Stored shards never verified since their upload, and the oldest
+    /// verification of the others.
+    pub unverified: u64,
+    pub verified_at_ms: Option<i64>,
     /// Bit `i` set: index `i` is stored on this account in some stripe.
     pub indexes: u8,
     /// Whether the account is opened in this run and not known to be out.
@@ -754,6 +764,7 @@ pub struct Pool {
     next_staging: AtomicU64,
     dropped: Arc<dropped::Dropped>,
     pins: Arc<pins::Pins>,
+    scrub: std::sync::Mutex<scrub::ScrubState>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -848,6 +859,7 @@ impl Pool {
             next_staging: AtomicU64::new(0),
             dropped: Arc::default(),
             pins: Arc::default(),
+            scrub: std::sync::Mutex::default(),
         };
         let report = pool.recover().await?;
         Ok((pool, report))
