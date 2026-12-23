@@ -18,6 +18,7 @@
 
 mod actions;
 mod leaving;
+mod reclaim;
 mod scrub;
 mod status;
 
@@ -37,7 +38,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::hosts::{AccountId, HostId, Lifecycle};
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
 use crate::namespace::{self, FileVersionId, NamespaceError};
-use crate::storage::pool::{MirrorClaim, MirrorOutcome, Pool, PoolError, SCRUB_DAYS};
+use crate::storage::pool::{GRACE_DAYS, MirrorClaim, MirrorOutcome, Pool, PoolError, SCRUB_DAYS};
 
 /// Versions one reconciler transaction examines.
 const SCAN_BATCH: i64 = 500;
@@ -58,6 +59,8 @@ pub enum MirrorError {
     InvalidWorkers,
     #[error("days must be between {} and {}", SCRUB_DAYS.start(), SCRUB_DAYS.end())]
     InvalidScrubDays,
+    #[error("days must be between {} and {}", GRACE_DAYS.start(), GRACE_DAYS.end())]
+    InvalidGraceDays,
     #[error("the preview is out of date: the policy or the files changed")]
     PreviewChanged,
     #[error("{versions} file versions would keep fewer than {floor} complete mirrors")]

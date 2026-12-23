@@ -7,7 +7,7 @@ use std::path::Path;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 /// The newest migration.
-pub const LATEST: i64 = 16;
+pub const LATEST: i64 = 17;
 
 pub const SCRIPT_0008: &str = include_str!("../../migrations/0008_plugin_accounts.sql");
 
@@ -117,7 +117,7 @@ pub async fn undo_after_0008(pool: &SqlitePool) {
         pool,
         &format!(
             "PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; \
-             DROP TABLE account_leaving; DROP TABLE upkeep_settings; DROP TABLE account_secrets; DROP TABLE account_health; DROP TABLE mirror_jobs; \
+             DROP TABLE orphan_objects; DROP INDEX nodes_deleted; DROP TABLE account_leaving; DROP TABLE upkeep_settings; DROP TABLE account_secrets; DROP TABLE account_health; DROP TABLE mirror_jobs; \
              CREATE TEMP TABLE kept_shards AS SELECT version_id, host_id, stripe, \
              shard_index, account_id, object_name, object_len, state, mac FROM shard_objects; \
              DROP TABLE shard_objects; DROP TRIGGER capacity_reservations_require_staged; \

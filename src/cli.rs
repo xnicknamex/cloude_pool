@@ -542,7 +542,7 @@ async fn serve_store(
         .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
     let scrub = content
         .as_ref()
-        .map(|(_, mirrors)| scrub_daemon(Arc::clone(mirrors), clock.clone()));
+        .map(|(_, mirrors)| upkeep_daemon(Arc::clone(mirrors), clock.clone()));
     let health = content.as_ref().and_then(|(dav, mirrors)| {
         let health = dav.pool().backends().health()?;
         Some(health_daemon(
@@ -638,14 +638,15 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
     }
 }
 
-/// How often the background verification reads its next shards.
-const SCRUB_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the next shards are verified and space is reclaimed.
+const UPKEEP_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Verifies stored shards at the owner's pace and reports damage. Never
-/// ends.
-async fn scrub_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
+/// Verifies stored shards at the owner's pace, reclaims the space of deleted
+/// files, and reports both. Never ends.
+async fn upkeep_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
+    let mut held = false;
     loop {
-        tokio::time::sleep(SCRUB_TICK).await;
+        tokio::time::sleep(UPKEEP_TICK).await;
         let Some(now) = clock.unix_ms() else {
             say!(stdout, "verification: the system clock is unavailable");
             continue;
@@ -659,6 +660,30 @@ async fn scrub_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWa
             ),
             Ok(_) => {}
             Err(e) => say!(stdout, "verification: {e}"),
+        }
+        match mirrors.reclaim(now).await {
+            Ok(done) if done.held => {
+                if !held {
+                    say!(
+                        stdout,
+                        "cleanup: waits for the owner's approval after the restore"
+                    );
+                }
+                held = true;
+            }
+            Ok(done) => {
+                held = false;
+                if done.deleted + done.orphans_found + done.orphans_deleted > 0 {
+                    say!(
+                        stdout,
+                        "cleanup: {} objects deleted, {} orphans found, {} orphans deleted",
+                        done.deleted,
+                        done.orphans_found,
+                        done.orphans_deleted
+                    );
+                }
+            }
+            Err(e) => say!(stdout, "cleanup: {e}"),
         }
     }
 }

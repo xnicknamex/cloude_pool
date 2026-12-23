@@ -367,7 +367,7 @@ mod tests {
             parts.as_slice() >= [3, 51, 3].as_slice(),
             "linked SQLite {version} predates 3.51.3"
         );
-        assert_eq!(store.schema_version().await.unwrap(), 16);
+        assert_eq!(store.schema_version().await.unwrap(), 17);
         // Migration 0008 switches foreign keys off on the writer connection.
         let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(store.writer())

@@ -29,6 +29,7 @@ mod dropped;
 mod mirror;
 mod pins;
 mod read;
+mod reclaim;
 mod relocate;
 mod retire;
 mod rows;
@@ -70,6 +71,7 @@ use crate::storage::placement::{
 pub use copy::{CopyDepth, CopyOutcome, MAX_COPY_NODES};
 pub use dropped::StagedGuard;
 pub use mirror::{MirrorClaim, MirrorOutcome};
+pub use reclaim::{GRACE_DAYS, ReclaimReport};
 pub use relocate::{DrainRoom, LEAVING_NAMED, LossImpact};
 pub(crate) use retire::min_complete_mirrors;
 pub use scrub::{SCRUB_DAYS, ScrubReport};
@@ -777,6 +779,7 @@ pub struct Pool {
     dropped: Arc<dropped::Dropped>,
     pins: Arc<pins::Pins>,
     scrub: std::sync::Mutex<scrub::ScrubState>,
+    reclaim: std::sync::Mutex<reclaim::ReclaimState>,
 }
 
 impl std::fmt::Debug for Pool {
@@ -872,6 +875,7 @@ impl Pool {
             dropped: Arc::default(),
             pins: Arc::default(),
             scrub: std::sync::Mutex::default(),
+            reclaim: std::sync::Mutex::default(),
         };
         let report = pool.recover().await?;
         Ok((pool, report))
@@ -903,7 +907,9 @@ impl Pool {
     }
 
     /// Retries deleting the objects of abandoned versions that may still
-    /// exist. Safe to call at any time.
+    /// exist. Safe to call at any time. After a restore they wait for the
+    /// owner like everything reclaimed: a write that was running when the
+    /// backup was made may have been committed later.
     pub async fn cleanup_abandoned(&self) -> Result<CleanupReport, PoolError> {
         let versions = in_transaction(
             &self.reader,
@@ -912,6 +918,21 @@ impl Pool {
         )
         .await?;
         let mut total = CleanupReport::default();
+        if self.reclamation_held().await? {
+            total.remaining = in_transaction(
+                &self.reader,
+                BEGIN_READ,
+                async |conn: &mut SqliteConnection| {
+                    let mut n = 0;
+                    for &version in &versions {
+                        n += rows::live_shards(conn, version).await?.len() as u64;
+                    }
+                    Ok::<_, PoolError>(n)
+                },
+            )
+            .await?;
+            return Ok(total);
+        }
         for version in versions {
             total += self.delete_objects(version).await?;
         }

@@ -1,5 +1,31 @@
 # Verification record
 
+## M6-6: reclaiming space (2026-12-23, Linux)
+
+Issue #38, ADR 0014 section 7; migration 0017. Local folders and synthetic
+data only.
+
+- **Gate:** 536 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass. This run also covers the final
+  M6-5 code. Afterwards only the orphan test was extended; `tests/reclaim.rs`
+  (8 tests) was run again and passes.
+- **Issue gate (`tests/reclaim.rs`):**
+  - *Not before the grace period, nor under a reader:* the objects stay until 7
+    days after the deletion, and until a running read of the file has ended.
+  - *A stop in the middle* resumes from the shard rows after a restart; an
+    account that is out keeps its objects queued.
+  - *A partial listing proves nothing:* hidden objects change no row.
+  - *After a restore* nothing is deleted, also no abandoned upload, until the
+    owner allows it; the next restore holds it again.
+  - *Unrelated objects stay:* another pool's shards, a name with a suffix, and
+    a stranger's file.
+- **Mutants:** 14 written, 13 killed at first; the survivor (an orphan was
+  forgotten when its delete failed) is killed by the extended test. 14 of 14.
+- **Corrected on the way:** the restore test planted its orphan next to a file
+  picked at random and failed now and then; it now picks a fixed one.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, a process kill
+  (stops are cancelled futures plus a reopened store), a large backlog.
+
 ## M6-5: draining accounts and declaring them lost (2026-12-23, Linux)
 
 Issue #37, ADR 0014 section 6; migration 0016. Local folders and synthetic

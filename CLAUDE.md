@@ -127,9 +127,12 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
 - M6-5 (issue #37): draining an account and declaring one lost, both explicit,
   through `move` jobs (`src/storage/pool/relocate.rs`,
   `src/mirrors/leaving.rs`, migration 0016). No pages yet (M6-7).
+- M6-6 (issue #38): the objects of deleted files are reclaimed after a grace
+  period, and orphans of this pool swept; held after a restore until the owner
+  allows it (`src/storage/pool/reclaim.rs`, migration 0017).
 
-The Python prototype has been removed. Garbage collection and incidents (M6-6 and
-M6-7, issues #38 and #39) and real providers (M8) do not exist until listed
+The Python prototype has been removed. Incidents and the audit log (M6-7,
+issue #39) and real providers (M8) do not exist until listed
 above. Do not report them as working.
 
 ## Checks

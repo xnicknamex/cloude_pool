@@ -196,3 +196,32 @@ exists before M8.
 - **Consequences.** Moves may use the repair headroom. A host with a draining
   or lost account is no surviving mirror for the removal of another one until
   its copies have moved. Backups on the account are not moved.
+
+## 7. Reclaiming space (M6-6, `src/storage/pool/reclaim.rs`, `src/mirrors/reclaim.rs`, migration 0017)
+
+- **What.** The objects of deleted files, after a grace period (7 days, 1 to
+  365) counted from the deletion; objects whose delete was begun but never
+  confirmed (a drain that ended early, an account that returned); and orphans.
+  Older versions of a file that still exists are history and stay.
+- **Queue.** The shard rows are the queue. One transaction checks the tombstone
+  and its age again and marks the rows `retiring`; the database allows that
+  without a job only for a deleted file. Then running reads of the version are
+  waited for, and the objects are deleted. Only a confirmed delete, or
+  `NotFound` (G1), makes a row `absent`. A stop at any point resumes from the
+  rows. Objects on an account that is out stay queued and hold up no others.
+- **No overlap with jobs.** A step never runs while mirror jobs do: a job could
+  store a shard again under the name being deleted.
+- **Orphans.** Each account is listed once a day. An orphan has exactly a shard
+  name of this pool (its id is part of the name) and no row. It is recorded
+  when first found and deleted after its own grace period, if no row names it
+  even then. What a listing lacks proves nothing and is not used. Nothing else
+  on an account is touched; parts of old checkpoints are not swept.
+- **After a restore** nothing is reclaimed until the owner allows it, also not
+  the uploads of a write that was running when the backup was made: the
+  restored metadata may be older than the objects. Orphans are recorded only
+  from then on, so their grace starts with the approval. A later restore holds
+  everything again. Files deleted after the backup appear again in the
+  restored tree; they are readable only while their objects still exist.
+- **Limits.** The figures of one step: 200 copies, 1000 orphans, one account
+  listed. An upload of unknown outcome on a host that its file no longer
+  targets goes only with the file.
