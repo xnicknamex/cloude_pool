@@ -26,6 +26,7 @@ Issue #48.
   pass. A run before it, with a Windows build and mounts on the same machine, failed one
   test: `live_locks_are_bounded_and_expired_ones_do_not_count` has a time limit and needed
   68 s. It then passed 5 of 5 on its own, and in the gate.
+- **Gate (Windows 11, natively, full suite):** 563 passed, 0 failed, 14 ignored.
 
 ## M7-6: mounts through failures, and the pages in a browser (2026-12-23, Linux and Windows)
 
