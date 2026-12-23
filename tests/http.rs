@@ -910,90 +910,115 @@ async fn healthz_says_only_that_the_server_answers() {
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
+/// The path of every route in `src/http/mod.rs`, so that a new one is
+/// checked without being listed here.
+fn routes() -> Vec<String> {
+    let source = include_str!("../src/http/mod.rs");
+    let (_, routes) = source.split_once("let public = Router::new()").unwrap();
+    let (routes, _) = routes.split_once(".fallback(").unwrap();
+    routes
+        .split(".route(")
+        .skip(1)
+        .map(|route| {
+            let path = route.split('"').nth(1).unwrap();
+            let path = path.replace("{id}", "1").replace("{*rest}", "x/y");
+            path.replace("{plugin}", "localdisk")
+                .replace("{action}", "stop")
+        })
+        .collect()
+}
+
+/// Every route and method, with every kind of credential there is.
 #[tokio::test]
-async fn device_credentials_never_administer() {
+async fn only_an_owner_session_opens_an_administration_route() {
+    const PUBLIC: [&str; 4] = ["/", "/healthz", "/login", "/static/admin.css"];
     let app = app().await;
-    let password = device(&app, Capability::ReadWrite).await;
     let (session, csrf) = login(&app).await;
-    let authorization = basic(USER, &password);
-    for (method, path) in [
-        ("GET", "/admin/"),
-        ("GET", "/api/"),
-        ("POST", "/admin/devices"),
-        ("POST", "/admin/devices/revoke-all"),
-        ("POST", "/logout"),
-        ("GET", "/admin/files/"),
-        ("GET", "/admin/files/a"),
-        ("POST", "/admin/files-do/mkdir"),
-        ("POST", "/admin/files-do/rename"),
-        ("POST", "/admin/files-do/move"),
-        ("POST", "/admin/files-do/delete"),
-        ("GET", "/admin/hosts"),
-        ("POST", "/admin/hosts"),
-        ("GET", "/admin/hosts/1"),
-        ("GET", "/admin/hosts/1/add/localdisk"),
-        ("POST", "/admin/hosts/1/add/localdisk"),
-        ("POST", "/admin/accounts/1/enable"),
-        ("POST", "/admin/accounts/1/disable"),
-        ("POST", "/admin/accounts/1/check"),
-        ("POST", "/admin/accounts/1/settings"),
-        ("POST", "/admin/accounts/1/login"),
-        ("GET", "/admin/backups"),
-        ("POST", "/admin/backups/settings"),
-        ("POST", "/admin/backups/run"),
-        ("GET", "/admin/mirrors"),
-        ("GET", "/admin/mirrors/preview"),
-        ("POST", "/admin/mirrors/confirm"),
-        ("GET", "/admin/mirrors/repair"),
-        ("POST", "/admin/mirrors/repair"),
-        ("POST", "/admin/mirrors/workers"),
-        ("POST", "/admin/mirrors/jobs/1/cancel"),
-        ("POST", "/admin/mirrors/jobs/1/retry"),
-        ("GET", "/admin/status"),
-        ("GET", "/admin/metrics"),
-        ("GET", "/admin/audit"),
-        ("GET", "/admin/settings"),
-        ("POST", "/admin/settings"),
-        ("POST", "/admin/settings/allow-deletions"),
-        ("GET", "/admin/accounts/1/drain"),
-        ("POST", "/admin/accounts/1/drain"),
-        ("POST", "/admin/accounts/1/drain/stop"),
-        ("GET", "/admin/accounts/1/lost"),
-        ("POST", "/admin/accounts/1/lost"),
-        ("POST", "/admin/accounts/1/returned"),
-    ] {
-        let reply = send(
-            &app,
-            request(method, path)
-                .header(header::AUTHORIZATION, &authorization)
-                .header(header::ORIGIN, ORIGIN)
-                .header(CSRF_HEADER, &csrf)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {path}");
-        // Not even together with a valid session cookie.
-        let reply = send(
-            &app,
-            request(method, path)
-                .header(header::AUTHORIZATION, &authorization)
-                .header(header::COOKIE, cookie(&session))
-                .header(header::ORIGIN, ORIGIN)
-                .header(CSRF_HEADER, &csrf)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            reply.status,
-            StatusCode::FORBIDDEN,
-            "{method} {path} + cookie"
+    let (ended, ended_csrf) = login(&app).await;
+    let reply = admin_post(&app, "/logout", &ended, &[("csrf", &ended_csrf)]).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let reader = basic(USER, &device(&app, Capability::ReadOnly).await);
+    let writer = basic(USER, &device(&app, Capability::ReadWrite).await);
+    let stolen = app
+        .auth
+        .create_device("stolen", Capability::ReadWrite, None)
+        .await
+        .unwrap();
+    app.auth.revoke_device(stolen.device.id).await.unwrap();
+    let revoked = basic(USER, &stolen.password.to_text());
+    let owner = basic(USER, PASSWORD);
+
+    let routes = routes();
+    let owners: Vec<&String> = routes
+        .iter()
+        .filter(|r| !PUBLIC.contains(&r.as_str()) && !r.starts_with("/dav"))
+        .collect();
+    assert!(owners.len() > 40, "{routes:?}");
+    for path in owners {
+        assert!(
+            ["/admin", "/api", "/logout"]
+                .iter()
+                .any(|p| path.starts_with(p)),
+            "{path}"
         );
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            // Everything a caller could add is there: only the credential
+            // is wrong.
+            let with = |credentials: &[(header::HeaderName, &str)]| {
+                let mut builder = request(method, path)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(CSRF_HEADER, &csrf);
+                for (name, value) in credentials {
+                    builder = builder.header(name, *value);
+                }
+                send(&app, builder.body(Body::empty()).unwrap())
+            };
+            let signed_out = if path.starts_with("/api") {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::SEE_OTHER
+            };
+            for (what, value) in [("none", ""), ("ended session", &ended)] {
+                let cookie = cookie(value);
+                let sent = [(header::COOKIE, cookie.as_str())];
+                let reply = with(if value.is_empty() { &[] } else { &sent }).await;
+                assert_eq!(reply.status, signed_out, "{method} {path}: {what}");
+                assert!(reply.location().is_none_or(|l| l == "/login"));
+            }
+            for authorization in [&reader, &writer, &revoked, &owner] {
+                let context = format!("{method} {path}: {authorization}");
+                let reply = with(&[(header::AUTHORIZATION, authorization)]).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{context}");
+                // Not even together with a valid session cookie.
+                let cookie = cookie(&session);
+                let both = [
+                    (header::AUTHORIZATION, authorization.as_str()),
+                    (header::COOKIE, cookie.as_str()),
+                ];
+                let reply = with(&both).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{context} + cookie");
+            }
+            // The owner's own session changes nothing without its token.
+            let reply = send(
+                &app,
+                request(method, path)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::COOKIE, cookie(&session))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            let safe = ["GET", "HEAD", "OPTIONS"].contains(&method);
+            assert_eq!(
+                reply.status == StatusCode::FORBIDDEN,
+                !safe,
+                "{method} {path}: session without a token: {}",
+                reply.status
+            );
+        }
     }
     let devices = app.auth.devices().await.unwrap();
-    assert_eq!(devices.len(), 1);
-    assert!(devices[0].revoked.is_none());
+    assert_eq!(devices.iter().filter(|d| d.revoked.is_none()).count(), 2);
 }
 
 #[tokio::test]

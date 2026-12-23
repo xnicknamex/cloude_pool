@@ -719,9 +719,10 @@ async fn the_server_outlives_its_closed_output_pipes() {
 }
 
 /// Everything the `serve` process writes while it handles logins, devices,
-/// DAV requests, refusals, and shutdown, checked for every secret it saw.
+/// DAV requests, refusals, and shutdown, checked for every secret it saw;
+/// and every file it leaves: the metadata with the audit log, and a backup.
 #[tokio::test]
-async fn the_server_log_contains_no_secrets() {
+async fn the_log_the_state_and_the_backups_contain_no_secrets() {
     use base64::Engine;
     let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
 
@@ -738,6 +739,17 @@ async fn the_server_log_contains_no_secrets() {
     assert!(out.status.success());
     let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&out.stderr));
+    // It shows the recovery key, once; nothing else ever does.
+    let out = run_bin(&["init-keys".as_ref(), "--state-dir".as_ref(), s], "");
+    assert!(out.status.success());
+    let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+    let recovery = shown
+        .split_whitespace()
+        .find(|word| cloude_pool::keys::RecoveryKey::parse(word).is_ok())
+        .expect("a recovery key")
+        .to_owned();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let local_dir = backup_dir.path().to_str().unwrap().to_owned();
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloude_pool"))
         .args(["serve".as_ref(), "--state-dir".as_ref(), s])
@@ -860,7 +872,33 @@ async fn the_server_log_contains_no_secrets() {
         )
         .await
         .unwrap();
-        assert_eq!(reply.status, 501);
+        // Nowhere to store it: no host is a target.
+        assert_eq!(reply.status, 507, "{}", reply.body);
+        for (path, fields) in [
+            (
+                "/admin/backups/settings",
+                vec![
+                    ("local_dir", local_dir.as_str()),
+                    ("keep_last", "2"),
+                    ("interval", "off"),
+                ],
+            ),
+            ("/admin/backups/run", vec![]),
+        ] {
+            let mut fields = fields;
+            fields.push(("csrf", csrf.as_str()));
+            let reply = https(
+                addr,
+                roots.clone(),
+                "POST",
+                path,
+                &[("content-type", form), ("cookie", &cookie)],
+                serde_urlencoded::to_string(fields).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.status, 303, "{path}: {}", reply.body);
+        }
         for (authorization, status) in [
             (format!("Basic {}", b64(&format!("{USER}:{forged}"))), 401),
             (format!("Basic {}", b64(&format!("{USER}:{PASSWORD}"))), 401),
@@ -1005,13 +1043,43 @@ async fn the_server_log_contains_no_secrets() {
     log.push_str(&String::from_utf8_lossy(&out.stderr));
     secrets.push(new_password.into());
 
-    assert_eq!(secrets.len(), 11);
+    secrets.push(recovery);
+
+    assert_eq!(secrets.len(), 12);
+    let mut files = Vec::new();
+    let mut folders = vec![state.path().to_owned(), backup_dir.path().to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push((std::fs::read(&path).unwrap(), path));
+            }
+        }
+    }
+    let holds = |text: &str| {
+        let holding = files
+            .iter()
+            .filter(|(bytes, _)| bytes.windows(text.len()).any(|w| w == text.as_bytes()));
+        holding.map(|(_, path)| path).collect::<Vec<_>>()
+    };
+    assert!(
+        !holds("laptop").is_empty(),
+        "the search finds what is there"
+    );
+    assert!(
+        files.iter().any(|(_, p)| p.starts_with(backup_dir.path())),
+        "no backup was made"
+    );
     for secret in &secrets {
         assert!(!secret.is_empty());
         assert!(
             !log.contains(secret.as_str()),
             "the log contains a secret:\n{log}"
         );
+        let holding = holds(secret);
+        assert!(holding.is_empty(), "a secret is in {holding:?}");
     }
 }
 

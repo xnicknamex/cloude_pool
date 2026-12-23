@@ -108,8 +108,8 @@ built for Windows.
 The full checks ran on Linux x86_64 (WSL2 through M3-1 and again for
 M3-4, Arch Linux for M3-2 and M3-3). The test suite also passed natively
 on Windows 11 x86_64 (owner run, 325 passed). Real clients: rclone v1.76.0
-on Linux, and on Windows 11 with WinFsp against the server in WSL2. A mount
-against a server running on Windows, aarch64, real browsers, other WebDAV
+on Linux, and on Windows 11 with WinFsp against the server in WSL2. Since M7-6
+also against a server running on Windows, and the pages in Chrome. aarch64, other WebDAV
 clients, and real providers have never been run; each milestone's "Not run" list in
 `docs/verification.md` is authoritative.
 
@@ -411,10 +411,9 @@ data. What a new machine needs:
 Planned work is on GitHub, one milestone per roadmap phase; M7 is
 `gh issue list --milestone "M7 - Full offline acceptance and performance"`,
 then M8 and M9. M6 is closed (gate #27).
-- Work is on branch `m7-acceptance`, one commit per issue, #42 to #48 in that
-  order. The issues close when the branch is merged.
-- After the slices: a pull request, CI green on Linux and Windows, and the owner
-  merges and closes the gate #28.
+- All slices #42 to #48 exist on branch `m7-acceptance`, one commit per issue. The
+  issues close when the branch is merged.
+- What remains is the owner's: the pull request's CI, the merge, and the gate #28.
 - #29 and #30 are the gates of M8 and M9, whose slice issues are written when
   each milestone starts.
 
@@ -425,8 +424,8 @@ copying versions that are not complete on every host at once.
 
 M4-0a is done (ADR 0012 section 18, "M4-0a as implemented"; `1619d9f`
 and `397780a`, CI green on Linux and Windows). The M3 gate was accepted
-by the owner on 2026-12-10. Not covered there: a mount against a server
-running on Windows, other WebDAV clients, aarch64.
+by the owner on 2026-12-10. Not covered there: other WebDAV clients, aarch64.
+Mounts against a server running on Windows came with M7-6.
 
 The limits accepted with the M3 gate (ADR 0011 sections 3-5) are issues
 #10-#16, labeled `known-limit`, with no milestone.

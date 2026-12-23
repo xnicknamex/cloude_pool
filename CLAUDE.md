@@ -153,6 +153,9 @@ M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issu
   step of its own in CI.
 - M7-6 (issue #47): `tests/mount_upkeep.rs`, outages, a drain, and a loss through
   a mount, with the server on Linux or Windows; every admin page and form in Chrome.
+- M7-7 (issue #48): every route with every kind of credential, a search of all
+  files for secrets, and in `docs/operating.md` the supported systems and an
+  action for each failure.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.

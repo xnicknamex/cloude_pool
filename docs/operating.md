@@ -6,6 +6,14 @@ limits of mounts are in `access-and-mounting.md`.
 **Not for real data yet.** The only storage in this build is local folders that
 stand in for cloud accounts.
 
+**Supported systems.** Tested means that the full test suite passes there.
+
+| | Tested | Not tested |
+|---|---|---|
+| Server | Linux x86_64 (Ubuntu), Windows 11 x86_64 | ARM, macOS, musl, network shares as state directory |
+| Mounts | rclone 1.76.0 with FUSE (Linux) or WinFsp (Windows 11) | other WebDAV clients, such as Explorer or davfs2 |
+| Browser | Chrome 158: every page and form | Firefox 162: only that it sends what sign-in needs; Safari |
+
 ## 1. Install
 
 Archives for x86_64 Linux and Windows come from the "Package" workflow (kept with its
@@ -119,3 +127,29 @@ cloude_pool serve --state-dir <EMPTY_DIR>
 It asks for the recovery key. All sessions and device credentials end; create new ones.
 Nothing is deleted from the accounts until you allow it under **Settings**, because the
 backup may be older than what is stored. Files committed after the backup are not in it.
+
+## 8. When something fails
+
+Nothing in this table deletes or gives up data on its own.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| An account is `suspect`, `unavailable`, or `rate_limited` | It does not answer, or asks for a pause. Files stay readable from the other accounts and hosts. | Usually nothing: it is tried again at "Next try". |
+| An account needs a login | Its credential expired or was refused. | Open the account's login page and sign in again. |
+| An outage is marked "long" | It has lasted longer than the hours in the settings. | If the account will come back, wait. If it still answers but should go, **drain** it. Only if it is gone for good, preview **Declare lost**. |
+| An account was declared lost and is back | Its objects are not used. | "The account is back" on its page. |
+| "plugin ... is not in this build" or "is disabled" | This program lacks the plugin, or `--plugins` leaves it out. | Start a build that has it. Nothing on the account is lost. |
+| A mirror job is `blocked` | Its reason is on the job page: often no free account or too little space. | Remove the cause. It is tried again on its own, or at once with "Retry". |
+| A drain does not end | No other account of the host can take the objects. | Add an account to the host, or free space. |
+| Uploads fail with 507 | No host is a mirror target, a host has too few usable accounts, or the accounts or the state directory's disk are full. | Confirm the host's mirroring offer, add accounts, or free space. |
+| Uploads or reads fail with 503 | No host has enough accounts that answer. | Look at **Health and incidents**. The mount tries uploads again; do not empty its cache. |
+| `/dav` answers 501 | There is no data key yet. | Stop the server and run `init-keys`. |
+| A backup failed, or the recovery point is old | A destination was not reachable, or its disk is full. | See the reason under **Backups**, then "Back up now". |
+| "state directory ... is in use" | Another server or command is running on it. | Stop that one first. |
+| "the key file ... is missing" or "is damaged" | The data key on this machine is gone. | Restore into an empty state directory with the recovery key (section 7). Keep the old directory until that worked. |
+| "the key file ... is readable by other users" | Its permissions are too open. | `chmod 600` on the file, then start again. |
+| The database cannot be opened or is damaged | The metadata on this machine is gone. | Restore (section 7). Keep the old directory until that worked. |
+| The owner's password is lost | | Stop the server and run `cloude_pool reset-password`. It ends all sessions and device credentials. |
+| A device is lost or stolen | It can use `/dav` until it is revoked, but no page of the administration. | Revoke it on the overview page. What its cache holds stays on the device. |
+| Someone knows the owner's password | They can do everything. | `reset-password`: it ends every session and device credential. Then read the audit log, and create new credentials. |
+| The recovery key is lost | The running server is not affected, but its backups cannot be restored. | There is no command yet that makes a new one. Copy all files into a new pool while this one runs. |

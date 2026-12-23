@@ -1,5 +1,32 @@
 # Verification record
 
+## M7-7: access, secrets, dependencies, and the operating guide (2026-12-23)
+
+Issue #48.
+
+- **Every route, method, and credential** (`only_an_owner_session_opens_an_administration_route`,
+  `tests/http.rs`). The routes are read from the router's source, so a new one is checked
+  without being listed. With no credential, an ended session, a read-only, read-write, or
+  revoked device, or the owner's password as a device password, no administration route
+  opens with any of 7 methods, nor with a device next to a valid session. A session
+  without its token changes nothing. `/dav` had its own tests already (M2-2, M3-3).
+- **Secrets** (`the_log_the_state_and_the_backups_contain_no_secrets`, `tests/http_tls.rs`). After
+  sign-ins, devices, refusals, a backup, and a password reset with the real program, 12
+  secrets are searched in the log and in every file of the state directory (metadata
+  with the audit log) and the backup: passwords, session and form tokens, app passwords
+  and their Basic form, the recovery key. None is found. Provider credentials: M6-3.
+- **Planted faults:** 5 of 5 caught: a route outside the owner's guard, a device let through it,
+  form tokens not checked, an app password in the audit log, and the old referrer policy.
+- **Dependencies:** `cargo deny` (advisories, licenses, sources) and `cargo audit` (258 crates in
+  the lockfile, 1,689 advisories) report nothing. All crates come from crates.io. Native code: SQLite 3.54.1
+  (bundled by libsqlite3-sys 0.40.0) and AWS-LC (aws-lc-sys 0.47.0). `ring` is in the
+  lockfile only and is not built. The project's own code forbids `unsafe`.
+- **Operating guide** (`docs/operating.md`): supported systems, and an action for each failure.
+- **Gate (Linux):** 565 passed, 0 failed, 43 ignored; fmt, clippy, SDK clippy, and deny
+  pass. A run before it, with a Windows build and mounts on the same machine, failed one
+  test: `live_locks_are_bounded_and_expired_ones_do_not_count` has a time limit and needed
+  68 s. It then passed 5 of 5 on its own, and in the gate.
+
 ## M7-6: mounts through failures, and the pages in a browser (2026-12-23, Linux and Windows)
 
 Issue #47.
