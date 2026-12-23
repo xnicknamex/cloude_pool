@@ -187,8 +187,8 @@ password: ONE-DEVICE-APP-PASSWORD
 
 Status (M3-4, 2026-12-09): tested with rclone v1.76.0 on Linux, and on
 Windows 11 with WinFsp against the server in WSL2, with local test accounts
-over loopback (ADR 0011 section 4). The server's tests pass on Windows,
-but no mount has been made against a server running on Windows. `cloude_pool add-local-account`
+over loopback (ADR 0011 section 4). Since M7-6 also on Windows against a server
+running on Windows (`tests/mount_upkeep.rs`). `cloude_pool add-local-account`
 adds local folders as simulated accounts for trying it. A new host stores
 nothing, and uploads are refused with 507, until the owner confirms the
 mirroring offer on its page under `/admin/hosts` (M5-4).
@@ -323,5 +323,5 @@ M3-3 and M3-4 executed, on Linux only:
   client's close.
 
 The rclone client rows were also run on Windows 11 with WinFsp against the
-server in WSL2. The Windows server, the admin rows (M4), and real browsers
-have not been run.
+server in WSL2, and in M7-6 against a server on Windows. The admin rows ran in
+Chrome (M7-6), and M7-7 checks every route with every kind of credential.

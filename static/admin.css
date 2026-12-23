@@ -29,10 +29,10 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--line);
          vertical-align: middle; }
 th { color: var(--muted); font-weight: 600; font-size: .85rem; }
-td { overflow-wrap: anywhere; }
+td { overflow-wrap: break-word; }
 input:not([type=radio]) { font: inherit; padding: .35rem .5rem; border: 1px solid var(--line);
         border-radius: 4px; background: var(--bg); color: var(--fg); }
-button { font: inherit; padding: .35rem .9rem; border-radius: 4px; cursor: pointer;
+button { font: inherit; white-space: nowrap; padding: .35rem .9rem; border-radius: 4px; cursor: pointer;
          border: 1px solid var(--accent); background: var(--accent); color: var(--card); }
 button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
 button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

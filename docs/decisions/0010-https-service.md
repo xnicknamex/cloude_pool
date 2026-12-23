@@ -198,7 +198,8 @@ client and http-body-util are dev-dependencies for the tests.
   since 2026-12-21, issue #4);
 - `X-Content-Type-Options: nosniff`;
 - `X-Frame-Options: DENY`;
-- `Referrer-Policy: no-referrer`;
+- `Referrer-Policy: same-origin` (`no-referrer` until M7-6: Chrome then sends
+  `Origin: null` with our own forms, and every form was refused);
 - `Cache-Control: no-store`;
 - `Cross-Origin-Opener-Policy: same-origin`;
 - `Cross-Origin-Resource-Policy: same-origin`.

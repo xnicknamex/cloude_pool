@@ -44,8 +44,8 @@ ignored unless `CLOUDE_POOL_RCLONE` / `CLOUDE_POOL_RCLONE_WINDOWS` are set;
 changes refused when they name an entry in another case, a guard against
 rclone's cleanup DELETE (`src/http/dav/failed.rs`), a lingering close for
 refused uploads (`src/http/linger.rs`), and `add-local-account` (ADR 0011
-section 4). The server's tests pass on Windows (owner run, 2026-12-09); no
-mount against a server running on Windows yet. M3-5 exists (server tests pass on Linux and Windows; the Linux and
+section 4). The server's tests pass on Windows (owner run, 2026-12-09); mounts
+against a server running on Windows came with M7-6. M3-5 exists (server tests pass on Linux and Windows; the Linux and
 Windows mount clients pass):
 `If-Match`/`If` ETag conditions pinned into DELETE, MOVE, COPY (`NodePin`),
 and limits for stalled bodies, stalled downloads (`src/http/stall.rs`), and
@@ -151,6 +151,8 @@ M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issu
 - M7-5 (issue #46): `tests/composition.rs` builds a deployment with two plugins
   from outside the workspace (templates in `tests/composition/`); ignored, a
   step of its own in CI.
+- M7-6 (issue #47): `tests/mount_upkeep.rs`, outages, a drain, and a loss through
+  a mount, with the server on Linux or Windows; every admin page and form in Chrome.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.

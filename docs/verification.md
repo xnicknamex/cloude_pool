@@ -1,5 +1,46 @@
 # Verification record
 
+## M7-6: mounts through failures, and the pages in a browser (2026-12-23, Linux and Windows)
+
+Issue #47.
+
+**Sign-in did not work in a browser; found and fixed.** The server sent
+`Referrer-Policy: no-referrer`. Chrome 158 and Firefox 162 then send `Origin: null` with a
+form, and the origin check refuses that, so every form of the administration answered
+403. It has been so since M2-2. The HTTP tests set `Origin` themselves and passed, and the
+pages had only been looked at as rendered files. Now `same-origin`; the origin check is unchanged.
+
+**Mounts** (`tests/mount_upkeep.rs`, rclone 1.76.0, needs `CLOUDE_POOL_RCLONE`). Server and
+rclone run on the system the test is built for, so on Windows this is the first mount
+against a server running on Windows:
+- folders, a 20 MB file, saving through a rename, deleting, a server restart, and a read in
+  the middle of a file that no cache holds;
+- a whole host out: reading and writing go on. Both hosts out: a read fails with an error,
+  the files stay listed, and nothing wrong is read;
+- an account drained while files are read and written, and another one whose folder is
+  gone declared lost: every file is still read, also from the repaired host alone.
+
+Both tests pass on Linux (51 s) and natively on Windows 11 with WinFsp (63 s).
+
+**Pages in Chrome 158** (headless, driven by hand-written steps; a server binary with two hosts of six
+folders). Every page was opened at 1200 px, and at 390 px with the dark scheme, and every form
+used except those listed below:
+- sign in and out, wrong password, devices, sessions, folders, rename, move, delete, a
+  delete from an outdated page (409), a download, hosts, accounts, account settings, mirror
+  offers, previews, removal, repair, drain with pause and stop, loss and return, backup, settings, workers;
+- each page has a title, a language, one main heading, labels on its fields, and is not wider
+  than the window; the browser reports no blocked style or script.
+- Fixed: the overview had no main heading; tables broke words and buttons in two ("Revok-e").
+- Not used in the browser: provider login (needs a plugin that has one), resuming a drain, job
+  retry and cancel, and allowing deletions after a restore. The router tests use them.
+  Firefox: only the `Origin` it sends.
+
+**#16, rclone hanging after an unmount:** tested again with 13 parallel full runs on Linux (208
+tests): one run hung, with two mounts at the same moment. The cause is now confirmed: Ubuntu's
+`wsl-pro-service` started meanwhile in its own mount namespace and kept a copy of both
+mounts, so the kernel did not end them. It is neither the server nor rclone, and what the
+server stored was not affected. It stays a known limit of this WSL machine.
+
 ## M7-5: plugins from outside the repository (2026-12-23, Linux and Windows)
 
 Issue #46, ADR 0012 sections 9 and 19. `tests/composition.rs` builds real deployments
