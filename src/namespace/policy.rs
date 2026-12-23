@@ -29,7 +29,7 @@ pub enum MirrorChoice {
 }
 
 impl MirrorChoice {
-    fn as_sql(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Include => "include",
             Self::Exclude => "exclude",
@@ -191,7 +191,7 @@ async fn put_choice(
             )
             .bind(id)
             .bind(host.get())
-            .bind(choice.as_sql())
+            .bind(choice.as_str())
             .execute(&mut *conn)
             .await?;
         }

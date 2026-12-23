@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+<h2>Outages now</h2>
+{% if open.is_empty() %}<p class="note">None.</p>{% else %}
+<table>
+<thead><tr><th>Where</th><th>Problem</th><th>Since</th><th>First seen</th><th class="num">Times</th><th>Last failure</th><th>Next try</th><th>Options</th></tr></thead>
+<tbody>
+{% for i in open %}
+<tr><td><a href="{{ i.host_href }}">{{ i.scope }}</a></td><td class="warn">{{ i.problem }}</td><td{% if i.alerted %} class="warn"{% endif %}>{{ i.since }}{% if i.alerted %} (long outage){% endif %}</td><td>{{ i.first }}</td><td class="num">{{ i.occurrences }}</td><td>{{ i.last }}</td><td>{{ i.next }}</td>
+<td>{% if i.alerted %}<a href="{{ i.repair_href }}">Preview a repair</a>{% if let Some(href) = i.lost_href %} <a href="{{ href }}">Preview declaring it lost</a>{% endif %}{% endif %}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p class="note">An outage is not a loss: nothing is repaired, moved, or given up on its own, however long it lasts. After {{ alert_hours }} hours it counts as long and offers previews.</p>
+</section>
+
+<section class="card">
+<h2>Accounts</h2>
+{% if accounts.is_empty() %}<p class="note">No accounts yet.</p>{% else %}
+<table>
+<thead><tr><th>Host</th><th>Account</th><th>Lifecycle</th><th>State</th><th class="num">Failures</th><th>Last answer</th><th>Last failure</th><th>Next try</th></tr></thead>
+<tbody>
+{% for a in accounts %}
+<tr><td><a href="{{ a.host_href }}">{{ a.host }}</a></td><td>{{ a.account }}</td><td>{{ a.lifecycle }}</td><td{% if a.problem %} class="warn"{% endif %}>{{ a.state }}</td><td class="num">{{ a.failures }}</td><td>{{ a.last_ok }}</td><td>{{ a.last_failure }}</td><td>{{ a.next }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+
+<section class="card">
+<h2>Ended outages</h2>
+{% if ended.is_empty() %}<p class="note">None in the last 90 days.</p>{% else %}
+<table>
+<thead><tr><th>Where</th><th>Problem</th><th>First seen</th><th class="num">Times</th><th>Last failure</th><th>Ended</th></tr></thead>
+<tbody>
+{% for i in ended %}
+<tr><td><a href="{{ i.host_href }}">{{ i.scope }}</a></td><td>{{ i.problem }}</td><td>{{ i.first }}</td><td class="num">{{ i.occurrences }}</td><td>{{ i.last }}</td><td>{{ i.ended }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+</section>
+{% endblock %}

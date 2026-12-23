@@ -24,6 +24,7 @@ mod mirrors;
 pub mod server;
 mod stall;
 pub mod tls;
+mod upkeep;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,6 +123,14 @@ pub fn router(
             get(accounts::new_account).post(accounts::add_account),
         )
         .route("/admin/accounts/{id}/check", post(accounts::check))
+        .route(
+            "/admin/accounts/{id}/settings",
+            get(accounts::settings).post(accounts::save_settings),
+        )
+        .route(
+            "/admin/accounts/{id}/login",
+            get(accounts::login).post(accounts::save_login),
+        )
         .route("/admin/mirrors", get(mirrors::jobs))
         .route("/admin/mirrors/preview", get(mirrors::preview))
         .route("/admin/mirrors/confirm", post(mirrors::confirm))
@@ -138,6 +147,29 @@ pub fn router(
         .route("/admin/backups/settings", post(backups::save))
         .route("/admin/backups/run", post(backups::run))
         .route("/admin/accounts/{id}/{action}", post(accounts::set_enabled))
+        .route(
+            "/admin/accounts/{id}/drain",
+            get(upkeep::drain).post(upkeep::start_drain),
+        )
+        .route(
+            "/admin/accounts/{id}/drain/{action}",
+            post(upkeep::change_drain),
+        )
+        .route(
+            "/admin/accounts/{id}/lost",
+            get(upkeep::loss).post(upkeep::declare_lost),
+        )
+        .route("/admin/accounts/{id}/returned", post(upkeep::returned))
+        .route("/admin/status", get(upkeep::status))
+        .route("/admin/audit", get(upkeep::audit))
+        .route(
+            "/admin/settings",
+            get(upkeep::settings).post(upkeep::save_settings),
+        )
+        .route(
+            "/admin/settings/allow-deletions",
+            post(upkeep::allow_deletions),
+        )
         .route("/admin/{*rest}", any(not_found))
         .route("/logout", post(admin::logout))
         .route("/api", any(not_found))

@@ -1486,7 +1486,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
         ),
         // A committed version gains no new shards or stored copies.
         (
-            "INSERT INTO shard_objects VALUES (?1, 1, 99, 0, 1, 'x', 10, 'planned', NULL, 0, 0)",
+            "INSERT INTO shard_objects VALUES (?1, 1, 99, 0, 1, 'x', 10, 'planned', NULL, 0, 0, NULL, NULL)",
             committed.get(),
         ),
         (
@@ -1523,7 +1523,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
         assert!(result.is_err(), "{sql}");
     }
     sqlx::query(
-        "INSERT INTO shard_objects VALUES (?1, ?2, 500, 0, ?3, 'z0', 10, 'planned', NULL, 0, 0)",
+        "INSERT INTO shard_objects VALUES (?1, ?2, 500, 0, ?3, 'z0', 10, 'planned', NULL, 0, 0, NULL, NULL)",
     )
     .bind(staged.get())
     .bind(host.get())
@@ -1533,7 +1533,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
     .unwrap();
     assert!(
         sqlx::query(
-            "INSERT INTO shard_objects VALUES (?1, ?2, 500, 1, ?3, 'z1', 10, 'planned', NULL, 0, 0)"
+            "INSERT INTO shard_objects VALUES (?1, ?2, 500, 1, ?3, 'z1', 10, 'planned', NULL, 0, 0, NULL, NULL)"
         )
         .bind(staged.get())
         .bind(host.get())
@@ -1546,7 +1546,7 @@ async fn database_backstops_guard_content_and_acknowledgement() {
     let foreign = w.accounts(other)[0].get();
     assert!(
         sqlx::query(
-            "INSERT INTO shard_objects VALUES (?1, ?2, 501, 0, ?3, 'f0', 10, 'planned', NULL, 0, 0)"
+            "INSERT INTO shard_objects VALUES (?1, ?2, 501, 0, ?3, 'f0', 10, 'planned', NULL, 0, 0, NULL, NULL)"
         )
         .bind(staged.get())
         .bind(host.get())

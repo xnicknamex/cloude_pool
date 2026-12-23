@@ -178,6 +178,9 @@ struct Overview {
     csrf: String,
     devices: Vec<DeviceRow>,
     sessions: Vec<SessionRow>,
+    /// Open incidents, and how many of them are alerts.
+    outages: usize,
+    alerts: usize,
 }
 
 struct DeviceRow {
@@ -226,6 +229,13 @@ pub(super) async fn overview(
     };
     let Some(now) = state.clock.unix_ms() else {
         return internal_error("admin overview", &"clock unavailable");
+    };
+    let open = match &state.mirrors {
+        Some(mirrors) => match mirrors.incidents(0).await {
+            Ok(open) => open,
+            Err(e) => return internal_error("admin overview", &e),
+        },
+        None => Vec::new(),
     };
     let csrf = session.token.csrf_token();
     let owner = owner.map(|o| o.username).unwrap_or_default();
@@ -291,6 +301,8 @@ pub(super) async fn overview(
             csrf: csrf.to_string(),
             devices,
             sessions,
+            outages: open.len(),
+            alerts: open.iter().filter(|i| i.alerted).count(),
         },
     )
 }

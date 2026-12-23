@@ -1,6 +1,12 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-22: M5-4 (mirror pages, issue #25) is committed on
+Updated 2026-12-23: M5 is merged (PR #31, `ff5d525`; gate #26 accepted by the
+owner; CI green on Linux and Windows). All of M6 is implemented on branch
+`m6-outages`, pushed, not merged: one commit per issue (#33 to #39), decisions in
+issue #32 and ADR 0014. Draft PR #40; the suite also passes on Windows, and so
+do the mount tests and audit (`docs/verification.md`). What each slice did and what was not run is in
+`docs/verification.md`.
+Before that, 2026-12-22: M5-4 (mirror pages, issue #25) is committed on
 `m5-mirrors` (`be2a3f2`); M5-3 (owner actions on mirrors, issue #24) is
 committed there (`35d7e98`). All M5 slices exist and a pull
 request to `main` is open; the suite passes on Linux and natively on
@@ -54,6 +60,7 @@ is written down here for the first time.
 | M4-0b-2 account opening with reasons | Implemented 2026-12-17, Linux only so far | ADR 0012 section 14 | `docs/verification.md` |
 | M4-0b-3 plugin allowlist, listing, provider accounts | Implemented 2026-12-17, Linux only so far | ADR 0012 sections 8, 10 | `docs/verification.md` |
 | M4 UI (templates #4, M4-1 to M4-4 #5-#8) | Merged 2026-12-21 (PR #20, `cf67234`); CI green on Linux and Windows; rclone mounts rerun (16 Linux, 13 Windows); **M4 gate #9 accepted by the owner** | ADR 0012 section 15, ADR 0008 section 3a | `docs/verification.md` |
+| M6 outages, repair, reclamation | Implemented 2026-12-23 on `m6-outages`, one commit per issue #33-#39; draft PR #40; gate #27 open | ADR 0014 | `docs/verification.md` |
 | M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
 | M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
 | M5-3 owner actions on mirrors | Committed 2026-12-22 (`35d7e98`) on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
@@ -62,6 +69,10 @@ is written down here for the first time.
 This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
+
+State after M6-7 (2026-12-23, Linux): 547 passed, 0 failed, 33 ignored,
+plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass; audit was not
+run. Schema version 18.
 
 State after M5-4 (2026-12-22, Linux): 476 passed, 0 failed, 33 ignored,
 plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass. Schema
@@ -397,27 +408,20 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: GitHub milestone M5
+## 6. Next step: GitHub milestone M6
 
 Planned work is on GitHub, one milestone per roadmap phase:
-[M5 - Mirror policies and safe admin actions](https://github.com/xnicknamex/cloude_pool/milestone/2),
-then M6-M9. M4 is closed (gate #9 accepted 2026-12-21).
-- Work in progress is on branch `m5-mirrors` (pull request to
-  `main` open): M5-1 (#22) and M5-2 (#23) are
-  committed there. Their commits say `Closes #21`, `#22`, `#23`, so the
-  issues close when the branch is merged; until then they stay open.
-- M5-3 (#24) is committed there too; M5-4 (#25) is implemented.
-- Next: the M5 gate (#26): green CI on Linux and Windows on the pull
-  request, then the owner merges and closes #26.
-- Take the lowest-numbered open `slice` issue whose dependencies are
-  closed, and assign it first (section 3).
-- #26 is the M5 gate; #27-#30 are the gates of M6-M9, whose slice
-  issues are written when each milestone starts. The owner closes gates.
-- `gh issue list --milestone "M5 - Mirror policies and safe admin actions"`
-  shows the state.
+[M6 - Outages, repair, and reclamation](https://github.com/xnicknamex/cloude_pool/milestone/3),
+then M7-M9. M5 is closed (gate #26 accepted 2026-12-22).
+- Work is on branch `m6-outages`, one commit per issue, #33 to #39 in that
+  order. The issues close when the branch is merged.
+- After the slices: the owner asks for a push and a pull request, CI must be
+  green on Linux and Windows, and the owner merges and closes the gate #27.
+- #28-#30 are the gates of M7-M9, whose slice issues are written when each
+  milestone starts.
 
-Things to know before running `serve` from `m5-mirrors` on an existing
-pool: migrations 0010 to 0012 cannot be undone by an older binary;
+Things to know before running `serve` on a pool from before M5:
+migrations 0010 and later cannot be undone by an older binary;
 every existing host becomes a root target, so the mirror worker starts
 copying versions that are not complete on every host at once.
 

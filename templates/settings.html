@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+{% if held %}
+<h2>Deletions wait</h2>
+<p class="alert">A backup was restored. The restored metadata may be older than the stored objects, so nothing is deleted until you allow it.</p>
+<p class="note">Look at the files first. Once allowed, the objects of deleted files, and objects of this pool that the restored metadata does not know, are deleted after their waiting time. Files made after the backup are then gone for good.</p>
+{% call m::button("/admin/settings/allow-deletions", "Allow deletions", csrf, "danger") %}{% endcall %}
+{% endif %}
+<h2>Upkeep</h2>
+<form method="post" action="/admin/settings">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Verify every stored object about once in <input name="scrub_days" value="{{ scrub_days }}" inputmode="numeric" size="5" required> days</label></p>
+<p class="note">Each check downloads the object.</p>
+<p><label>Keep the objects of deleted files for <input name="grace_days" value="{{ grace_days }}" inputmode="numeric" size="5" required> days</label></p>
+<p><label>Alert after an outage of <input name="alert_hours" value="{{ alert_hours }}" inputmode="numeric" size="5" required> hours</label></p>
+<p><button type="submit">Save settings</button></p>
+</form>
+</section>
+{% endblock %}

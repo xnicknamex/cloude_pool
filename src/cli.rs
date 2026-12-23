@@ -508,8 +508,12 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
+    let mut accounts = crate::http::AccountAdmin::new(store, plugins.clone());
     let (content, backups) = match open_dav(store, clock.clone(), plugins).await? {
-        Some((dav, backups, mirrors)) => (Some((dav, Arc::new(mirrors))), Some(backups)),
+        Some((dav, backups, mirrors, vault)) => {
+            accounts = accounts.with_secrets(vault);
+            (Some((dav, Arc::new(mirrors))), Some(backups))
+        }
         None => (None, None),
     };
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
@@ -536,7 +540,20 @@ async fn serve_store(
     let mirror = content
         .as_ref()
         .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
-    let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
+    let scrub = content
+        .as_ref()
+        .map(|(_, mirrors)| upkeep_daemon(Arc::clone(mirrors), clock.clone()));
+    let health = content.as_ref().and_then(|(dav, mirrors)| {
+        let health = dav.pool().backends().health()?;
+        Some(health_daemon(
+            health,
+            dav.shared_pool(),
+            Arc::clone(mirrors),
+            accounts.registry().clone(),
+            plugins.clone(),
+            clock.clone(),
+        ))
+    });
     let app = crate::http::router(auth, clock, limiter, accounts, content, backups);
     let server = crate::http::server::serve(
         listener,
@@ -566,6 +583,18 @@ async fn serve_store(
             async {
                 match mirror {
                     Some(mirror) => mirror.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match scrub {
+                    Some(scrub) => scrub.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match health {
+                    Some(health) => health.await,
                     None => std::future::pending().await,
                 }
             },
@@ -610,6 +639,112 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
     }
 }
 
+/// How often the next shards are verified and space is reclaimed.
+const UPKEEP_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Verifies stored shards at the owner's pace, reclaims the space of deleted
+/// files, and reports both. Never ends.
+async fn upkeep_daemon(mirrors: Arc<crate::mirrors::Mirrors>, clock: Arc<SystemWallClock>) {
+    let mut held = false;
+    loop {
+        tokio::time::sleep(UPKEEP_TICK).await;
+        let Some(now) = clock.unix_ms() else {
+            say!(stdout, "verification: the system clock is unavailable");
+            continue;
+        };
+        match mirrors.scrub(now).await {
+            Ok((found, repairs)) if found.missing + found.invalid + repairs > 0 => say!(
+                stdout,
+                "verification: {} shards missing, {} invalid; {repairs} repairs queued",
+                found.missing,
+                found.invalid
+            ),
+            Ok(_) => {}
+            Err(e) => say!(stdout, "verification: {e}"),
+        }
+        match mirrors.reclaim(now).await {
+            Ok(done) if done.held => {
+                if !held {
+                    say!(
+                        stdout,
+                        "cleanup: waits for the owner's approval after the restore"
+                    );
+                }
+                held = true;
+            }
+            Ok(done) => {
+                held = false;
+                if done.deleted + done.orphans_found + done.orphans_deleted > 0 {
+                    say!(
+                        stdout,
+                        "cleanup: {} objects deleted, {} orphans found, {} orphans deleted",
+                        done.deleted,
+                        done.orphans_found,
+                        done.orphans_deleted
+                    );
+                }
+            }
+            Err(e) => say!(stdout, "cleanup: {e}"),
+        }
+    }
+}
+
+/// How often accounts that failed to open are tried again.
+const REOPEN_TICK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Probes accounts that are out when their delay has passed. When some are
+/// back, resumes the cleanup and the mirror jobs that waited for them.
+/// Every [`REOPEN_TICK`] it also tries accounts that failed to open. After
+/// each round it brings the incidents up to date and reports new alerts.
+/// Never ends.
+async fn health_daemon(
+    health: Arc<crate::hosts::Health>,
+    pool: Arc<crate::storage::pool::Pool>,
+    mirrors: Arc<crate::mirrors::Mirrors>,
+    registry: crate::hosts::Registry,
+    plugins: PluginSet,
+    clock: Arc<SystemWallClock>,
+) {
+    let mut reopened_at = tokio::time::Instant::now();
+    loop {
+        let mut back = health.probe_due().await.recovered;
+        if reopened_at.elapsed() >= REOPEN_TICK {
+            reopened_at = tokio::time::Instant::now();
+            match pool.backends().reopen_failed(&registry, &plugins).await {
+                Ok(opened) => back.extend(opened),
+                Err(e) => say!(stdout, "accounts: {e}"),
+            }
+        }
+        if !back.is_empty() {
+            let ids: Vec<i64> = back.iter().map(|id| id.get()).collect();
+            say!(stdout, "accounts available again: {ids:?}");
+            if let Err(e) = pool.cleanup_abandoned().await {
+                say!(stdout, "cleanup: {e}");
+            }
+            mirrors.nudge();
+        }
+        if let Some(now) = clock.unix_ms() {
+            match mirrors.update_incidents(now).await {
+                Ok(alerts) => {
+                    for i in alerts {
+                        let account = i.account.map(|(_, label)| format!(" / {label}"));
+                        say!(
+                            stdout,
+                            "outage alert: {}{} since {}: {}",
+                            i.host_label,
+                            account.unwrap_or_default(),
+                            crate::clock::utc_text(i.since_ms),
+                            i.problem
+                        );
+                    }
+                }
+                Err(e) => say!(stdout, "incidents: {e}"),
+            }
+        }
+        health.wait().await;
+    }
+}
+
 /// How often the mirror worker reconciles without being nudged.
 const MIRROR_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -650,9 +785,11 @@ async fn open_dav(
         crate::http::dav::Dav,
         crate::backup::BackupHandle,
         crate::mirrors::Mirrors,
+        Arc<crate::secrets::SecretVault>,
     )>,
     Box<dyn std::error::Error>,
 > {
+    use crate::hosts::{Health, HealthOptions};
     use crate::storage::pool::{BackendSet, Pool, PoolOptions};
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
@@ -665,9 +802,18 @@ async fn open_dav(
         }
         Err(e) => return Err(e.into()),
     };
-    let registry = crate::hosts::Registry::new(store);
-    let backends = BackendSet::open(&registry, plugins).await?;
-    for (&id, reason) in backends.unavailable() {
+    let vault = Arc::new(crate::secrets::SecretVault::open(store, &keys).await?);
+    let registry = crate::hosts::Registry::new(store).with_secrets(Arc::clone(&vault));
+    let mut backends = BackendSet::open(&registry, plugins).await?;
+    let health = Health::load(
+        store,
+        Arc::new(crate::clock::SystemClock::new()),
+        clock.clone(),
+        HealthOptions::default(),
+    )
+    .await?;
+    backends.monitor(&registry, health).await?;
+    for (id, reason) in backends.unavailable() {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
         say!(
@@ -709,6 +855,7 @@ async fn open_dav(
         dav,
         crate::backup::BackupHandle::new(backups),
         mirrors,
+        vault,
     )))
 }
 

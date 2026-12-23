@@ -1,5 +1,245 @@
 # Verification record
 
+## M6: Windows, rclone mounts, and audit (2026-12-23)
+
+- **Native Windows 11, from the WSL checkout** (`cargo test --locked
+  --workspace --all-targets --no-fail-fast --target x86_64-pc-windows-msvc`):
+  544 passed, 1 failed, 4 ignored, plus the 9 `plugin_startup` cases. The
+  failure was in a test of M6-3, not in the server:
+  `credentials_are_encrypted_and_bound_to_account_and_generation` read the
+  locked state file, which Windows refuses, and behind that used `/nowhere`,
+  which is no absolute path there. Both corrected; `tests/secrets.rs` then
+  passed 3 of 3 runs on Windows, and on Linux. The other files were not run
+  again there after this test-only change.
+- **rclone v1.76.0:** 16 of 16 Linux cases (58 s), and 13 of 13 Windows cases
+  with WinFsp against the server in WSL2 (275 s, one at a time).
+- **`cargo audit`:** no advisory for the 258 dependencies.
+- **CI:** see draft PR #40.
+- **Not tested:** a mount against a server running on Windows; the new pages in
+  a browser.
+
+## The rare failure of the dropped-upload test (2026-12-23, Linux)
+
+`on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+failed about once in several hundred runs under load, also on `main`. The test
+was at fault; no cleanup is lost and no server code changed.
+
+- **Cause:** while the server stores a stripe, the handler asks for no more of
+  the body, and hyper then does not read the connection (`poll_read_body` in its
+  `h1/dispatch.rs` is not reached). A client that goes away after the first
+  stripe has arrived, but before the second is read, is noticed only when the
+  transfers of the first end. In the test they waited on a fake clock that
+  never moved. Usually the client was gone before the first stripe was complete.
+- **Proof:** with the disconnect placed after the first stripe, the old test
+  setup hung 6 of 6 times in the reported state.
+- **Change:** the test covers that case on purpose and lets the clock move for
+  uploads. A copy is still cleaned up with the clock stopped. 800 of 800 runs
+  passed, 32 at once.
+- **In service:** the cleanup of such an upload is delayed until the running
+  transfers end or hit their deadline (30 s plus the length at 128 KiB/s for
+  each request). ADR 0011 now says so.
+
+## M6-7: incidents, audit log, and pages (2026-12-23, Linux)
+
+Issue #39, ADR 0014 section 8; migration 0018. Local folders and synthetic
+data only. This completes the slices of M6; the gate #27 is the owner's.
+
+- **Gate:** 547 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass.
+- **A failure in the run before that one, not from M6:**
+  `tests/dav.rs` `on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind`
+  failed once: 20 s after the client was gone the upload was still `staged`,
+  with 5 reservations and 3 staging files. Repeated 500 times each on this tree
+  and on `main` (`ff5d525`), up to 32 at once: 0 failures here, 1 on `main`
+  with the same state. Cause found afterwards, see the entry above.
+- **Issue gate (`tests/incidents.rs`, `tests/mirror_pages.rs`, `tests/http.rs`):**
+  - *One incident for a host:* also when its accounts go out, or come back, one
+    after the other.
+  - *Nothing automatic:* after 31 days out there is one alert and no job, no
+    drain, no loss, and no changed shard.
+  - *No credentials in the audit log:* passwords, the session token, the app
+    password, hashes, provider credentials, and account folders are looked for
+    and absent.
+  - *Device credentials* get 403 on every new page and action, also together
+    with a valid session.
+- **Run by hand:** `serve` on loopback with throwaway local accounts, pages
+  read with curl. A host whose folders were moved away showed one outage. The
+  first run also showed a mistake the tests had missed: accounts that came back
+  one by one each left an incident of their own. Corrected (15 minutes for a
+  host to return), tested, and seen right in a second run.
+- **Mutants:** 21 written. Of the first 18, 17 were killed; the survivor (a host
+  with a single account) got a test. After the correction the 12 on incidents
+  ran again with 3 new ones: 15 of 15 killed.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, the pages in a
+  browser.
+
+## M6-6: reclaiming space (2026-12-23, Linux)
+
+Issue #38, ADR 0014 section 7; migration 0017. Local folders and synthetic
+data only.
+
+- **Gate:** 536 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass. This run also covers the final
+  M6-5 code. Afterwards only the orphan test was extended; `tests/reclaim.rs`
+  (8 tests) was run again and passes.
+- **Issue gate (`tests/reclaim.rs`):**
+  - *Not before the grace period, nor under a reader:* the objects stay until 7
+    days after the deletion, and until a running read of the file has ended.
+  - *A stop in the middle* resumes from the shard rows after a restart; an
+    account that is out keeps its objects queued.
+  - *A partial listing proves nothing:* hidden objects change no row.
+  - *After a restore* nothing is deleted, also no abandoned upload, until the
+    owner allows it; the next restore holds it again.
+  - *Unrelated objects stay:* another pool's shards, a name with a suffix, and
+    a stranger's file.
+- **Mutants:** 14 written, 13 killed at first; the survivor (an orphan was
+  forgotten when its delete failed) is killed by the extended test. 14 of 14.
+- **Corrected on the way:** the restore test planted its orphan next to a file
+  picked at random and failed now and then; it now picks a fixed one.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, a process kill
+  (stops are cancelled futures plus a reopened store), a large backlog.
+
+## M6-5: draining accounts and declaring them lost (2026-12-23, Linux)
+
+Issue #37, ADR 0014 section 6; migration 0016. Local folders and synthetic
+data only.
+
+- **Gate:** 525 passed, 0 failed, 33 ignored; fmt, clippy (workspace and SDK
+  alone, `-D warnings`), and `cargo deny` pass. After that run one redundant
+  line was removed and `tests/leaving.rs` extended to 13 tests, which pass; the
+  whole suite next ran together with M6-6.
+- **Issue gate (`tests/leaving.rs`):**
+  - *No distinct destination:* the start is refused; if the destination
+    disappears later, the job is blocked, the old shards stay, and it finishes
+    once there is room. No stripe ever has two indexes on one account.
+  - *Stops at any point:* a drain is cut off again and again after growing
+    delays, with a restart each time. At every stop one whole copy counts; at
+    the end there are no strays and the bytes are exact.
+  - *A lost account that returns* resurrects nothing: replaced shards and those
+    of deleted files count for nothing; the others only once verified.
+- **Mutants:** 24 written, 16 killed at first and one did not compile. Of the
+  seven survivors one showed a redundant line, now removed; the other six and
+  the rewritten one are killed by stronger tests. In all 23 of 23.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, a process kill
+  (stops are cancelled futures plus a reopened store), a large account.
+
+## M6-4: background verification and repair of damage (2026-12-23, Linux)
+
+Issue #36, ADR 0014 section 5. Local folders and synthetic data only.
+
+- **Gate:** 514 passed, 0 failed, 33 ignored. fmt, clippy (workspace and SDK alone, `-D warnings`), and
+  `cargo deny` pass.
+- **Issue gate:** a corrupt and a missing shard next to a healthy mirror are
+  never returned, are recorded, and are replaced by identical bytes. Two
+  emptied accounts under 3+2 give exact bytes and are rebuilt; with three
+  lost, reads fail with `NotEnoughShards` and the repair is visibly blocked.
+  An outage records no damage and queues nothing new (`tests/scrub.rs`).
+- **Mutants:** 15 in the first run, 12 killed. The survivors led to one fix
+  (a shard that keeps failing now waits a quarter of a pass, so it cannot
+  hold up a small pool), one redundant limit removed, and one assertion added;
+  the three, adapted, were then killed.
+- **Not tested:** Windows, CI, `cargo audit`, the mount tests, the daemon's
+  own timer (its step is tested), a large pool.
+
+Correction to the M6-1 record below: it says 17 mutants; there were 16
+distinct ones, all killed.
+
+## M6-3: encrypted provider credentials (issue #35, 2026-12-23)
+
+**Scope.** ADR 0014 section 4; migration 0014. The SDK gains `Secret`,
+`CredentialStore`, `FieldKind::Secret`, `IdentityMismatch`, and a direct
+dependency on `zeroize`, which was already locked.
+
+**Environment:** as for M6-1 below.
+
+**Gate (issue #35), in `tests/secrets.rs` (6 tests) unless noted:**
+- *Stale generation refused:* `only_the_current_generation_is_replaced`.
+- *A crash before `replace` costs a login, never data:*
+  `a_token_lost_in_a_crash_needs_a_login_and_repairs_nothing`. The crash is
+  simulated: the plugin stops after the provider rotated, and the store is
+  opened again.
+- *Identity mismatch refused, nothing stored:*
+  `a_credential_of_another_provider_account_is_refused`; through the page in
+  `tests/accounts.rs`.
+- *No secret in errors, pages, `Debug`, or plaintext in the state directory
+  or a checkpoint:* `credentials_are_encrypted_and_bound_to_account_and_generation`,
+  `credentials_survive_backup_and_restore`, and the page test. Server output
+  gained no print site (`tests/log_sites.rs`).
+- *Backup and restore:* `credentials_survive_backup_and_restore`.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 503 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants: 15 applied, 14
+killed. Two of them survived at first and got stronger assertions, and one had
+to be rewritten; after that change only `tests/secrets.rs` and
+`tests/accounts.rs` ran again, not the whole gate. The last one is equivalent:
+a page that receives a secret's value still does not print it.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts, the pages in a browser.
+
+## M6-2: accounts opened and changed while running (issue #34, 2026-12-23)
+
+**Scope.** ADR 0014 section 3. No migration, no new dependency. The SDK gains
+`check_settings`.
+
+**Environment:** as for M6-1 below.
+
+**Gate (issue #34):**
+- *A put started before a replacement finishes on its snapshot:*
+  `running_operations_finish_on_the_backend_they_started_with`
+  (`tests/activation.rs`, 5 tests).
+- *An account added while running takes data:*
+  `accounts_added_while_running_take_data_without_a_restart`; through the
+  pages in `tests/accounts.rs`, where one test no longer restarts.
+- *The plugin set still needs a restart:*
+  `accounts_that_failed_to_open_are_tried_again_but_plugins_need_a_restart`.
+- Also: `settings_that_do_not_open_change_nothing`,
+  `settings_change_without_a_restart`,
+  `a_replaced_backend_no_longer_reports_for_its_account`.
+
+**Found on the way:** opening a localdisk account again deleted the staging
+file of a put still running on the earlier instance. Fixed.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 495 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants (each alone in a copy): 11 applied, 11 killed.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts, the pages in a browser.
+
+## M6-1: account health, deadlines, and backoff (issue #33, 2026-12-23)
+
+**Scope.** ADR 0014 section 2: every opened backend is wrapped once
+(`src/hosts/health.rs`), migration 0013, `BackendError::TimedOut` in the SDK.
+No new dependency; `Cargo.lock` unchanged.
+
+**Environment:** the WSL2 machine (Ubuntu 24.04, rustc 1.100.1). Linux only.
+
+**Gate (issue #33), `tests/health.rs` (11):**
+- *A hanging backend times out; a timed-out put is reconciled, never assumed
+  absent:* `a_hanging_operation_times_out_and_its_account_goes_out`,
+  `a_timed_out_put_that_was_stored_is_reconciled`,
+  `a_timed_out_put_is_never_taken_for_absent`.
+- *No retry storm:* `a_whole_host_outage_causes_few_requests_and_no_repair`
+  (an hour's outage of a five-account host: 5 to 25 requests, no job),
+  `retry_after_is_respected_and_backoff_grows`,
+  `failures_of_one_burst_count_once`,
+  `the_first_answer_brings_the_whole_host_back`.
+- *Full and logged out are kept apart:*
+  `full_and_logged_out_are_independent_and_survive_a_restart`.
+- *A missing plugin is no observation:*
+  `an_account_that_is_not_opened_is_not_observed`.
+
+**Found on the way:** with placement leaving out accounts that are out, a write
+during an outage was answered 507 instead of 503. Fixed (`PoolError::HostsOut`)
+and tested.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 487 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants (each alone in a copy): 17 applied, 17
+killed; two survived at first and got tests.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts.
+
 ## M5-4: policy editor, previews, job pages (issue #25, 2026-12-22)
 
 **Scope.** The pages over M5-1 to M5-3 (ADR 0013 section 5): own choice per

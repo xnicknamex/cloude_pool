@@ -134,7 +134,7 @@ accounts", partial, or "no copy" (not placed when written; why is
 recorded from M5 on), with stored, outcome-unknown, and failed shards and
 bytes; a table per account gives its plugin, availability, shard indexes,
 and counts. Shards on unavailable accounts are stored, not missing.
-Last verification shows "not tracked yet" (owner, 2026-12-21) until M6;
+Last verification shows the oldest check of the shards (M6-4);
 the mirror backlog is real since M5-4. A folder's page totals its direct children
 (folders, files, empty files, bytes; one aggregate, never the subtree),
 says "namespace only" when no direct file has content, and shows each

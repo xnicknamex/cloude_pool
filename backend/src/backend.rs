@@ -196,6 +196,11 @@ pub enum BackendError {
     AuthExpired,
     #[error("account blocked; manual action required")]
     Blocked,
+    /// The credential reaches another provider account than the confirmed
+    /// one ([`OpenRequest::provider_account`](crate::OpenRequest)). Nothing
+    /// was read or written there.
+    #[error("the credential belongs to another provider account")]
+    IdentityMismatch,
     #[error("rate limited (retry after {retry_after:?})")]
     RateLimited { retry_after: Option<Duration> },
     #[error("account temporarily unavailable")]
@@ -216,6 +221,12 @@ pub enum BackendError {
     BodyTooLong { expected: u64 },
     #[error("the operation may or may not have taken effect")]
     UnknownOutcome,
+    /// The caller's deadline passed and the request was dropped, so nothing
+    /// is known about its effect, and G4 does not apply. Made by the core;
+    /// a plugin whose own request times out reports `Unavailable`, or
+    /// `UnknownOutcome` for a put.
+    #[error("the operation did not finish in time")]
+    TimedOut,
     #[error("sink or body I/O: {0}")]
     Stream(#[source] io::Error),
     #[error("account storage I/O: {0}")]
@@ -227,13 +238,14 @@ impl BackendError {
     /// else needs reconciliation, owner action, or a different request.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Unavailable | Self::RateLimited { .. } | Self::Io(_) => true,
+            Self::Unavailable | Self::RateLimited { .. } | Self::TimedOut | Self::Io(_) => true,
             Self::NotFound
             | Self::AlreadyExists
             | Self::InvalidName(_)
             | Self::InvalidRequest(_)
             | Self::AuthExpired
             | Self::Blocked
+            | Self::IdentityMismatch
             | Self::QuotaExceeded
             | Self::ObjectSlotsExhausted
             | Self::ObjectTooLarge { .. }
@@ -248,17 +260,19 @@ impl BackendError {
 
     /// Whether a failed `put` leaves an object under its name possible, so
     /// the caller must reconcile with `head` before concluding anything:
-    /// [`Self::UnknownOutcome`] (this attempt may have published) and
+    /// [`Self::UnknownOutcome`] and [`Self::TimedOut`] (this attempt may
+    /// have published, or for the latter may still do so) and
     /// [`Self::AlreadyExists`] (an earlier one did). Every other put error
     /// means this attempt published nothing and never will (G2).
     pub fn put_needs_reconciliation(&self) -> bool {
         match self {
-            Self::UnknownOutcome | Self::AlreadyExists => true,
+            Self::UnknownOutcome | Self::TimedOut | Self::AlreadyExists => true,
             Self::NotFound
             | Self::InvalidName(_)
             | Self::InvalidRequest(_)
             | Self::AuthExpired
             | Self::Blocked
+            | Self::IdentityMismatch
             | Self::RateLimited { .. }
             | Self::Unavailable
             | Self::QuotaExceeded
@@ -403,6 +417,7 @@ mod tests {
             BackendError::InvalidRequest("x"),
             BackendError::AuthExpired,
             BackendError::Blocked,
+            BackendError::IdentityMismatch,
             BackendError::RateLimited { retry_after: None },
             BackendError::Unavailable,
             BackendError::QuotaExceeded,
@@ -416,6 +431,7 @@ mod tests {
             },
             BackendError::BodyTooLong { expected: 1 },
             BackendError::UnknownOutcome,
+            BackendError::TimedOut,
             BackendError::Stream(io()),
             BackendError::Io(io()),
         ];
@@ -429,6 +445,7 @@ mod tests {
             [
                 "RateLimited { retry_after: None }",
                 "Unavailable",
+                "TimedOut",
                 r#"Io(Custom { kind: Other, error: "x" })"#
             ]
         );
@@ -437,7 +454,7 @@ mod tests {
             .filter(|e| e.put_needs_reconciliation())
             .map(|e| format!("{e:?}"))
             .collect();
-        assert_eq!(reconcile, ["AlreadyExists", "UnknownOutcome"]);
+        assert_eq!(reconcile, ["AlreadyExists", "UnknownOutcome", "TimedOut"]);
     }
 
     #[test]

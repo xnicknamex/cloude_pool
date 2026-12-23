@@ -2,25 +2,26 @@
 {% import "macros.html" as m %}
 {% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
 {% block content %}
-<nav class="crumbs" aria-label="Path"><a href="/admin/hosts">Hosts</a><span aria-hidden="true">/</span><a href="{{ host_href }}">Host</a><span aria-hidden="true">/</span><strong aria-current="page">New account</strong></nav>
+<nav class="crumbs" aria-label="Path"><a href="/admin/hosts">Hosts</a><span aria-hidden="true">/</span><a href="{{ host_href }}">Host</a><span aria-hidden="true">/</span><strong aria-current="page">{{ title }}</strong></nav>
 <section class="card narrow">
 <h1>{{ title }}</h1>
 {% if !description.is_empty() %}<p class="note">{{ description }}</p>{% endif %}
 {% for e in errors %}<p class="warn" role="alert">{{ e }}</p>{% endfor %}
 <form method="post" action="{{ action }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p><label>Account label (required) <input name="account_label" value="{{ label }}" required maxlength="64"></label></p>
+{% if !editing %}<p><label>Account label (required) <input name="account_label" value="{{ label }}" required maxlength="64"></label></p>{% endif %}
 {% if let Some(e) = label_error %}<p class="warn" role="alert">Account label: {{ e }}</p>{% endif %}
 {% for f in fields %}
 <p><label>{{ f.label }}{% if f.required %} (required){% endif %}
-{% if f.options.is_empty() %}<input name="{{ f.name }}" value="{{ f.value }}"{% if f.numeric %} inputmode="numeric"{% endif %}{% if f.required %} required{% endif %}>
+{% if f.secret %}<input type="password" autocomplete="off" name="{{ f.name }}"{% if f.required %} required{% endif %}>
+{% else if f.options.is_empty() %}<input name="{{ f.name }}" value="{{ f.value }}"{% if f.numeric %} inputmode="numeric"{% endif %}{% if f.required %} required{% endif %}>
 {% else %}<select name="{{ f.name }}"{% if f.required %} required{% endif %}><option value=""></option>{% for o in f.options %}<option{% if *o == f.value.as_str() %} selected{% endif %}>{{ o }}</option>{% endfor %}</select>{% endif %}
 </label></p>
 {% if !f.help.is_empty() || f.location %}<p class="note">{{ f.help }}{% if f.location %} Fixed once the account exists.{% endif %}</p>{% endif %}
 {% if let Some(e) = f.error %}<p class="warn" role="alert">{{ f.label }}: {{ e }}</p>{% endif %}
 {% endfor %}
-<p><button type="submit">Add account</button></p>
-<p class="note">Checked without contacting the account, then stored. It takes effect after restart.</p>
+<p><button type="submit">{{ button }}</button></p>
+<p class="note">{{ note }}</p>
 </form>
 </section>
 {% endblock %}

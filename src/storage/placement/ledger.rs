@@ -334,6 +334,18 @@ pub(crate) async fn reserve_mirror_in(
     Ok(outcome)
 }
 
+/// Where `needs` would go on `host` now; reserves nothing.
+pub(crate) async fn plan_missing_in(
+    conn: &mut SqliteConnection,
+    host: HostId,
+    unavailable: &HashSet<AccountId>,
+    total_shards: u8,
+    needs: Vec<StripeNeed>,
+) -> Result<Result<Placement, Blocked>, PlacementError> {
+    let candidates = host_candidates(conn, host, unavailable).await?;
+    Ok(plan_missing(&candidates, total_shards, needs))
+}
+
 /// What a host could take now, for a preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostRoom {
@@ -396,6 +408,14 @@ impl CapacityLedger {
         Self {
             writer: store.writer().clone(),
             reader: store.reader().clone(),
+        }
+    }
+
+    /// For a caller that only records.
+    pub(crate) fn from_writer(writer: &SqlitePool) -> Self {
+        Self {
+            writer: writer.clone(),
+            reader: writer.clone(),
         }
     }
 

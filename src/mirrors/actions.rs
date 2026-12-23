@@ -19,7 +19,8 @@ use std::collections::BTreeSet;
 use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
-use super::{JobKind, MirrorError, Mirrors, now_ms, set_state};
+use super::{JobKind, MirrorError, Mirrors, count, now_ms, set_state};
+use crate::audit;
 use crate::hosts::HostId;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
 use crate::namespace::{
@@ -197,6 +198,20 @@ impl Mirrors {
                         jobs += 1;
                     }
                 }
+                let choice = change.choice.map_or("inherit", MirrorChoice::as_str);
+                let action = if jobs > 0 {
+                    "mirror removal confirmed"
+                } else {
+                    "mirror policy changed"
+                };
+                let host = host_label(conn, host).await?;
+                let below = if change.replace_below {
+                    ", replacing the choices below"
+                } else {
+                    ""
+                };
+                let subject = format!("{path} on {host}: {choice}{below}");
+                audit::record(conn, action, &subject).await?;
                 Ok(Accepted { generation, jobs })
             },
         )
@@ -253,6 +268,9 @@ impl Mirrors {
                 for version in versions {
                     queued += queue_repair(conn, version, host, generation, now).await?;
                 }
+                let host = host_label(conn, host).await?;
+                let subject = format!("{path} on {host}: {queued} versions");
+                audit::record(conn, "repair confirmed", &subject).await?;
                 Ok::<_, MirrorError>(queued)
             },
         )
@@ -505,10 +523,6 @@ async fn held_on(
     Ok((count(objects)?, count(bytes)?, 0))
 }
 
-fn count(n: i64) -> Result<u64, MirrorError> {
-    u64::try_from(n).map_err(|_| MirrorError::Corrupt(format!("count {n}")))
-}
-
 fn small(n: i64) -> Result<u8, MirrorError> {
     u8::try_from(n).map_err(|_| MirrorError::Corrupt(format!("shard count {n}")))
 }
@@ -606,4 +620,11 @@ async fn insert_job(
 fn generation_sql(generation: u64) -> Result<i64, MirrorError> {
     i64::try_from(generation)
         .map_err(|_| MirrorError::Corrupt(format!("policy generation {generation}")))
+}
+
+async fn host_label(conn: &mut SqliteConnection, host: HostId) -> Result<String, MirrorError> {
+    Ok(sqlx::query_scalar("SELECT label FROM hosts WHERE id = ?")
+        .bind(host.get())
+        .fetch_one(conn)
+        .await?)
 }

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<nav class="crumbs" aria-label="Path"><a href="/admin/hosts">Hosts</a><span aria-hidden="true">/</span><a href="/admin/hosts/{{ host }}">Host</a></nav>
+<section class="card">
+<h1>{{ title }}</h1>
+<p class="note">Nothing has changed yet. If the account still answers, drain it instead.</p>
+<dl class="secret">
+<dt>Given up here</dt><dd>{{ p.impact.objects }} objects of {{ p.impact.versions }} file versions, {{ p.impact.object_bytes }} bytes</dd>
+<dt>Unreadable without it</dt><dd{% if !p.impact.unreadable.is_empty() %} class="warn"{% endif %}>{{ p.impact.unreadable.len() }} file versions</dd>
+</dl>
+{% if !unreadable.is_empty() %}
+<p class="alert">These versions cannot be read without this account, even once every other account is back:</p>
+<ul>{% for u in unreadable %}<li>{{ u.0 }} (version {{ u.1 }})</li>{% endfor %}</ul>
+{% if unreadable.len() < p.impact.unreadable.len() %}<p class="note">Only the first {{ unreadable.len() }} are listed.</p>{% endif %}
+{% endif %}
+{% if p.holds_backups %}<p class="note warn">Backups are stored on this account, too.</p>{% endif %}
+<p class="note">The account is not used or asked any more, and its objects are stored again on other accounts as far as the rest allows. Nothing on the account is deleted, and you can take it back later.</p>
+<form method="post" action="/admin/accounts/{{ id }}/lost">
+<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="token" value="{{ p.token.to_hex() }}">
+<p><button type="submit" class="danger">Confirm: declare the account lost</button></p>
+</form>
+<p><a href="/admin/hosts/{{ host }}">Back without changing anything</a></p>
+</section>
+{% endblock %}

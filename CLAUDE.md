@@ -90,16 +90,15 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - SDK by git patch through M7, with publication and license still open;
   - secrets encrypted in the metadata database;
   - all compiled plugins enabled by default;
-  - restart-based account activation only until M6;
+  - restart-based account activation only until M6 (ended by M6-2);
   - one pool account per provider account.
 
 M4 is complete and merged (PR #20, 2026-12-21; gate #9 accepted by the owner;
 ADR 0012 section 15, ADR 0008 section 3a): admin pages for files and versions,
 hosts and accounts, and backups, with scheduled backups inside `serve`.
 
-M5 is implemented on branch `m5-mirrors`, in a pull request to
-`main` (ADR 0013; tests and rclone mounts pass on Linux and Windows; check CI
-there):
+M5 is complete and merged (PR #31, 2026-12-22; gate #26 accepted by the owner;
+ADR 0013):
 - M5-1 (issue #22): mirror policy, an include/exclude choice per host on files
   and directories, inherited otherwise (`src/namespace/policy.rs`, migration
   0010). Writes go to the targets of their path.
@@ -111,11 +110,33 @@ there):
 - M5-4 (issue #25): the policy, preview, repair, and job pages
   (`src/http/mirrors.rs`, `src/mirrors/status.rs`). A new host is no mirror
   target, and stores nothing, until the owner confirms the offer on its page.
-- Next: the M5 gate (issue #26), which only the owner closes.
 
-The Python prototype has been removed. Outage handling, drain, scrubbing and
-garbage collection (M6), account activation without a restart (M6), and real
-providers (M8) do not exist. Do not report them as working.
+M6 is implemented on branch `m6-outages`, not merged (ADR 0014; owner decisions
+in issue #32; gate #27 is open, and the owner's to accept):
+- M6-1 (issue #33): account health with deadlines, backoff, and a whole-host
+  breaker around every opened backend (`src/hosts/health.rs`, migration 0013).
+- M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
+  changed settings apply without a restart; running operations keep their
+  backend.
+- M6-3 (issue #35): provider credentials, encrypted in the metadata database,
+  with a per-account handle for plugins and a login page (`src/secrets.rs`,
+  migration 0014). Synthetic plugins only.
+- M6-4 (issue #36): paced background verification of every shard, and repair
+  jobs for the damage it finds (`src/storage/pool/scrub.rs`,
+  `src/mirrors/scrub.rs`, migration 0015).
+- M6-5 (issue #37): draining an account and declaring one lost, both explicit,
+  through `move` jobs (`src/storage/pool/relocate.rs`,
+  `src/mirrors/leaving.rs`, migration 0016).
+- M6-6 (issue #38): the objects of deleted files are reclaimed after a grace
+  period, and orphans of this pool swept; held after a restore until the owner
+  allows it (`src/storage/pool/reclaim.rs`, migration 0017).
+- M6-7 (issue #39): incidents (one per whole-host outage), alerts after 24
+  hours that change nothing, the audit log, and the pages for health, audit,
+  settings, draining, and loss (`src/mirrors/incidents.rs`, `src/audit.rs`,
+  `src/http/upkeep.rs`, migration 0018).
+
+The Python prototype has been removed. Removing an emptied account from the pool, notifications
+outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.
 
 ## Checks
 
@@ -171,8 +192,8 @@ crate names.
 Read `docs/handoff.md` first: current state, owner decisions, how the owner
 works with the agent (commit only when asked, slice reports, decision
 questions, GitHub issues per slice), the verification practice, and the
-next step (GitHub milestone M5; `gh issue list --milestone "M5 - Mirror
-policies and safe admin actions"`).
+next step (GitHub milestone M6; `gh issue list --milestone "M6 - Outages,
+repair, and reclamation"`).
 
 ## Read on demand
 

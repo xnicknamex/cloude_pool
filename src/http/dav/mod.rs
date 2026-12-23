@@ -1470,7 +1470,9 @@ fn pool_error(error: PoolError, target: &NamespacePath) -> Response {
         PoolError::Namespace(e) => namespace_error(e, target),
         PoolError::Fenced(rejected) => fenced(&rejected),
         PoolError::WriteAborted { cause, .. } => pool_error(*cause, target),
-        PoolError::NotEnoughShards { .. } | PoolError::NoCompleteHost { .. } => unavailable(),
+        PoolError::NotEnoughShards { .. }
+        | PoolError::NoCompleteHost { .. }
+        | PoolError::HostsOut { .. } => unavailable(),
         PoolError::NoHostPlaced { .. } => status(StatusCode::INSUFFICIENT_STORAGE),
         PoolError::Staging(e) => {
             let _ = internal_error("staging", &e);
@@ -1680,6 +1682,7 @@ mod tests {
                 blocked: Vec::new(),
                 failures: Vec::new(),
             },
+            PoolError::HostsOut { plans: Vec::new() },
         ];
         for error in temporary {
             let response = pool_error(error, &target);

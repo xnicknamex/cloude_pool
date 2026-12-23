@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cloude_pool::clock::{Clock, SystemClock};
+use cloude_pool::clock::{Clock, FakeClock, SystemClock};
 use cloude_pool::hosts::{
-    AccountId, Backend, Condition, Faults, FaultyBackend, HostId, LocalDiskConfig, Registry,
+    AccountId, Backend, Condition, Faults, FaultyBackend, Health, HealthOptions, HostId,
+    LocalDiskConfig, Registry,
 };
 use cloude_pool::mirrors::{JobState, Mirrors};
 use cloude_pool::namespace::{Actor, CommitPrecondition, FileVersionId, MirrorChoice};
@@ -21,6 +22,8 @@ use super::{TestPool, metadata_path, p, raw_pool};
 
 pub const MIB: u64 = 1024 * 1024;
 
+pub type Wrap = fn(AccountId, Arc<dyn Backend>) -> Arc<dyn Backend>;
+
 pub struct World {
     pub t: Option<TestPool>,
     pub roots: tempfile::TempDir,
@@ -28,6 +31,11 @@ pub struct World {
     pub hosts: Vec<(HostId, String, Vec<AccountId>)>,
     /// Accounts the next `open` leaves out, as unavailable.
     pub closed: Vec<AccountId>,
+    /// While set, the next `open` observes the accounts' health, and
+    /// deadlines, backoff, and faults run on this clock.
+    pub clock: Option<Arc<FakeClock>>,
+    /// Wraps the backend of an account at the next `open`.
+    pub wrap: Option<Wrap>,
     pub pool: Option<Arc<Pool>>,
     pub mirrors: Option<Arc<Mirrors>>,
 }
@@ -40,6 +48,8 @@ impl World {
             faults: HashMap::new(),
             hosts: Vec::new(),
             closed: Vec::new(),
+            clock: None,
+            wrap: None,
             pool: None,
             mirrors: None,
         }
@@ -98,7 +108,10 @@ impl World {
         let registry = Registry::new(&self.t().store);
         let mut set = BackendSet::new();
         self.faults.clear();
-        let clock = Arc::new(SystemClock::new()) as Arc<dyn Clock>;
+        let clock = match &self.clock {
+            Some(fake) => Arc::clone(fake) as Arc<dyn Clock>,
+            None => Arc::new(SystemClock::new()),
+        };
         for host in registry.hosts().await.unwrap() {
             for account in registry.accounts(host.id).await.unwrap() {
                 if self.closed.contains(&account.id) {
@@ -107,8 +120,20 @@ impl World {
                 let disk = registry.open_localdisk(&account).await.unwrap();
                 let faulty = FaultyBackend::new(disk, Arc::clone(&clock));
                 self.faults.insert(account.id, faulty.faults());
-                set.insert(account.id, Arc::new(faulty));
+                let backend: Arc<dyn Backend> = Arc::new(faulty);
+                let backend = match self.wrap {
+                    Some(wrap) => wrap(account.id, backend),
+                    None => backend,
+                };
+                set.insert(account.id, backend);
             }
+        }
+        if let Some(fake) = &self.clock {
+            let options = HealthOptions::default();
+            let health = Health::load(&self.t().store, clock, fake.clone(), options)
+                .await
+                .unwrap();
+            set.monitor(&registry, health).await.unwrap();
         }
         let keys = PoolKeys::new(KeyId::new(1), DataKey::from_bytes([7; 32]));
         let options = PoolOptions {
@@ -138,6 +163,10 @@ impl World {
 
     pub fn mirrors(&self) -> &Mirrors {
         self.mirrors.as_ref().unwrap()
+    }
+
+    pub fn health(&self) -> Arc<Health> {
+        self.pool().backends().health().unwrap()
     }
 
     pub fn pool(&self) -> &Pool {

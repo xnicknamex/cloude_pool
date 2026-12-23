@@ -52,7 +52,7 @@ Subfolders are not counted into these totals.</p>
 <dt>Stripes</dt><dd>{{ v.stripes }}</dd>
 <dt>Protection</dt><dd{% if !v.readable %} class="warn"{% endif %}>{{ v.protection }}</dd>
 <dt>Mirror backlog</dt><dd{% if file.backlog_problem %} class="warn"{% endif %}>{{ file.backlog }}</dd>
-<dt>Last verification</dt><dd class="note">not tracked yet (verification arrives in M6)</dd>
+<dt>Last verification</dt><dd{% if v.verified_problem %} class="warn"{% endif %}>{{ v.verified }}</dd>
 </dl>
 <h3>Hosts</h3>
 <table>

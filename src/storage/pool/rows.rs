@@ -1,6 +1,7 @@
 //! SQL for version content and shard rows. Every function runs inside a
 //! transaction the caller owns.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use sqlx::SqliteConnection;
@@ -222,7 +223,8 @@ impl RawShardRow {
 }
 
 /// Stored shards of a version in `stripes`, ordered by stripe, index, then
-/// host. Shards being retired may already be gone: they come last.
+/// host. Shards being retired may already be gone, and damaged ones fail: they
+/// come last.
 // shortcut: SQLite still walks the version's primary-key entries, since
 // `host_id` precedes `stripe` in the key; only matching rows are decoded.
 // Add an index on (version_id, stripe) if large files read slowly.
@@ -235,7 +237,8 @@ pub(super) async fn stored_shards(
     let rows: Vec<RawShardRow> = sqlx::query_as(
         "SELECT host_id, stripe, shard_index, account_id, object_name, object_len \
          FROM shard_objects WHERE version_id = ? AND state = 'stored' \
-         AND stripe BETWEEN ? AND ? ORDER BY stripe, shard_index, retiring, host_id",
+         AND stripe BETWEEN ? AND ? ORDER BY stripe, shard_index, \
+         retiring OR damage IS NOT NULL, host_id",
     )
     .bind(version.get())
     .bind(i64::try_from(first).map_err(|_| PoolError::Corrupt(format!("stripe {first}")))?)
@@ -269,8 +272,8 @@ pub(super) async fn host_copies(
 ) -> Result<Vec<HostCopy>, PoolError> {
     let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT host_id, \
-         SUM(state = 'stored' AND retiring = 0), \
-         SUM(state = 'planned' OR (state = 'stored' AND retiring = 1)), \
+         SUM(state = 'stored' AND retiring = 0 AND damage IS NULL), \
+         SUM(state = 'planned' OR (state = 'stored' AND (retiring = 1 OR damage IS NOT NULL))), \
          SUM(state = 'absent') \
          FROM shard_objects WHERE version_id = ? GROUP BY host_id ORDER BY host_id",
     )
@@ -296,31 +299,51 @@ pub(super) async fn account_shards(
     conn: &mut SqliteConnection,
     version: FileVersionId,
 ) -> Result<Vec<AccountShards>, PoolError> {
-    let rows: Vec<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct Raw {
+        host_id: i64,
+        account_id: i64,
+        stored: i64,
+        unknown: i64,
+        absent: i64,
+        bytes: i64,
+        indexes: i64,
+        damaged: i64,
+        unverified: i64,
+        verified: Option<i64>,
+    }
+    let rows: Vec<Raw> = sqlx::query_as(
         "SELECT host_id, account_id, \
-         SUM(state = 'stored' AND retiring = 0), \
-         SUM(state = 'planned' OR (state = 'stored' AND retiring = 1)), \
-         SUM(state = 'absent'), \
-         COALESCE(SUM(CASE WHEN state = 'stored' AND retiring = 0 THEN object_len END), 0), \
-         COALESCE(SUM(DISTINCT CASE WHEN state = 'stored' AND retiring = 0 \
-                                    THEN 1 << shard_index END), 0) \
-         FROM shard_objects WHERE version_id = ? \
+         SUM(held AND damage IS NULL) AS stored, \
+         SUM(state = 'planned' OR (state = 'stored' AND retiring = 1)) AS unknown, \
+         SUM(state = 'absent') AS absent, \
+         COALESCE(SUM(CASE WHEN held AND damage IS NULL THEN object_len END), 0) AS bytes, \
+         COALESCE(SUM(DISTINCT CASE WHEN held AND damage IS NULL \
+                                    THEN 1 << shard_index END), 0) AS indexes, \
+         SUM(held AND damage IS NOT NULL) AS damaged, \
+         SUM(held AND verified_at_ms IS NULL) AS unverified, \
+         MIN(CASE WHEN held THEN verified_at_ms END) AS verified \
+         FROM (SELECT *, state = 'stored' AND retiring = 0 AS held FROM shard_objects \
+               WHERE version_id = ?) \
          GROUP BY host_id, account_id ORDER BY host_id, account_id",
     )
     .bind(version.get())
     .fetch_all(&mut *conn)
     .await?;
     rows.into_iter()
-        .map(|(host, account, stored, planned, absent, bytes, indexes)| {
+        .map(|r| {
             Ok(AccountShards {
-                host: HostId::new(host),
-                account: AccountId::new(account),
-                stored: to_u64(stored, "count")?,
-                unknown: to_u64(planned, "count")?,
-                absent: to_u64(absent, "count")?,
-                stored_bytes: to_u64(bytes, "bytes")?,
-                indexes: u8::try_from(indexes)
-                    .map_err(|_| PoolError::Corrupt(format!("shard index mask {indexes}")))?,
+                host: HostId::new(r.host_id),
+                account: AccountId::new(r.account_id),
+                stored: to_u64(r.stored, "count")?,
+                unknown: to_u64(r.unknown, "count")?,
+                absent: to_u64(r.absent, "count")?,
+                stored_bytes: to_u64(r.bytes, "bytes")?,
+                indexes: u8::try_from(r.indexes)
+                    .map_err(|_| PoolError::Corrupt(format!("shard index mask {}", r.indexes)))?,
+                damaged: to_u64(r.damaged, "count")?,
+                unverified: to_u64(r.unverified, "count")?,
+                verified_at_ms: r.verified,
                 available: false,
             })
         })
@@ -337,7 +360,8 @@ pub(super) async fn min_indexes(
 ) -> Result<u8, PoolError> {
     let mut rows = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT stripe, shard_index, account_id FROM shard_objects \
-         WHERE version_id = ? AND state = 'stored' AND retiring = 0 ORDER BY stripe",
+         WHERE version_id = ? AND state = 'stored' AND retiring = 0 AND damage IS NULL \
+         ORDER BY stripe",
     )
     .bind(version.get())
     .fetch(&mut *conn);
@@ -455,6 +479,28 @@ impl LiveShard {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct RawLive {
+    #[sqlx(flatten)]
+    shard: RawShardRow,
+    attempt: i64,
+    stored: bool,
+    retiring: bool,
+    mac: Option<Vec<u8>>,
+}
+
+impl RawLive {
+    fn into_live(self) -> Result<LiveShard, PoolError> {
+        Ok(LiveShard {
+            shard: self.shard.into_row()?,
+            attempt: self.attempt,
+            stored: self.stored,
+            retiring: self.retiring,
+            mac: self.mac,
+        })
+    }
+}
+
 /// The version's rows on `host` that may name an object, by stripe then
 /// index.
 pub(super) async fn live_on_host(
@@ -462,16 +508,7 @@ pub(super) async fn live_on_host(
     version: FileVersionId,
     host: HostId,
 ) -> Result<Vec<LiveShard>, PoolError> {
-    #[derive(sqlx::FromRow)]
-    struct Raw {
-        #[sqlx(flatten)]
-        shard: RawShardRow,
-        attempt: i64,
-        stored: bool,
-        retiring: bool,
-        mac: Option<Vec<u8>>,
-    }
-    let rows: Vec<Raw> = sqlx::query_as(
+    let rows: Vec<RawLive> = sqlx::query_as(
         "SELECT host_id, stripe, shard_index, account_id, object_name, object_len, attempt, \
          state = 'stored' AS stored, retiring, mac \
          FROM shard_objects WHERE version_id = ? AND host_id = ? AND state <> 'absent' \
@@ -481,17 +518,60 @@ pub(super) async fn live_on_host(
     .bind(host.get())
     .fetch_all(&mut *conn)
     .await?;
-    rows.into_iter()
-        .map(|r| {
-            Ok(LiveShard {
-                shard: r.shard.into_row()?,
-                attempt: r.attempt,
-                stored: r.stored,
-                retiring: r.retiring,
-                mac: r.mac,
-            })
-        })
-        .collect()
+    rows.into_iter().map(RawLive::into_live).collect()
+}
+
+/// The shard in row `row`, which exists: shard rows are never deleted.
+pub(super) async fn live_row(
+    conn: &mut SqliteConnection,
+    row: i64,
+) -> Result<LiveShard, PoolError> {
+    let raw: RawLive = sqlx::query_as(
+        "SELECT host_id, stripe, shard_index, account_id, object_name, object_len, attempt, \
+         state = 'stored' AS stored, retiring, mac FROM shard_objects WHERE rowid = ?",
+    )
+    .bind(row)
+    .fetch_one(&mut *conn)
+    .await?;
+    raw.into_live()
+}
+
+/// Records what a check of the stored shard `row` found, unless it was
+/// replaced or its removal began meanwhile.
+pub(super) async fn record_check(
+    conn: &mut SqliteConnection,
+    version: FileVersionId,
+    host: HostId,
+    row: &LiveShard,
+    damage: Option<&'static str>,
+    now_ms: i64,
+) -> Result<(), PoolError> {
+    sqlx::query(
+        "UPDATE shard_objects SET verified_at_ms = ?, damage = ? \
+         WHERE version_id = ? AND host_id = ? AND stripe = ? AND shard_index = ? \
+         AND attempt = ? AND state = 'stored' AND retiring = 0",
+    )
+    .bind(now_ms)
+    .bind(damage)
+    .bind(version.get())
+    .bind(host.get())
+    .bind(to_i64(row.shard.stripe)?)
+    .bind(i64::from(row.shard.index.get()))
+    .bind(row.attempt)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The accounts the owner declared lost.
+pub(super) async fn lost_accounts(
+    conn: &mut SqliteConnection,
+) -> Result<HashSet<AccountId>, PoolError> {
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE lifecycle = 'declared_lost'")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(ids.into_iter().map(AccountId::new).collect())
 }
 
 enum ShrinkTo {

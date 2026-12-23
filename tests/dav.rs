@@ -2377,16 +2377,30 @@ async fn leftovers(app: &App) -> (i64, i64, i64, i64, usize) {
     )
 }
 
+/// Staging files that hold a whole shard of a full stripe.
+fn full_shards(staging: &std::path::Path) -> usize {
+    std::fs::read_dir(staging)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .filter(|file| file.len() > STRIPE as u64)
+        .count()
+}
+
 /// A client that goes away while the server still uploads its file or its
-/// copy: the handler is dropped with the connection, and what it staged is
-/// abandoned while the server runs, not at the next start.
+/// copy: what it staged is abandoned while the server runs, not at the next
+/// start. A copy's handler is dropped at once. While the server stores one
+/// stripe of an upload it does not read the connection, so it sees that the
+/// client is gone only when those transfers are over.
 #[tokio::test]
 async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behind() {
     let app = App::with(stall_options()).await;
     let bytes = data(2 * STRIPE as u64, 93);
     app.put("/dav/src", &bytes).await;
     let wire = wire::Wire::start_with(&app, stall_limits()).await;
-    for (round, method) in [(1, "COPY"), (2, "PUT")] {
+    let staging = app.t.dir.path().join("staging");
+    for (round, method, stripe_received) in
+        [(1, "COPY", false), (2, "PUT", false), (3, "PUT", true)]
+    {
         // Transfers wait for a fake clock that does not move yet.
         app.all_faults(|f| f.set_latency(Duration::from_secs(10)));
         let (mut sender, conn) = wire.connect().await;
@@ -2408,6 +2422,9 @@ async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behin
         while app.versions_in("staged").await == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        while stripe_received && full_shards(&staging) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         pending.abort();
         conn.abort();
         let _ = pending.await;
@@ -2423,12 +2440,16 @@ async fn on_the_wire_a_client_gone_during_an_upload_or_copy_leaves_nothing_behin
                     break;
                 }
                 last = Some(state);
+                if method == "PUT" {
+                    // Transfers that began to wait before can end.
+                    app.clock.advance(Duration::from_secs(10));
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
         assert!(
             done.await.is_ok(),
-            "{method}: (abandoned, staged, live rows, reservations, staging files) \
+            "{method} {stripe_received}: (abandoned, staged, live rows, reservations, staging files) \
              stayed at {last:?}"
         );
     }
@@ -2980,7 +3001,7 @@ async fn browser_pages_show_placements_and_folder_totals() {
         "<td class=\"num\">3 of 3</td>",
         "<td>localdisk</td><td>yes</td>",
         "<dt>Mirror backlog</dt><dd>none</dd>",
-        "not tracked yet (verification arrives in M6)",
+        "none yet since the upload",
     ] {
         assert!(file.contains(expected), "{expected}: {file}");
     }

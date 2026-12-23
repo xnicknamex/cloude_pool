@@ -137,7 +137,7 @@ impl Pool {
 
     /// The hosts that would keep a complete copy of `version` without
     /// `host`: targets of its file that hold every shard on record, none of
-    /// it being retired or under an unfinished repair, all of it on active
+    /// it damaged, being retired, or under an unfinished repair, all of it on active
     /// accounts opened in this run.
     pub(crate) async fn survivors(
         &self,
@@ -159,7 +159,7 @@ impl Pool {
             "SELECT s.host_id, s.account_id, COUNT(*) FROM shard_objects s \
              JOIN accounts a ON a.id = s.account_id \
              WHERE s.version_id = ?1 AND s.state = 'stored' AND s.retiring = 0 \
-               AND a.lifecycle = 'active' \
+               AND s.damage IS NULL AND a.lifecycle = 'active' \
                AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
                    WHERE j.version_id = ?1 AND j.host_id = s.host_id AND j.kind = 'repair' \
                      AND j.state IN ('queued', 'running', 'blocked')) \
@@ -172,8 +172,7 @@ impl Pool {
         for (h, account, n) in accounts {
             if self
                 .backends
-                .get(crate::hosts::AccountId::new(account))
-                .is_some()
+                .readable(crate::hosts::AccountId::new(account))
             {
                 *stored.entry(HostId::new(h)).or_default() += rows::to_u64(n, "count")?;
             }
@@ -199,8 +198,8 @@ impl Pool {
     /// The hosts among `hosts` whose recorded shards of `stripe` all exist
     /// with their recorded length now.
     // This is existence and length, not content: each object's MAC was
-    // checked against the encoder's when it was stored. Reading every
-    // survivor whole before each removal is left to scrubbing (M6).
+    // checked against the encoder's when it was stored, and is checked again
+    // by the background verification.
     async fn present_on(
         &self,
         version: FileVersionId,

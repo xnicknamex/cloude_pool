@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use sqlx::SqliteConnection;
 
-use super::{JOB_COLUMNS, Job, JobRow, JobState, MirrorError, Mirrors};
+use super::{JOB_COLUMNS, Job, JobRow, JobState, MirrorError, Mirrors, count};
 use crate::hosts::{AccountId, HostId};
 use crate::metadata::{BEGIN_READ, in_transaction};
 use crate::namespace::{self, NamespacePath, NodeId};
@@ -34,7 +34,7 @@ pub struct HostBelow {
     /// Files that target the host, and their logical bytes.
     pub files: u64,
     pub bytes: u64,
-    /// Every shard stored, all on accounts opened in this run.
+    /// Every shard stored and none found damaged, all on accounts opened in this run.
     pub complete: u64,
     pub complete_bytes: u64,
     /// Every shard stored, but some on accounts unavailable in this run.
@@ -153,7 +153,7 @@ impl Mirrors {
             .await?;
         let away: Vec<String> = accounts
             .into_iter()
-            .filter(|&id| self.pool.backends().get(AccountId::new(id)).is_none())
+            .filter(|&id| !self.pool.backends().readable(AccountId::new(id)))
             .map(|id| id.to_string())
             .collect();
         let row: Totals = sqlx::query_as(
@@ -168,8 +168,8 @@ impl Mirrors {
                  SELECT sub.targeted, v.size_bytes AS size, \
                      c.stripe_count * (c.data_shards + c.parity_shards) AS expected, \
                      COUNT(s.version_id) AS held, \
-                     COALESCE(SUM(s.state = 'stored' AND s.retiring = 0), 0) AS stored, \
-                     COALESCE(SUM(s.state = 'stored' AND s.retiring = 0 AND s.account_id IN \
+                     COALESCE(SUM(s.state = 'stored' AND s.retiring = 0 AND s.damage IS NULL), 0) AS stored, \
+                     COALESCE(SUM(s.state = 'stored' AND s.retiring = 0 AND s.damage IS NULL AND s.account_id IN \
                          (SELECT value FROM json_each(?4))), 0) AS away \
                  FROM sub JOIN nodes n ON n.id = sub.id \
                  JOIN file_versions v ON v.id = n.current_version_id \
@@ -250,8 +250,4 @@ async fn open_jobs_below(
     rows.into_iter()
         .map(|(host, open, blocked)| Ok((HostId::new(host), (count(open)?, count(blocked)?))))
         .collect()
-}
-
-fn count(n: i64) -> Result<u64, MirrorError> {
-    u64::try_from(n).map_err(|_| MirrorError::Corrupt(format!("count {n}")))
 }

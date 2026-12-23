@@ -183,7 +183,7 @@ pub(super) async fn card(
 }
 
 /// The pool's services, or the page that says there is no data key.
-fn services(state: &AppState) -> Result<(&Dav, &Mirrors), Response> {
+pub(super) fn services(state: &AppState) -> Result<(&Dav, &Mirrors), Response> {
     match (state.dav.as_deref(), state.mirrors.as_deref()) {
         (Some(dav), Some(mirrors)) => Ok((dav, mirrors)),
         _ => Err(files::no_data_key()),
@@ -191,7 +191,7 @@ fn services(state: &AppState) -> Result<(&Dav, &Mirrors), Response> {
 }
 
 /// A refused mirror action as a page; nothing changed.
-fn refused(error: MirrorError) -> Response {
+pub(super) fn refused(error: MirrorError) -> Response {
     let (status, text) = match error {
         MirrorError::Namespace(e) => return files::refused(e),
         MirrorError::PreviewChanged => (
@@ -199,11 +199,17 @@ fn refused(error: MirrorError) -> Response {
             "The policy or the affected files changed since the preview. Preview it again."
                 .to_owned(),
         ),
-        MirrorError::TooFewMirrors { .. } | MirrorError::WrongState { .. } => {
-            (StatusCode::CONFLICT, format!("{error}."))
+        MirrorError::TooFewMirrors { .. }
+        | MirrorError::WrongState { .. }
+        | MirrorError::DrainBlocked(_)
+        | MirrorError::WrongLifecycle { .. } => (StatusCode::CONFLICT, format!("{error}.")),
+        MirrorError::InvalidWorkers
+        | MirrorError::InvalidScrubDays
+        | MirrorError::InvalidGraceDays
+        | MirrorError::InvalidAlertHours => (StatusCode::BAD_REQUEST, format!("{error}.")),
+        MirrorError::JobNotFound(_) | MirrorError::AccountNotFound(_) => {
+            (StatusCode::NOT_FOUND, format!("{error}."))
         }
-        MirrorError::InvalidWorkers => (StatusCode::BAD_REQUEST, format!("{error}.")),
-        MirrorError::JobNotFound(_) => (StatusCode::NOT_FOUND, format!("{error}.")),
         _ => return internal_error("mirrors", &error),
     };
     message(status, "Not changed", &text)

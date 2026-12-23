@@ -188,7 +188,8 @@ CLI:
     carry a fresh salt.
   - Reconciling such entries and sweeping orphans by owned-name prefix
     belongs to the failure/reconciliation work (M5/M6). It is not
-    automatic, so a stale backup cannot undo a deletion silently.
+    automatic, so a stale backup cannot undo a deletion silently. (Exists
+    since M6-6, after the owner's approval; ADR 0014 section 7.)
 - **Unknown checkpoints:** the restored database does not know checkpoints
   newer than the one it restored (for example a damaged newest one). Their
   parts stay at the destinations until a prefix sweep exists. Seq numbering

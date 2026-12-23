@@ -7,7 +7,8 @@
 //! file, then hard-links it into `objects/` (which fails if the name exists, so
 //! nothing is overwritten), then fsyncs the directory on Unix. A failure after
 //! the link is an unknown outcome, never "not stored". Staging files of
-//! interrupted puts are removed when the account is opened.
+//! interrupted puts are removed when the account is opened; those of puts
+//! still running on an earlier instance of the account are left alone.
 //!
 //! Byte and object-slot limits are simulation settings. Usage counters are an
 //! in-memory admission estimate rebuilt from disk at open. A put cancelled
@@ -16,10 +17,12 @@
 //! Listing reads the whole directory per page, which suits local simulation
 //! only.
 
+use std::collections::BTreeSet;
 use std::io::{self, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -38,6 +41,36 @@ use super::{
 
 const OBJECTS_DIR: &str = "objects";
 const STAGING_DIR: &str = "staging";
+
+/// Staging files of puts running in this process. An account can be opened
+/// again (changed settings) while its earlier instance still writes.
+static IN_USE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Makes staging names unique across the instances of an account.
+static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
+
+fn in_use() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    // A panic elsewhere cannot leave a plain set inconsistent.
+    IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps a put's staging file from being taken for a leftover, until the put
+/// ends or is dropped.
+struct StagingFile(PathBuf);
+
+impl StagingFile {
+    fn claim(path: PathBuf) -> Self {
+        in_use().insert(path.clone());
+        Self(path)
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        in_use().remove(&self.0);
+    }
+}
 
 /// Settings of one localdisk account. `None` limits are reported as
 /// [`Limit::Unknown`], never as unlimited.
@@ -68,7 +101,6 @@ pub struct LocalDisk {
     staging: PathBuf,
     used_bytes: AtomicU64,
     used_objects: AtomicU64,
-    next_staging_id: AtomicU64,
     /// Test hook: the next put fails right after publishing its object.
     #[cfg(test)]
     fail_after_publish: std::sync::atomic::AtomicBool,
@@ -171,9 +203,15 @@ impl LocalDisk {
 
         let mut leftovers = fs::read_dir(&staging).await.map_err(account_io_error)?;
         while let Some(entry) = leftovers.next_entry().await.map_err(account_io_error)? {
-            fs::remove_file(entry.path())
-                .await
-                .map_err(account_io_error)?;
+            let path = entry.path();
+            if in_use().contains(&path) {
+                continue;
+            }
+            match fs::remove_file(&path).await {
+                // Its put ended just now.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => result.map_err(account_io_error)?,
+            }
         }
 
         let (mut bytes, mut count) = (0u64, 0u64);
@@ -191,7 +229,6 @@ impl LocalDisk {
             staging,
             used_bytes: AtomicU64::new(bytes),
             used_objects: AtomicU64::new(count),
-            next_staging_id: AtomicU64::new(0),
             #[cfg(test)]
             fail_after_publish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -243,13 +280,15 @@ impl LocalDisk {
             return Err(BackendError::AlreadyExists);
         }
         let reservation = self.reserve(len)?;
-        let id = self.next_staging_id.fetch_add(1, Ordering::Relaxed);
-        let staged = self
-            .staging
-            .join(format!("{name}.{}.{id}.tmp", std::process::id()));
-        let published = self.write_and_link(&staged, &target, len, body).await;
+        let id = NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
+        let staged = StagingFile::claim(
+            self.staging
+                .join(format!("{name}.{}.{id}.tmp", std::process::id())),
+        );
+        let published = self.write_and_link(&staged.0, &target, len, body).await;
         // Best effort: a leftover staging file is removed at the next open.
-        let _ = fs::remove_file(&staged).await;
+        let _ = fs::remove_file(&staged.0).await;
+        drop(staged);
         published?;
         reservation.commit();
         // The object is published: an error from here on cannot mean that
