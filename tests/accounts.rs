@@ -183,7 +183,7 @@ async fn installing_a_plugin_creates_no_account_and_sends_no_traffic() {
 
 /// Gate: a test plugin's fields render from its descriptor and are checked
 /// by its own `validate`, with no core code naming it. The account is
-/// stored at once and opened at the next start.
+/// stored and opened at once.
 #[tokio::test]
 async fn a_test_plugins_fields_render_and_validate_without_core_changes() {
     let t = TestPool::new().await;
@@ -264,13 +264,11 @@ async fn a_test_plugins_fields_render_and_validate_without_core_changes() {
     for expected in [
         "<td>first</td><td>test.form 1</td>",
         &format!("<td>eu:{path}</td><td>not needed</td><td class=\"num\">1</td><td>active</td>"),
-        "takes effect after restart",
+        "opened in this run",
         "not checked yet",
     ] {
         assert!(page.contains(expected), "{expected}: {page}");
     }
-    assert!(!page.contains("Check account</button>"), "not opened yet");
-
     // One storage, one account; one label per host.
     let mut second = fields;
     second[0] = ("account_label", "second");
@@ -291,14 +289,8 @@ async fn a_test_plugins_fields_render_and_validate_without_core_changes() {
             .contains("already has an account with this label")
     );
 
-    // After a restart it is opened, and a check records its capacity.
-    drop(server);
-    let t = t.restart().await;
-    let server = Server::start(&t, plugins(&[&FORM]), true).await;
-    let page = server.get(&host).await.text;
-    assert!(page.contains("opened in this run"), "{page}");
-    let check = page.find("/check\"").map(|_| ()).is_some();
-    assert!(check, "{page}");
+    // It is opened without a restart, and a check records its capacity.
+    assert!(page.contains("/check\""), "{page}");
     let checked = server.post("/admin/accounts/1/check", &[]).await;
     assert_eq!(checked.status, StatusCode::SEE_OTHER, "{}", checked.text);
     let page = server.get(&host).await.text;
@@ -485,4 +477,47 @@ async fn without_a_data_key_accounts_are_added_but_not_opened() {
         )
         .await;
     assert_eq!(duplicate.status, StatusCode::CONFLICT, "{}", duplicate.text);
+}
+
+/// Settings of a running account change through its page; its location and
+/// label are not offered, and refused settings change nothing.
+#[tokio::test]
+async fn settings_change_without_a_restart() {
+    let t = TestPool::new().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_str().unwrap().to_owned();
+    let server = Server::start(&t, PluginSet::builtin(), true).await;
+    let host = server.host("h").await;
+    let added = server
+        .post(
+            &format!("{host}/add/localdisk"),
+            &[
+                ("account_label", "a"),
+                ("f.root", &root),
+                ("f.quota_bytes", "1000"),
+            ],
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::SEE_OTHER, "{}", added.text);
+    let href = "/admin/accounts/1/settings";
+    assert!(server.get(&host).await.text.contains(href));
+    let form = server.get(href).await.text;
+    assert!(
+        form.contains(r#"name="f.quota_bytes" value="1000""#),
+        "{form}"
+    );
+    assert!(!form.contains("f.root") && !form.contains("account_label"));
+
+    for (field, value) in [("f.quota_bytes", "many"), ("f.root", "/elsewhere")] {
+        let bad = server.post(href, &[(field, value)]).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{field}");
+    }
+    let saved = server.post(href, &[("f.quota_bytes", "5000")]).await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.text);
+    let checked = server.post("/admin/accounts/1/check", &[]).await;
+    assert_eq!(checked.status, StatusCode::SEE_OTHER, "{}", checked.text);
+    let page = server.get(&host).await.text;
+    assert!(page.contains("0 of 5000 bytes"), "{page}");
+    let none = server.get("/admin/accounts/9/settings").await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
 }

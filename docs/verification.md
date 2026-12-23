@@ -1,5 +1,34 @@
 # Verification record
 
+## M6-2: accounts opened and changed while running (issue #34, 2026-12-23)
+
+**Scope.** ADR 0014 section 3. No migration, no new dependency. The SDK gains
+`check_settings`.
+
+**Environment:** as for M6-1 below.
+
+**Gate (issue #34):**
+- *A put started before a replacement finishes on its snapshot:*
+  `running_operations_finish_on_the_backend_they_started_with`
+  (`tests/activation.rs`, 5 tests).
+- *An account added while running takes data:*
+  `accounts_added_while_running_take_data_without_a_restart`; through the
+  pages in `tests/accounts.rs`, where one test no longer restarts.
+- *The plugin set still needs a restart:*
+  `accounts_that_failed_to_open_are_tried_again_but_plugins_need_a_restart`.
+- Also: `settings_that_do_not_open_change_nothing`,
+  `settings_change_without_a_restart`,
+  `a_replaced_backend_no_longer_reports_for_its_account`.
+
+**Found on the way:** opening a localdisk account again deleted the staging
+file of a put still running on the earlier instance. Fixed.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 495 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants (each alone in a copy): 11 applied, 11 killed.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts, the pages in a browser.
+
 ## M6-1: account health, deadlines, and backoff (issue #33, 2026-12-23)
 
 **Scope.** ADR 0014 section 2: every opened backend is wrapped once

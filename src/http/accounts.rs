@@ -2,7 +2,8 @@
 //! built from the descriptors of the compiled plugins: the core names no
 //! provider. A plugin in the build creates no account and sends no
 //! traffic. A new account is checked by its plugin's `validate` (no
-//! network), stored in one transaction, and opened at the next start.
+//! network), stored in one transaction, and opened at once. Changed settings
+//! are used only if the account opens with them.
 //! "Check account" is the owner's explicit request and the only action
 //! here that reaches an account's storage.
 
@@ -27,9 +28,9 @@ use crate::hosts::{
 };
 use crate::metadata::MetadataStore;
 use crate::namespace::NamespacePath;
-use crate::plugins::PluginSet;
+use crate::plugins::{PluginSet, check_settings};
 use crate::storage::placement::{CapacityLedger, CapacityObservation};
-use crate::storage::pool::BackendSet;
+use crate::storage::pool::{BackendSet, ReconfigureError};
 
 /// What the host and account pages need: the registry, the capacity
 /// ledger, and the plugins of this build.
@@ -215,6 +216,7 @@ struct AccountRow {
     availability: String,
     available: bool,
     capacity: String,
+    settings_href: Option<String>,
     /// `Some(true)` offers "Disable", `Some(false)` "Enable".
     enabled: Option<bool>,
     can_check: bool,
@@ -292,7 +294,7 @@ fn availability(account: &Account, run: Option<&BackendSet>, unconfirmed: bool) 
     }
     match run.unavailable().get(&account.id) {
         Some(reason) => (format!("unavailable: {reason}"), false),
-        None => ("takes effect after restart".to_owned(), false),
+        None => ("not opened yet; check the account".to_owned(), false),
     }
 }
 
@@ -327,10 +329,10 @@ fn account_row(
     run: Option<&BackendSet>,
     capacity: Option<&CapacityObservation>,
 ) -> AccountRow {
-    let plugin_id = account.backend.plugin_id();
-    let compiled = admin.plugins.get(plugin_id);
+    let plugin_id = account.backend.plugin_id().to_owned();
+    let compiled = admin.plugins.get(&plugin_id);
     let (plugin, plugin_problem) = match compiled {
-        Some(p) if admin.plugins.is_enabled(plugin_id) => {
+        Some(p) if admin.plugins.is_enabled(&plugin_id) => {
             (format!("{plugin_id} {}", p.info().version), false)
         }
         Some(_) => (format!("{plugin_id} (disabled in this run)"), true),
@@ -386,7 +388,9 @@ fn account_row(
         available,
         capacity: capacity_text(capacity),
         enabled,
-        can_check: run.is_some_and(|r| r.get(account.id).is_some()),
+        settings_href: (admin.enabled(&plugin_id).is_some() && enabled.is_some())
+            .then(|| format!("/admin/accounts/{}/settings", account.id.get())),
+        can_check: run.is_some() && admin.enabled(&plugin_id).is_some() && enabled.is_some(),
     }
 }
 
@@ -414,7 +418,7 @@ pub(super) async fn host(
         .into_iter()
         .filter_map(|c| Some((c.account, c.capacity?)))
         .collect();
-    let run = state.dav.as_ref().map(|dav| dav.pool().backends());
+    let run = state.dav.as_ref().map(|dav| dav.pool().backends().clone());
     let root_target = match state.dav.as_ref() {
         Some(dav) => match dav.namespace().mirror_targets(&NamespacePath::root()).await {
             Ok(targets) => Some(targets.contains(&id)),
@@ -426,7 +430,7 @@ pub(super) async fn host(
         .into_iter()
         .map(|a| {
             let observed = capacity.get(&a.id);
-            account_row(admin, a, run, observed)
+            account_row(admin, a, run.as_ref(), observed)
         })
         .collect();
     let add = admin
@@ -482,6 +486,8 @@ struct AccountForm {
     fields: Vec<FieldView>,
     /// Errors not tied to one field.
     errors: Vec<String>,
+    /// The settings of an existing account, whose label stays.
+    editing: bool,
 }
 
 const FIELD_PREFIX: &str = "f.";
@@ -545,8 +551,146 @@ fn account_form(status: StatusCode, csrf: String, form: FormState<'_>) -> Respon
             label_error: form.label_error,
             fields,
             errors,
+            editing: false,
         },
     )
+}
+
+/// Splits a submitted form into the label and the plugin's fields.
+fn entered(form: Vec<(String, String)>) -> (String, AccountConfig) {
+    let mut label = String::new();
+    let mut values = AccountConfig::new();
+    for (key, value) in form {
+        if key == LABEL {
+            label = value;
+        } else if let Some(key) = key.strip_prefix(FIELD_PREFIX) {
+            values = values.with(key, value);
+        }
+    }
+    (label, values)
+}
+
+fn settings_form(
+    status: StatusCode,
+    csrf: String,
+    account: &Account,
+    plugin: &'static dyn BackendPlugin,
+    values: &AccountConfig,
+    errors: &[(String, String)],
+) -> Response {
+    let info = plugin.info();
+    let settings = || info.fields.iter().filter(|f| f.role == FieldRole::Setting);
+    render(
+        status,
+        &AccountForm {
+            title: format!("Settings of {}", account.label),
+            csrf,
+            action: format!("/admin/accounts/{}/settings", account.id.get()),
+            host_href: format!("/admin/hosts/{}", account.host_id.get()),
+            description: "",
+            label: account.label.clone(),
+            label_error: None,
+            fields: settings().map(|f| field_view(f, values, errors)).collect(),
+            errors: errors
+                .iter()
+                .filter(|(key, _)| !settings().any(|f| f.key == key))
+                .map(|(_, m)| m.clone())
+                .collect(),
+            editing: true,
+        },
+    )
+}
+
+/// The account `id` and its enabled plugin, or the answer that says why not.
+async fn editable(
+    admin: &AccountAdmin,
+    id: i64,
+) -> Result<(Account, &'static dyn BackendPlugin), Response> {
+    let account = admin
+        .registry
+        .account(AccountId::new(id))
+        .await
+        .map_err(|e| refused(&e))?;
+    match admin.enabled(account.backend.plugin_id()) {
+        Some(plugin) => Ok((account, plugin)),
+        None => Err(no_plugin()),
+    }
+}
+
+/// `GET /admin/accounts/{id}/settings`.
+pub(super) async fn settings(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    let (account, plugin) = match editable(&state.accounts, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let values = match account.backend.config() {
+        Ok(PluginConfig::Stored(c)) => c
+            .settings
+            .iter()
+            .fold(AccountConfig::new(), |v, (key, value)| v.with(key, value)),
+        // Damaged settings are entered anew.
+        Ok(_) => AccountConfig::new(),
+        Err(e) => return refused(&e),
+    };
+    let csrf = session.token.csrf_token().to_string();
+    settings_form(StatusCode::OK, csrf, &account, plugin, &values, &[])
+}
+
+/// `POST /admin/accounts/{id}/settings`: opens the account with the new
+/// settings, and stores and uses them only if that works. Running
+/// operations finish on the backend they started with.
+pub(super) async fn save_settings(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path(id): Path<i64>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let admin = &state.accounts;
+    let (account, plugin) = match editable(admin, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let (_, values) = entered(form);
+    let errors = match check_settings(plugin.info().fields, &values) {
+        Ok(settings) => {
+            let result = match &state.dav {
+                Some(dav) => {
+                    let set = dav.pool().backends();
+                    set.reconfigure(&admin.registry, &admin.plugins, account.id, &settings)
+                        .await
+                }
+                // Nothing is opened without a data key.
+                None => admin
+                    .registry
+                    .update_settings(account.id, &settings)
+                    .await
+                    .map_err(ReconfigureError::Registry),
+            };
+            match result {
+                Ok(()) => {
+                    nudge(&state);
+                    return see_host(account.host_id);
+                }
+                Err(ReconfigureError::Registry(e)) => return refused(&e),
+                Err(e) => vec![(String::new(), format!("Not changed: {e}."))],
+            }
+        }
+        Err(errors) => errors.into_iter().map(|e| (e.key, e.message)).collect(),
+    };
+    let csrf = session.token.csrf_token().to_string();
+    let status = StatusCode::BAD_REQUEST;
+    settings_form(status, csrf, &account, plugin, &values, &errors)
+}
+
+/// An account may take data now that jobs waited for.
+fn nudge(state: &AppState) {
+    if let Some(mirrors) = &state.mirrors {
+        mirrors.nudge();
+    }
 }
 
 fn no_plugin() -> Response {
@@ -583,7 +727,7 @@ pub(super) async fn new_account(
 }
 
 /// `POST /admin/hosts/{id}/add/{plugin}`: validates and stores the
-/// account; it is opened at the next start. A refused form comes back
+/// account, and opens it. A refused form comes back
 /// with the values entered and an error at each field.
 pub(super) async fn add_account(
     State(state): State<AppState>,
@@ -596,21 +740,25 @@ pub(super) async fn add_account(
     let Some(plugin) = admin.enabled(&plugin) else {
         return no_plugin();
     };
-    let mut label = String::new();
-    let mut values = AccountConfig::new();
-    for (key, value) in form {
-        if key == LABEL {
-            label = value;
-        } else if let Some(key) = key.strip_prefix(FIELD_PREFIX) {
-            values = values.with(key, value);
-        }
-    }
+    let (label, values) = entered(form);
     let result = admin
         .registry
         .add_account(host, &label, plugin, &values)
         .await;
     let error = match result {
-        Ok(_) => return see_host(host),
+        Ok(account) => {
+            // The page says why if it does not open.
+            if let Some(dav) = &state.dav
+                && let Err(e) = dav
+                    .pool()
+                    .backends()
+                    .activate(&admin.registry, &admin.plugins, account.id)
+                    .await
+            {
+                return refused(&e);
+            }
+            return see_host(host);
+        }
         Err(e) => e,
     };
     let mut form = FormState {
@@ -670,31 +818,37 @@ pub(super) async fn set_enabled(
 
 /// `POST /admin/accounts/{id}/check`: asks the account's opened backend
 /// for its quota and, where its plugin needs one, its provider account,
-/// and records both. Accounts not opened in this run cannot be checked.
+/// and records both. An account that did not open before is opened first.
 pub(super) async fn check(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let admin = &state.accounts;
     let account = match admin.registry.account(AccountId::new(id)).await {
         Ok(account) => account,
         Err(e) => return refused(&e),
     };
-    let backend = state
-        .dav
-        .as_ref()
-        .and_then(|dav| dav.pool().backends().get(account.id));
-    let Some(backend) = backend else {
+    let Some(dav) = &state.dav else {
         return message(
             StatusCode::CONFLICT,
             "Not checked",
-            "This account is not opened in this run. Accounts added since the \
-             start are opened at the next restart.",
+            "No account is opened before the data key exists.",
         );
     };
+    let set = dav.pool().backends();
+    match set
+        .activate(&admin.registry, &admin.plugins, account.id)
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            let text = format!("The account is unavailable: {reason}.");
+            return message(StatusCode::CONFLICT, "Not checked", &text);
+        }
+        Err(e) => return refused(&e),
+    }
+    let Some(backend) = set.get(account.id) else {
+        return internal_error("account check", &"the account was closed meanwhile");
+    };
     // Asks the account even while its next probe is still to come.
-    let health = state
-        .dav
-        .as_ref()
-        .and_then(|dav| dav.pool().backends().health());
-    if let Some(health) = health
+    if let Some(health) = set.health()
         && let Some(Err(e)) = health.check(account.id).await
     {
         let text = format!("The account did not answer: {e}.");
@@ -723,6 +877,7 @@ pub(super) async fn check(State(state): State<AppState>, Path(id): Path<i64>) ->
     {
         return refused(&e);
     }
+    nudge(&state);
     see_host(account.host_id)
 }
 

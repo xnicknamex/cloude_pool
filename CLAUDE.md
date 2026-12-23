@@ -90,7 +90,7 @@ Hoster plugins (ADR 0012; owner decisions 2026-12-09):
   - SDK by git patch through M7, with publication and license still open;
   - secrets encrypted in the metadata database;
   - all compiled plugins enabled by default;
-  - restart-based account activation only until M6;
+  - restart-based account activation only until M6 (ended by M6-2);
   - one pool account per provider account.
 
 M4 is complete and merged (PR #20, 2026-12-21; gate #9 accepted by the owner;
@@ -115,10 +115,12 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
 #32; gate #27):
 - M6-1 (issue #33): account health with deadlines, backoff, and a whole-host
   breaker around every opened backend (`src/hosts/health.rs`, migration 0013).
+- M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
+  changed settings apply without a restart; running operations keep their
+  backend.
 
-The Python prototype has been removed. Account activation without a restart,
-provider secrets, scrubbing, drain, garbage collection, and incidents (M6-2 to
-M6-7, issues #34 to #39) and real providers (M8) do not exist until listed
+The Python prototype has been removed. Provider secrets, scrubbing, drain, garbage collection, and incidents (M6-3 to
+M6-7, issues #35 to #39) and real providers (M8) do not exist until listed
 above. Do not report them as working.
 
 ## Checks

@@ -163,7 +163,7 @@ async fn a_hanging_operation_times_out_and_its_account_goes_out() {
     w.open().await;
     let id = w.accounts(hosts[0])[0];
     w.faults[&id].set_latency(Duration::from_secs(3600));
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     for failures in 1..=3 {
         let wanted = name("x");
         let result = passing(&clock, Duration::from_secs(31), backend.head(&wanted)).await;
@@ -230,7 +230,7 @@ async fn a_whole_host_outage_causes_few_requests_and_no_repair() {
     }
     // Parity accounts are only asked when needed; bring them out too.
     for &id in w.accounts(hosts[0]) {
-        let backend = w.pool().backends().get(id).unwrap().clone();
+        let backend = w.pool().backends().get(id).unwrap();
         for _ in 0..3 {
             let _ = backend.head(&name("x")).await;
         }
@@ -264,7 +264,7 @@ async fn retry_after_is_respected_and_backoff_grows() {
         retry_after: Duration::from_secs(600),
     };
     w.faults[&id].set(limited, None);
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     assert!(backend.head(&name("x")).await.is_err());
     clock.advance(Duration::from_secs(100));
     let refused = backend.head(&name("x")).await;
@@ -303,7 +303,7 @@ async fn full_and_logged_out_are_independent_and_survive_a_restart() {
     let (mut w, hosts, clock) = world(&[("a", 6)]).await;
     w.open().await;
     let id = w.accounts(hosts[0])[0];
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     w.faults[&id].set(Condition::QuotaFull, None);
     let full = backend.put(&name("x"), 1, &mut &b"x"[..]).await;
     assert!(matches!(full, Err(BackendError::QuotaExceeded)));
@@ -342,7 +342,7 @@ async fn a_blocked_account_waits_for_the_owner() {
     w.open().await;
     let id = w.accounts(hosts[0])[0];
     w.faults[&id].set(Condition::Blocked, None);
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     assert!(backend.head(&name("x")).await.is_err());
     w.faults[&id].clear(Condition::Blocked);
     clock.advance(Duration::from_secs(30 * 24 * 3600));
@@ -373,7 +373,7 @@ async fn objects_missing_or_damaged_say_nothing_against_the_account() {
     let (mut w, hosts, _) = world(&[("a", 5)]).await;
     w.open().await;
     let id = w.accounts(hosts[0])[0];
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     for _ in 0..10 {
         let missing = backend.head(&name("nothing")).await;
         assert!(matches!(missing, Err(BackendError::NotFound)));
@@ -405,13 +405,34 @@ async fn objects_missing_or_damaged_say_nothing_against_the_account() {
 }
 
 #[tokio::test]
+async fn a_replaced_backend_no_longer_reports_for_its_account() {
+    let (mut w, hosts, _) = world(&[("a", 5)]).await;
+    w.open().await;
+    let id = w.accounts(hosts[0])[0];
+    let old = w.pool().backends().get(id).unwrap();
+    w.faults[&id].set(Condition::Blocked, None);
+    // As a reconnected account gets a new backend.
+    let registry = cloude_pool::hosts::Registry::new(&w.t().store);
+    let account = registry.account(id).await.unwrap();
+    let fresh = Arc::new(registry.open_localdisk(&account).await.unwrap());
+    let new = w.health().guard(id, hosts[0], fresh);
+    let late = old.head(&name("x")).await;
+    assert!(matches!(late, Err(BackendError::Blocked)));
+    assert!(w.health().status(id).unwrap().writable());
+    assert!(matches!(
+        new.head(&name("x")).await,
+        Err(BackendError::NotFound)
+    ));
+}
+
+#[tokio::test]
 async fn failures_of_one_burst_count_once() {
     let (mut w, hosts, clock) = world(&[("a", 5)]).await;
     w.open().await;
     let id = w.accounts(hosts[0])[0];
     w.faults[&id].set(Condition::Unavailable, None);
     w.faults[&id].set_latency(Duration::from_secs(1));
-    let backend = w.pool().backends().get(id).unwrap().clone();
+    let backend = w.pool().backends().get(id).unwrap();
     let wanted = name("x");
     let burst = futures_util::future::join_all((0..20).map(|_| backend.head(&wanted)));
     passing(&clock, Duration::from_secs(1), burst).await;
@@ -424,7 +445,7 @@ async fn the_first_answer_brings_the_whole_host_back() {
     w.open().await;
     w.set_down(hosts[0], true);
     for id in w.accounts(hosts[0]) {
-        let backend = w.pool().backends().get(*id).unwrap().clone();
+        let backend = w.pool().backends().get(*id).unwrap();
         for _ in 0..3 {
             let _ = backend.head(&name("x")).await;
         }

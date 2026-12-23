@@ -226,6 +226,8 @@ struct Slot {
     backend: Arc<dyn Backend>,
     health: AccountHealth,
     quota_at_ms: i64,
+    /// Raised each time the backend is replaced.
+    instance: u64,
 }
 
 /// What one [`Health::probe_due`] did.
@@ -343,7 +345,9 @@ impl Health {
     }
 
     /// Starts observing `account` through `backend`, and returns the backend
-    /// everyone else uses.
+    /// everyone else uses. A backend that replaces an earlier one is asked
+    /// soon if the account was out; what the earlier one still reports no
+    /// longer counts.
     pub fn guard(
         self: &Arc<Self>,
         account: AccountId,
@@ -356,9 +360,16 @@ impl Health {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&account);
         let mut slots = self.lock();
-        let health = match slots.remove(&account) {
-            Some(slot) => slot.health,
-            None => earlier.unwrap_or_default(),
+        let (health, instance) = match slots.remove(&account) {
+            Some(slot) => {
+                let mut health = slot.health;
+                if !health.readable() {
+                    health.next_probe_at_ms = Some(self.now());
+                    self.wake.notify_one();
+                }
+                (health, slot.instance + 1)
+            }
+            None => (earlier.unwrap_or_default(), 0),
         };
         slots.insert(
             account,
@@ -367,13 +378,25 @@ impl Health {
                 backend: Arc::clone(&backend),
                 health,
                 quota_at_ms: 0,
+                instance,
             },
         );
         Arc::new(Guarded {
             account,
+            instance,
             inner: backend,
             health: Arc::clone(self),
         })
+    }
+
+    /// Stops observing `account`: it has no backend any more.
+    pub(crate) fn forget(&self, account: AccountId) {
+        if let Some(slot) = self.lock().remove(&account) {
+            self.loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(account, slot.health);
+        }
     }
 
     /// The health of an observed account.
@@ -413,10 +436,16 @@ impl Health {
 
     /// Updates `account` from one outcome. Returns whether its state (not
     /// just a time or a count) changed.
-    fn apply(&self, account: AccountId, signal: Signal, error: &str, probe: bool) -> bool {
+    fn apply(
+        &self,
+        (account, instance): (AccountId, u64),
+        signal: Signal,
+        error: &str,
+        probe: bool,
+    ) -> bool {
         let now = self.now();
         let mut slots = self.lock();
-        let Some(slot) = slots.get_mut(&account) else {
+        let Some(slot) = slots.get_mut(&account).filter(|s| s.instance == instance) else {
             return false;
         };
         let h = &mut slot.health;
@@ -534,10 +563,15 @@ impl Health {
         .await
     }
 
-    async fn observe<T>(&self, account: AccountId, result: &Result<T, BackendError>, probe: bool) {
+    async fn observe<T>(
+        &self,
+        (account, instance): (AccountId, u64),
+        result: &Result<T, BackendError>,
+        probe: bool,
+    ) {
         let error = result.as_ref().err().map(ToString::to_string);
         if self.apply(
-            account,
+            (account, instance),
             signal(result),
             error.as_deref().unwrap_or(""),
             probe,
@@ -566,17 +600,20 @@ impl Health {
             + Duration::from_secs(len / self.options.min_bytes_per_sec.max(1))
     }
 
+    fn current(&self, account: AccountId) -> Option<(Arc<dyn Backend>, u64)> {
+        self.lock()
+            .get(&account)
+            .map(|slot| (Arc::clone(&slot.backend), slot.instance))
+    }
+
     /// Asks `account` now, whatever its backoff, and updates its health: the
     /// owner's check. Returns `None` for an account not observed.
     pub async fn check(&self, account: AccountId) -> Option<Result<(), BackendError>> {
-        let backend = self
-            .lock()
-            .get(&account)
-            .map(|slot| Arc::clone(&slot.backend))?;
+        let (backend, instance) = self.current(account)?;
         let result = self
             .within(self.options.request_deadline, backend.check())
             .await;
-        self.observe(account, &result, true).await;
+        self.observe((account, instance), &result, true).await;
         Some(result)
     }
 
@@ -609,15 +646,11 @@ impl Health {
             }
         }
         for account in self.stale_full() {
-            let backend = self
-                .lock()
-                .get(&account)
-                .map(|slot| Arc::clone(&slot.backend));
-            if let Some(backend) = backend {
+            if let Some((backend, instance)) = self.current(account) {
                 let result = self
                     .within(self.options.request_deadline, backend.quota())
                     .await;
-                self.observe_quota(account, &backend.capabilities(), &result)
+                self.observe_quota((account, instance), &backend.capabilities(), &result)
                     .await;
             }
         }
@@ -692,11 +725,11 @@ impl Health {
     /// placement plans with.
     async fn observe_quota(
         &self,
-        account: AccountId,
+        (account, instance): (AccountId, u64),
         capabilities: &Capabilities,
         result: &Result<Quota, BackendError>,
     ) {
-        self.observe(account, result, false).await;
+        self.observe((account, instance), result, false).await;
         let Ok(quota) = result else { return };
         if self.set_full(account, quota) {
             let _ = self.persist(account).await;
@@ -736,6 +769,7 @@ fn host_out(slots: &BTreeMap<AccountId, Slot>, host: HostId) -> bool {
 /// A backend whose account is observed.
 struct Guarded {
     account: AccountId,
+    instance: u64,
     inner: Arc<dyn Backend>,
     health: Arc<Health>,
 }
@@ -757,7 +791,9 @@ impl Guarded {
             .health
             .within(limit, operation(self.inner.as_ref()))
             .await;
-        self.health.observe(self.account, &result, false).await;
+        self.health
+            .observe((self.account, self.instance), &result, false)
+            .await;
         result
     }
 

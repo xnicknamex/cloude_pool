@@ -17,7 +17,7 @@ use std::fmt;
 
 pub use cloude_pool_backend::{
     AccountConfig, BackendPlugin, CheckedFields, Field, FieldError, FieldKind, FieldRole,
-    OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields,
+    OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields, check_settings,
 };
 
 use crate::hosts::LOCALDISK;

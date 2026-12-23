@@ -567,7 +567,7 @@ impl Backups {
                     .map(|disk| Arc::new(disk) as Arc<dyn Backend>)
                     .map_err(|e| e.to_string()),
                 Destination::Account(account) => {
-                    self.backends.get(account).cloned().ok_or_else(|| {
+                    self.backends.get(account).ok_or_else(|| {
                         match self.backends.unavailable().get(&account) {
                             Some(reason) => format!("account is unavailable: {reason}"),
                             None => "account has no opened backend".to_owned(),

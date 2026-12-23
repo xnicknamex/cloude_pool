@@ -53,5 +53,5 @@ pub use backend::{
 };
 pub use plugin::{
     AccountConfig, BackendPlugin, CheckedFields, Field, FieldError, FieldKind, FieldRole,
-    OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields,
+    OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields, check_settings,
 };

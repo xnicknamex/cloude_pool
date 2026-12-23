@@ -106,7 +106,8 @@ pub enum FieldKind {
 pub enum FieldRole {
     /// Determines the storage identity; immutable after creation.
     Location,
-    /// Mutable; takes effect when the account is next opened.
+    /// Mutable. A change opens the account again; operations that already
+    /// run finish on the instance they started with.
     Setting,
 }
 
@@ -268,14 +269,32 @@ pub fn check_fields(
     fields: &'static [Field],
     config: &AccountConfig,
 ) -> Result<CheckedFields, Vec<FieldError>> {
+    check_some(fields, config, |_| true)
+}
+
+/// [`check_fields`] for the `Setting` fields only, to change them on an
+/// existing account. What the plugin itself objects to shows when the
+/// account is opened with them.
+pub fn check_settings(
+    fields: &'static [Field],
+    config: &AccountConfig,
+) -> Result<Settings, Vec<FieldError>> {
+    check_some(fields, config, |f| f.role == FieldRole::Setting).map(CheckedFields::into_settings)
+}
+
+fn check_some(
+    fields: &'static [Field],
+    config: &AccountConfig,
+    wanted: impl Fn(&Field) -> bool,
+) -> Result<CheckedFields, Vec<FieldError>> {
     let mut errors = Vec::new();
     for (key, _) in config.iter() {
-        if !fields.iter().any(|f| f.key == key) {
+        if !fields.iter().any(|f| f.key == key && wanted(f)) {
             errors.push(FieldError::new(key, "unknown field"));
         }
     }
     let mut checked = CheckedFields::default();
-    for field in fields {
+    for field in fields.iter().filter(|f| wanted(f)) {
         let value = config.get(field.key).filter(|v| !v.is_empty());
         let Some(value) = value else {
             if field.required {
@@ -456,6 +475,18 @@ mod tests {
             settings.get_u64("fast"),
             Err(OpenError::InvalidConfiguration(_))
         ));
+    }
+
+    #[test]
+    fn settings_are_checked_without_the_location() {
+        let config = AccountConfig::new().with("size", "7").with("fast", "");
+        let settings = check_settings(&FIELDS, &config).unwrap();
+        assert_eq!(settings.iter().collect::<Vec<_>>(), [("size", "7")]);
+        let bad = config.with("path", root()).with("size", "0");
+        let errors = check_settings(&FIELDS, &bad).unwrap_err();
+        let mut keys: Vec<_> = errors.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["path", "size"]);
     }
 
     #[test]

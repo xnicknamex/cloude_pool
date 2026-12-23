@@ -537,11 +537,13 @@ async fn serve_store(
         .as_ref()
         .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
     let health = content.as_ref().and_then(|(dav, mirrors)| {
-        let health = Arc::clone(dav.pool().backends().health()?);
+        let health = dav.pool().backends().health()?;
         Some(health_daemon(
             health,
             dav.shared_pool(),
             Arc::clone(mirrors),
+            crate::hosts::Registry::new(store),
+            plugins.clone(),
         ))
     });
     let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
@@ -624,18 +626,32 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
     }
 }
 
+/// How often accounts that failed to open are tried again.
+const REOPEN_TICK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Probes accounts that are out when their delay has passed. When some are
 /// back, resumes the cleanup and the mirror jobs that waited for them.
-/// Never ends.
+/// Every [`REOPEN_TICK`] it also tries accounts that failed to open. Never
+/// ends.
 async fn health_daemon(
     health: Arc<crate::hosts::Health>,
     pool: Arc<crate::storage::pool::Pool>,
     mirrors: Arc<crate::mirrors::Mirrors>,
+    registry: crate::hosts::Registry,
+    plugins: PluginSet,
 ) {
+    let mut reopened_at = tokio::time::Instant::now();
     loop {
-        let report = health.probe_due().await;
-        if !report.recovered.is_empty() {
-            let ids: Vec<i64> = report.recovered.iter().map(|id| id.get()).collect();
+        let mut back = health.probe_due().await.recovered;
+        if reopened_at.elapsed() >= REOPEN_TICK {
+            reopened_at = tokio::time::Instant::now();
+            match pool.backends().reopen_failed(&registry, &plugins).await {
+                Ok(opened) => back.extend(opened),
+                Err(e) => say!(stdout, "accounts: {e}"),
+            }
+        }
+        if !back.is_empty() {
+            let ids: Vec<i64> = back.iter().map(|id| id.get()).collect();
             say!(stdout, "accounts available again: {ids:?}");
             if let Err(e) = pool.cleanup_abandoned().await {
                 say!(stdout, "cleanup: {e}");
@@ -712,7 +728,7 @@ async fn open_dav(
     )
     .await?;
     backends.monitor(&registry, health).await?;
-    for (&id, reason) in backends.unavailable() {
+    for (id, reason) in backends.unavailable() {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;
         say!(

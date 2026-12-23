@@ -67,3 +67,28 @@ and repairs it.
 **Answers.** A write that no host can take is refused as temporary (503 with
 `Retry-After` over WebDAV) if the accounts that are out would be enough, and
 as lack of space (507) otherwise.
+
+## 3. Accounts while the daemon runs (M6-2, `BackendSet` in `src/storage/pool/mod.rs`)
+
+This ends the restart-based activation of ADR 0012 section 12 (D5).
+
+- **One registry.** `BackendSet` is a handle; the pool, the backups, and the
+  admin pages share its slots. `get` returns the backend an account has now,
+  and an operation keeps it to its end. Replacing a slot concerns later
+  operations only, and never cancels or redirects a running one.
+- **New accounts** are opened as soon as they are added, and get data after
+  the owner's first check, as before.
+- **Settings** change on the account's page. The account is opened with them
+  first; only if that works are they stored and used. The location never
+  changes. Limits that placement plans with change at the next check.
+- **Accounts that failed to open** (a folder that was not mounted) are tried
+  again every 15 minutes and by "Check account".
+- **Health** belongs to the account and survives a replacement, but an
+  account that was out is probed at once. Reports of the replaced backend no
+  longer count: each slot has an instance number.
+- **Still a restart:** another set of compiled plugins, and `--plugins`.
+
+Opening an account must not disturb its earlier instance. Localdisk cleared
+every staging file when it opened; now it leaves those of running puts. Its
+usage counters are per instance, so puts that end on the old one are missing
+from the new one's estimate until the next open; reservations are not affected.

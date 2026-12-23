@@ -759,6 +759,8 @@ accepted as temporary until M6.
   a changed runtime allowlist. The UI shows "takes effect after restart".
   This matches today: `add-local-account` needs the daemon stopped.
 
+**Implemented in M6-2: ADR 0014 section 3.**
+
 **M6: a shared account-backend registry**, when reauthentication and
 reconnection need it:
 - One registry shared by `Pool`, `Backups`, health, and admin. Each slot

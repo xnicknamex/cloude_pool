@@ -614,7 +614,7 @@ impl Registry {
     }
 
     /// Adds an account of a plugin outside the core, with the plugin's
-    /// current layout. It is opened at the next start (ADR 0012 section 12).
+    /// current layout. [`BackendSet::activate`](crate::storage::pool::BackendSet::activate) opens it.
     /// Localdisk accounts have [`Self::add_localdisk_account`], which also
     /// protects their roots.
     pub async fn add_plugin_account(
@@ -686,6 +686,64 @@ impl Registry {
                 .execute(&mut *conn)
                 .await?;
                 account_by_id(conn, AccountId(id)).await
+            },
+        )
+        .await
+    }
+
+    /// Replaces the settings of account `id`. Its host, plugin, and storage
+    /// never change.
+    pub async fn update_settings(
+        &self,
+        id: AccountId,
+        settings: &Settings,
+    ) -> Result<(), RegistryError> {
+        let now = now_ms()?;
+        let text = settings_to_text(settings)?;
+        let limit = |key: &'static str| {
+            let value = settings.get_u64(key).map_err(|e| {
+                RegistryError::InvalidConfiguration(vec![FieldError::new(key, e.to_string())])
+            })?;
+            to_sql(value)
+        };
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                let account = account_by_id(conn, id).await?;
+                let changed = match account.backend {
+                    AccountBackend::LocalDisk(_) => {
+                        sqlx::query(
+                            "UPDATE accounts SET localdisk_quota_bytes = ?, \
+                             localdisk_max_objects = ?, localdisk_max_object_bytes = ? \
+                             WHERE id = ?",
+                        )
+                        .bind(limit("quota_bytes")?)
+                        .bind(limit("max_objects")?)
+                        .bind(limit("max_object_bytes")?)
+                        .bind(id.0)
+                        .execute(&mut *conn)
+                        .await?
+                    }
+                    AccountBackend::Plugin { .. } => {
+                        sqlx::query(
+                            "UPDATE account_settings SET settings = ?, updated_at_ms = ? \
+                             WHERE account_id = ?",
+                        )
+                        .bind(&text)
+                        .bind(now)
+                        .bind(id.0)
+                        .execute(&mut *conn)
+                        .await?
+                    }
+                };
+                match changed.rows_affected() {
+                    1 => Ok(()),
+                    _ => Err(RegistryError::Corrupt(format!(
+                        "account {} has no settings row",
+                        id.0
+                    ))),
+                }
             },
         )
         .await

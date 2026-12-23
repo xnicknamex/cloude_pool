@@ -25,7 +25,8 @@
 {% for a in accounts %}
 <tr><td>{{ a.label }}</td><td{% if a.plugin_problem %} class="warn"{% endif %}>{{ a.plugin }}</td><td>{{ a.storage }}</td><td>{{ a.provider_account }}</td><td class="num">{{ a.layout }}</td><td>{{ a.lifecycle }}</td><td{% if !a.available %} class="warn"{% endif %}>{{ a.availability }}</td><td>{{ a.capacity }}</td>
 <td>{% if let Some(enabled) = a.enabled %}{% if enabled %}{% call m::button(format!("/admin/accounts/{}/disable", a.id), "Disable", csrf, "secondary") %}{% endcall %}{% else %}{% call m::button(format!("/admin/accounts/{}/enable", a.id), "Enable", csrf, "secondary") %}{% endcall %}{% endif %}{% endif %}
-{% if a.can_check %}{% call m::button(format!("/admin/accounts/{}/check", a.id), "Check account", csrf, "secondary") %}{% endcall %}{% endif %}</td></tr>
+{% if a.can_check %}{% call m::button(format!("/admin/accounts/{}/check", a.id), "Check account", csrf, "secondary") %}{% endcall %}{% endif %}
+{% if let Some(href) = a.settings_href %}<a href="{{ href }}">Settings</a>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>
@@ -35,6 +36,6 @@
 {% if add.is_empty() %}<p class="note">No plugin is enabled in this run.</p>{% else %}
 <ul>{% for p in add %}<li><a href="{{ p.href }}">{{ p.name }}</a></li>{% endfor %}</ul>
 {% endif %}
-<p class="note">A new account takes effect after restart.</p>
+<p class="note">A new account is opened at once. It gets data after its first check. Plugins themselves are added or enabled only with a restart.</p>
 </section>
 {% endblock %}

@@ -36,8 +36,8 @@ mod write;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -45,8 +45,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::clock::{SystemWallClock, WallClock};
 use crate::hosts::{
-    AccountBackend, AccountId, Backend, BackendError, Health, HostId, Lifecycle, PluginConfig,
-    Registry, RegistryError,
+    Account, AccountBackend, AccountId, Backend, BackendError, Health, HostId, Lifecycle,
+    PluginConfig, Registry, RegistryError,
 };
 use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
@@ -56,7 +56,7 @@ use crate::namespace::{
     self, Actor, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node,
     VersionState,
 };
-use crate::plugins::{OpenError, OpenRequest, PluginSet};
+use crate::plugins::{OpenError, OpenRequest, PluginSet, Settings};
 use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
 use crate::storage::placement::{
     Blocked, HostPlan, HostRoom, PlacementError, PlacementPolicy, host_room,
@@ -122,11 +122,16 @@ pub enum AccountUnavailable {
     OpenFailed(String),
 }
 
-/// Opens one account. The outer error is a metadata problem, the inner one
-/// the reason this account is unavailable.
+/// Longest a plugin may take to open one account.
+const OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Opens one account, with `settings` instead of its stored ones if given.
+/// The outer error is a metadata problem, the inner one the reason this
+/// account is unavailable.
 async fn open_account(
     account: &AccountBackend,
     plugins: &PluginSet,
+    settings: Option<&Settings>,
 ) -> Result<Result<Arc<dyn Backend>, AccountUnavailable>, RegistryError> {
     let id = account.plugin_id();
     let Some(plugin) = plugins.get(id) else {
@@ -144,18 +149,37 @@ async fn open_account(
             ))));
         }
     };
-    let request = OpenRequest::new(&config.storage_identity, config.layout, &config.settings);
-    Ok(plugin.open(request).await.map_err(|e| match e {
+    let request = OpenRequest::new(
+        &config.storage_identity,
+        config.layout,
+        settings.unwrap_or(&config.settings),
+    );
+    let opened = match tokio::time::timeout(OPEN_DEADLINE, plugin.open(request)).await {
+        Ok(opened) => opened,
+        Err(_) => {
+            return Ok(Err(AccountUnavailable::OpenFailed(
+                "it did not open in time".into(),
+            )));
+        }
+    };
+    Ok(opened.map_err(|e| match e {
         OpenError::LayoutUnsupported(layout) => AccountUnavailable::LayoutUnsupported(layout),
         other => AccountUnavailable::OpenFailed(other.to_string()),
     }))
 }
 
-/// The opened backend of each account the pool may use. An account without
-/// one is unavailable: never planned, never read, its objects neither
-/// deleted nor counted as absent.
-#[derive(Clone, Default)]
-pub struct BackendSet {
+/// Why an account's settings were not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum ReconfigureError {
+    /// The account does not open with them; the old ones stay in use.
+    #[error("the account does not open with these settings: {0}")]
+    Refused(AccountUnavailable),
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+}
+
+#[derive(Default)]
+struct Slots {
     backends: HashMap<AccountId, Arc<dyn Backend>>,
     unavailable: BTreeMap<AccountId, AccountUnavailable>,
     /// Accounts whose plugin needs a confirmed provider account.
@@ -163,13 +187,31 @@ pub struct BackendSet {
     health: Option<Arc<Health>>,
 }
 
+/// The opened backend of each account the pool may use, shared by the pool,
+/// the backups, and the admin pages: clones are handles to one registry. An
+/// account without a backend is unavailable: never planned, never read, its
+/// objects neither deleted nor counted as absent.
+///
+/// Accounts can be opened, replaced, and closed while the daemon runs
+/// ([`Self::activate`], [`Self::reconfigure`]). An operation keeps the
+/// backend [`Self::get`] gave it to its end; a change only concerns later
+/// ones. The lock guards plain maps and is never held across an await.
+#[derive(Clone, Default)]
+pub struct BackendSet {
+    slots: Arc<RwLock<Slots>>,
+    /// Held while one account is opened and installed, so that two changes
+    /// cannot install an older backend over a newer one.
+    changing: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl std::fmt::Debug for BackendSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut ids: Vec<_> = self.backends.keys().copied().collect();
+        let slots = self.read();
+        let mut ids: Vec<_> = slots.backends.keys().copied().collect();
         ids.sort();
         f.debug_struct("BackendSet")
             .field("accounts", &ids)
-            .field("unavailable", &self.unavailable)
+            .field("unavailable", &slots.unavailable)
             .finish()
     }
 }
@@ -179,16 +221,31 @@ impl BackendSet {
         Self::default()
     }
 
+    fn read(&self) -> RwLockReadGuard<'_, Slots> {
+        // A panic elsewhere cannot leave these plain maps inconsistent.
+        self.slots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Slots> {
+        self.slots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn insert(&mut self, account: AccountId, backend: Arc<dyn Backend>) {
-        self.unavailable.remove(&account);
-        self.backends.insert(account, backend);
+        let mut slots = self.write();
+        slots.unavailable.remove(&account);
+        slots.backends.insert(account, backend);
     }
 
-    pub fn get(&self, account: AccountId) -> Option<&Arc<dyn Backend>> {
-        self.backends.get(&account)
+    /// The backend `account` has now.
+    pub fn get(&self, account: AccountId) -> Option<Arc<dyn Backend>> {
+        self.read().backends.get(&account).cloned()
     }
 
-    /// Observes the health of every opened account from now on: each
+    /// Observes the health of every account opened now or later: each
     /// operation gets a deadline, and an account that is out is not asked
     /// again before its next probe (ADR 0014 section 2).
     pub async fn monitor(
@@ -196,44 +253,61 @@ impl BackendSet {
         registry: &Registry,
         health: Arc<Health>,
     ) -> Result<(), RegistryError> {
-        for (&id, backend) in &mut self.backends {
+        let opened: Vec<_> = self
+            .read()
+            .backends
+            .iter()
+            .map(|(&id, backend)| (id, Arc::clone(backend)))
+            .collect();
+        for (id, backend) in opened {
             let host = registry.account(id).await?.host_id;
-            *backend = health.guard(id, host, Arc::clone(backend));
+            let guarded = health.guard(id, host, backend);
+            self.write().backends.insert(id, guarded);
         }
-        self.health = Some(health);
+        self.write().health = Some(health);
         Ok(())
     }
 
-    pub fn health(&self) -> Option<&Arc<Health>> {
-        self.health.as_ref()
+    pub fn health(&self) -> Option<Arc<Health>> {
+        self.read().health.clone()
     }
 
     /// Whether objects on `account` can be read now, as far as is known.
     pub fn readable(&self, account: AccountId) -> bool {
-        self.backends.contains_key(&account)
-            && self.health.as_ref().is_none_or(|h| h.readable(account))
+        let slots = self.read();
+        slots.backends.contains_key(&account)
+            && slots.health.as_ref().is_none_or(|h| h.readable(account))
     }
 
     /// Whether `account` can take new objects now, as far as is known.
     pub fn writable(&self, account: AccountId) -> bool {
-        self.backends.contains_key(&account)
-            && self.health.as_ref().is_none_or(|h| h.writable(account))
+        let slots = self.read();
+        slots.backends.contains_key(&account)
+            && slots.health.as_ref().is_none_or(|h| h.writable(account))
     }
 
     /// Whether `account` is opened but known to be out for now.
     pub(crate) fn is_out(&self, account: AccountId) -> bool {
-        self.backends.contains_key(&account) && !self.readable(account)
+        self.get(account).is_some() && !self.readable(account)
     }
 
     /// Records why an account has no backend.
     pub fn insert_unavailable(&mut self, account: AccountId, reason: AccountUnavailable) {
-        self.backends.remove(&account);
-        self.unavailable.insert(account, reason);
+        self.close(account, reason);
+    }
+
+    fn close(&self, account: AccountId, reason: AccountUnavailable) {
+        let mut slots = self.write();
+        slots.backends.remove(&account);
+        slots.unavailable.insert(account, reason);
+        if let Some(health) = &slots.health {
+            health.forget(account);
+        }
     }
 
     /// The accounts that could not be opened, in id order.
-    pub fn unavailable(&self) -> &BTreeMap<AccountId, AccountUnavailable> {
-        &self.unavailable
+    pub fn unavailable(&self) -> BTreeMap<AccountId, AccountUnavailable> {
+        self.read().unavailable.clone()
     }
 
     /// The accounts that get no new data until their provider account is
@@ -243,7 +317,7 @@ impl BackendSet {
         &self,
         conn: &mut SqliteConnection,
     ) -> Result<BTreeSet<AccountId>, sqlx::Error> {
-        if self.needs_provider_account.is_empty() {
+        if self.read().needs_provider_account.is_empty() {
             return Ok(BTreeSet::new());
         }
         let ids: Vec<i64> = sqlx::query_scalar(
@@ -251,10 +325,11 @@ impl BackendSet {
         )
         .fetch_all(conn)
         .await?;
+        let slots = self.read();
         Ok(ids
             .into_iter()
             .map(AccountId::new)
-            .filter(|id| self.needs_provider_account.contains(id))
+            .filter(|id| slots.needs_provider_account.contains(id))
             .collect())
     }
 
@@ -263,25 +338,105 @@ impl BackendSet {
     /// opened is recorded with its reason and changes nothing stored; only a
     /// metadata error fails the set.
     pub async fn open(registry: &Registry, plugins: &PluginSet) -> Result<Self, RegistryError> {
-        let mut set = Self::new();
+        let set = Self::new();
         for host in registry.hosts().await? {
             for account in registry.accounts(host.id).await? {
-                if account.lifecycle == Lifecycle::Removed {
-                    continue;
-                }
-                match open_account(&account.backend, plugins).await? {
-                    Ok(backend) => {
-                        set.insert(account.id, backend);
-                        let plugin = plugins.get(account.backend.plugin_id());
-                        if plugin.is_some_and(|p| p.info().provider_account) {
-                            set.needs_provider_account.insert(account.id);
-                        }
-                    }
-                    Err(reason) => set.insert_unavailable(account.id, reason),
+                if account.lifecycle != Lifecycle::Removed {
+                    let opened = open_account(&account.backend, plugins, None).await?;
+                    set.install(&account, plugins, opened);
                 }
             }
         }
         Ok(set)
+    }
+
+    /// Makes `opened` what operations on `account` use from now on.
+    fn install(
+        &self,
+        account: &Account,
+        plugins: &PluginSet,
+        opened: Result<Arc<dyn Backend>, AccountUnavailable>,
+    ) {
+        let backend = match opened {
+            Ok(backend) => backend,
+            Err(reason) => return self.close(account.id, reason),
+        };
+        let mut slots = self.write();
+        let backend = match &slots.health {
+            Some(health) => health.guard(account.id, account.host_id, backend),
+            None => backend,
+        };
+        // Before the backend: a write must not see it as confirmed.
+        let plugin = plugins.get(account.backend.plugin_id());
+        if plugin.is_some_and(|p| p.info().provider_account) {
+            slots.needs_provider_account.insert(account.id);
+        }
+        slots.unavailable.remove(&account.id);
+        slots.backends.insert(account.id, backend);
+    }
+
+    /// Opens account `id` with its stored configuration while the daemon
+    /// runs: a new account, or one that did not open before. An account
+    /// already opened stays as it is.
+    pub async fn activate(
+        &self,
+        registry: &Registry,
+        plugins: &PluginSet,
+        id: AccountId,
+    ) -> Result<Result<(), AccountUnavailable>, RegistryError> {
+        let _changing = self.changing.lock().await;
+        if self.get(id).is_some() {
+            return Ok(Ok(()));
+        }
+        let account = registry.account(id).await?;
+        if account.lifecycle == Lifecycle::Removed {
+            return Err(RegistryError::InvalidTransition {
+                id,
+                from: account.lifecycle,
+            });
+        }
+        let opened = open_account(&account.backend, plugins, None).await?;
+        let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.install(&account, plugins, opened);
+        Ok(result)
+    }
+
+    /// Changes the settings of account `id`: opens it with them first, and
+    /// only if that works stores them and uses the new backend.
+    pub async fn reconfigure(
+        &self,
+        registry: &Registry,
+        plugins: &PluginSet,
+        id: AccountId,
+        settings: &Settings,
+    ) -> Result<(), ReconfigureError> {
+        let _changing = self.changing.lock().await;
+        let account = registry.account(id).await?;
+        let opened = open_account(&account.backend, plugins, Some(settings))
+            .await?
+            .map_err(ReconfigureError::Refused)?;
+        registry.update_settings(id, settings).await?;
+        self.install(&account, plugins, Ok(opened));
+        Ok(())
+    }
+
+    /// Tries again to open the accounts that failed to open, for example
+    /// because their folder was not mounted. Returns those that did.
+    /// A missing or disabled plugin is not retried: it needs a restart.
+    pub async fn reopen_failed(
+        &self,
+        registry: &Registry,
+        plugins: &PluginSet,
+    ) -> Result<Vec<AccountId>, RegistryError> {
+        let mut opened = Vec::new();
+        for (id, reason) in self.unavailable() {
+            if matches!(reason, AccountUnavailable::OpenFailed(_))
+                && self.activate(registry, plugins, id).await?.is_ok()
+            {
+                opened.push(id);
+            }
+        }
+        Ok(opened)
     }
 
     /// [`Self::open`] with the built-in plugins only.

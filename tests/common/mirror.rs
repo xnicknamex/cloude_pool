@@ -165,7 +165,7 @@ impl World {
         self.mirrors.as_ref().unwrap()
     }
 
-    pub fn health(&self) -> &Arc<Health> {
+    pub fn health(&self) -> Arc<Health> {
         self.pool().backends().health().unwrap()
     }
 
