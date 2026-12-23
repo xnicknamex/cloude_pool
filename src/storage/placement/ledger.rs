@@ -399,6 +399,14 @@ impl CapacityLedger {
         }
     }
 
+    /// For a caller that only records.
+    pub(crate) fn from_writer(writer: &SqlitePool) -> Self {
+        Self {
+            writer: writer.clone(),
+            reader: writer.clone(),
+        }
+    }
+
     /// Stores an account's latest quota and capabilities, replacing the
     /// previous observation.
     pub async fn record(

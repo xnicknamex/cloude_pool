@@ -21,7 +21,10 @@ use super::guard::OwnerSession;
 use super::html::render;
 use super::{AppState, internal_error};
 use crate::clock::utc_text;
-use crate::hosts::{Account, AccountId, HostId, Lifecycle, PluginConfig, Registry, RegistryError};
+use crate::hosts::{
+    Account, AccountHealth, AccountId, AuthState, HostId, Lifecycle, PluginConfig, Reachability,
+    Registry, RegistryError,
+};
 use crate::metadata::MetadataStore;
 use crate::namespace::NamespacePath;
 use crate::plugins::PluginSet;
@@ -274,6 +277,11 @@ fn availability(account: &Account, run: Option<&BackendSet>, unconfirmed: bool) 
         );
     };
     if run.get(account.id).is_some() {
+        if let Some(h) = run.health().and_then(|h| h.status(account.id))
+            && !h.writable()
+        {
+            return (health_text(&h), false);
+        }
         if unconfirmed {
             return (
                 "opened; no data until its provider account is confirmed by a check".to_owned(),
@@ -286,6 +294,31 @@ fn availability(account: &Account, run: Option<&BackendSet>, unconfirmed: bool) 
         Some(reason) => (format!("unavailable: {reason}"), false),
         None => ("takes effect after restart".to_owned(), false),
     }
+}
+
+/// Why an opened account is not fully usable.
+fn health_text(h: &AccountHealth) -> String {
+    let mut parts = Vec::new();
+    match h.auth {
+        AuthState::Valid => {}
+        AuthState::Expired => parts.push("login required".to_owned()),
+        AuthState::Blocked => parts.push("blocked by the provider; check it there".to_owned()),
+    }
+    match h.reach {
+        Reachability::Healthy | Reachability::Suspect => {}
+        Reachability::RateLimited => parts.push("rate limited".to_owned()),
+        Reachability::Unavailable => parts.push("does not answer".to_owned()),
+    }
+    if let Some(since) = h.out_since_ms {
+        parts.push(format!("since {}", utc_text(since)));
+    }
+    if let Some(next) = h.next_probe_at_ms {
+        parts.push(format!("next try {}", utc_text(next)));
+    }
+    if h.full {
+        parts.push("full: no new data".to_owned());
+    }
+    parts.join("; ")
 }
 
 fn account_row(
@@ -656,6 +689,17 @@ pub(super) async fn check(State(state): State<AppState>, Path(id): Path<i64>) ->
              start are opened at the next restart.",
         );
     };
+    // Asks the account even while its next probe is still to come.
+    let health = state
+        .dav
+        .as_ref()
+        .and_then(|dav| dav.pool().backends().health());
+    if let Some(health) = health
+        && let Some(Err(e)) = health.check(account.id).await
+    {
+        let text = format!("The account did not answer: {e}.");
+        return message(StatusCode::BAD_GATEWAY, "Check failed", &text);
+    }
     let quota = match backend.quota().await {
         Ok(quota) => quota,
         Err(e) => {

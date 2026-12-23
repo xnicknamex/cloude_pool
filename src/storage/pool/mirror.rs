@@ -456,7 +456,7 @@ impl Pool {
         .await
     }
 
-    /// The accounts of `host` that get no new data in this run.
+    /// The accounts of `host` that get no new data now.
     pub(crate) async fn unavailable_on(
         &self,
         conn: &mut SqliteConnection,
@@ -472,7 +472,7 @@ impl Pool {
             accounts
                 .into_iter()
                 .map(AccountId::new)
-                .filter(|&id| self.backends.get(id).is_none()),
+                .filter(|&id| !self.backends.writable(id)),
         );
         Ok(unavailable)
     }

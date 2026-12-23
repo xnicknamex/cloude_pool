@@ -172,8 +172,7 @@ impl Pool {
         for (h, account, n) in accounts {
             if self
                 .backends
-                .get(crate::hosts::AccountId::new(account))
-                .is_some()
+                .readable(crate::hosts::AccountId::new(account))
             {
                 *stored.entry(HostId::new(h)).or_default() += rows::to_u64(n, "count")?;
             }

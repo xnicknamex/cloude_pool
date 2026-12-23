@@ -21,7 +21,7 @@ use crate::storage::format::{
     EncodedShard, FRAME_PLAINTEXT_LEN, Profile, ShardIndex, TRAILER_LEN, VersionIdentity,
     VersionKeys, VersionSalt, encode_stripe, verify_shard_object,
 };
-use crate::storage::placement::{Blocked, Purpose, ReserveRequest, reserve_in};
+use crate::storage::placement::{Blocked, HostPlan, Purpose, ReserveRequest, reserve_in};
 
 /// Plaintext chunks buffered between the body reader and the encoder.
 const FEED_DEPTH: usize = 2;
@@ -203,19 +203,9 @@ impl Pool {
                     fps,
                 )?;
                 rows::insert_content(conn, version, &identity).await?;
-                let mut unavailable: HashSet<AccountId> =
-                    self.backends.unconfirmed(conn).await?.into_iter().collect();
+                let mut unavailable = HashSet::new();
                 for &host in hosts {
-                    let accounts: Vec<i64> =
-                        sqlx::query_scalar("SELECT id FROM accounts WHERE host_id = ?")
-                            .bind(host.get())
-                            .fetch_all(&mut *conn)
-                            .await?;
-                    for id in accounts.into_iter().map(AccountId::new) {
-                        if self.backends.get(id).is_none() {
-                            unavailable.insert(id);
-                        }
-                    }
+                    unavailable.extend(self.unavailable_on(conn, host).await?);
                 }
                 let request = ReserveRequest {
                     version,
@@ -227,6 +217,11 @@ impl Pool {
                 };
                 let plans = reserve_in(conn, request, now).await?;
                 if plans.iter().all(|plan| plan.outcome.is_err()) {
+                    for plan in &plans {
+                        if self.only_out(conn, plan).await? {
+                            return Err(PoolError::HostsOut { plans });
+                        }
+                    }
                     return Err(PoolError::NoHostPlaced { plans });
                 }
                 let mut placements = Vec::new();
@@ -258,6 +253,32 @@ impl Pool {
             },
         )
         .await
+    }
+
+    /// Whether the plan failed only because accounts of its host are out.
+    async fn only_out(
+        &self,
+        conn: &mut SqliteConnection,
+        plan: &HostPlan,
+    ) -> Result<bool, PoolError> {
+        let (needed, usable) = match &plan.outcome {
+            Ok(_) => return Ok(false),
+            Err(Blocked::TooFewEligibleAccounts { needed, eligible }) => (*needed, *eligible),
+            Err(Blocked::InsufficientCapacity {
+                needed, fitting, ..
+            }) => (*needed, *fitting),
+        };
+        let active: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE host_id = ? AND lifecycle = 'active'",
+        )
+        .bind(plan.host.get())
+        .fetch_all(&mut *conn)
+        .await?;
+        let out = active
+            .into_iter()
+            .filter(|&id| self.backends.is_out(AccountId::new(id)))
+            .count();
+        Ok(out > 0 && usable + out >= usize::from(needed))
     }
 
     /// Encodes and uploads every stripe. A host stops receiving shards after
@@ -496,7 +517,12 @@ impl Pool {
                 // cannot find never appears, so the attempt stored nothing
                 // and another is safe. Listing consistency (G5) says nothing
                 // about this.
-                Err(BackendError::NotFound) if backend.capabilities().settled_put_absence => {
+                // A put that was cut off is no such outcome: it may still
+                // be running.
+                Err(BackendError::NotFound)
+                    if backend.capabilities().settled_put_absence
+                        && !matches!(cause, BackendError::TimedOut) =>
+                {
                     last_cause = Some(cause);
                 }
                 _ => return Ok(Outcome::Unknown(Some(cause))),

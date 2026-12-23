@@ -32,7 +32,7 @@
 //! | | Meaning | Required? |
 //! |---|---|---|
 //! | G1 | `NotFound` from `head`, `get`, or `delete` states that the account is reachable, authenticated, and correctly scoped, and the object is absent now. Missing containers, permissions, expired auth, and transport errors are never `NotFound`. | Always |
-//! | G2 | A `put` error other than `UnknownOutcome` means nothing was published and nothing will be ([`BackendError::put_needs_reconciliation`]). | Always |
+//! | G2 | A `put` error other than `UnknownOutcome` (or the core's own `TimedOut`) means nothing was published and nothing will be ([`BackendError::put_needs_reconciliation`]). | Always |
 //! | G3 | After `put` returns `Ok`, `head` and `get` find the object. | [`Capabilities::read_after_write`] |
 //! | G4 | After a put returned `UnknownOutcome` (not a dropped future), a following `NotFound` from `head` proves the attempt published nothing and never will. | [`Capabilities::settled_put_absence`] |
 //! | G5 | A listing reflects every completed put and delete at once. | [`Capabilities::consistent_listing`] |

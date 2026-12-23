@@ -1109,7 +1109,10 @@ async fn a_checkpoint_from_before_migration_0008_restores_and_serves() {
 
     // A restore revokes every credential, so the mount needs a new one.
     let (store, _) = common::open_at(state.path()).await;
-    assert_eq!(store.schema_version().await.unwrap(), 12);
+    assert_eq!(
+        store.schema_version().await.unwrap(),
+        common::schema::LATEST
+    );
     let device = Auth::new(&store, clock(), AuthPolicy::default())
         .unwrap()
         .create_device("mount", Capability::ReadOnly, None)

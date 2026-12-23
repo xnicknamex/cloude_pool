@@ -17,7 +17,8 @@ use cloude_pool::state::StateLock;
 use cloude_pool::storage::placement::CapacityLedger;
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolOptions};
 use common::schema::{
-    SCRIPT_0008, Schema, downgrade_to_0007, recorded_version, rows, run, schema, schema_0007,
+    LATEST, SCRIPT_0008, Schema, downgrade_to_0007, recorded_version, rows, run, schema,
+    schema_0007,
 };
 use common::{TestPool, data, metadata_path, p, raw_pool};
 
@@ -232,7 +233,7 @@ async fn a_populated_database_keeps_everything_but_the_backend_check() {
     w.open().await.unwrap().close().await;
     w.without_later().await;
     let after = w.dump().await;
-    assert_eq!((before.version, after.version), (7, 12));
+    assert_eq!((before.version, after.version), (7, LATEST));
     assert_eq!(after.rows, before.rows, "rows or AUTOINCREMENT marks");
     assert_only_planned_changes(&before.schema, &after.schema);
 
@@ -464,10 +465,10 @@ async fn an_applied_but_unrecorded_migration_runs_again() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("schema version: 12"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("schema version: {LATEST}")));
     w.without_later().await;
     let after = w.dump().await;
-    assert_eq!(after.version, 12);
+    assert_eq!(after.version, LATEST);
     assert_eq!(after.schema, applied.schema);
     assert_eq!(after.rows, before.rows);
 }
@@ -491,7 +492,7 @@ async fn a_failure_inside_the_script_changes_nothing() {
         assert_eq!(w.dump().await, before, "failed before {at}");
     }
     w.open().await.unwrap().close().await;
-    assert_eq!(w.dump().await.version, 12);
+    assert_eq!(w.dump().await.version, LATEST);
 }
 
 /// Opening fails on a broken reference, leaves the database as it was, and
@@ -520,5 +521,5 @@ async fn an_orphan_reference_stops_the_migration() {
         .unwrap();
     raw.close().await;
     w.open().await.unwrap().close().await;
-    assert_eq!(w.dump().await.version, 12);
+    assert_eq!(w.dump().await.version, LATEST);
 }

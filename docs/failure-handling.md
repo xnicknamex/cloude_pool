@@ -1,7 +1,7 @@
 # Unavailable accounts, hosts, and recovery
 
-Status: planned state model and test matrix. Implement with local fault injection
-in M6 and exercise end-to-end in M7; only then validate real provider mappings.
+Status: state model and test matrix, implemented slice by slice in M6 ([ADR 0014](decisions/0014-outages-repair-and-reclamation.md)
+says what exists). Implement with local fault injection in M6 and exercise end-to-end in M7; only then validate real provider mappings.
 A failure report is evidence about availability, not permission to delete data.
 
 ## Contents

@@ -6,6 +6,9 @@ use std::path::Path;
 
 use sqlx::{AssertSqlSafe, SqlitePool};
 
+/// The newest migration.
+pub const LATEST: i64 = 13;
+
 pub const SCRIPT_0008: &str = include_str!("../../migrations/0008_plugin_accounts.sql");
 
 /// (type, name, SQL) of every schema object with SQL text.
@@ -54,7 +57,7 @@ pub async fn schema_0007() -> Schema {
 /// Takes a database that holds only localdisk accounts back to version 7, so
 /// tests can fill it through the library first. Checks that the result is
 /// what 0001-0007 produce. A later migration must be undone here too:
-/// 0009 to 0012 (see [`undo_after_0008`]).
+/// 0009 to 0013 (see [`undo_after_0008`]).
 pub async fn downgrade_to_0007(path: &Path) {
     let before = schema_0007().await;
     let mut accounts = String::new();
@@ -92,7 +95,7 @@ pub async fn downgrade_to_0007(path: &Path) {
     pool.close().await;
 }
 
-/// Takes migrations 0009 to 0012 back out of the schema, keeping their
+/// Takes migrations 0009 to 0013 back out of the schema, keeping their
 /// records. `shard_objects` gets its 0004 form back; its rows must not use
 /// mirror attempts.
 pub async fn undo_after_0008(pool: &SqlitePool) {
@@ -114,7 +117,7 @@ pub async fn undo_after_0008(pool: &SqlitePool) {
         pool,
         &format!(
             "PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; \
-             DROP TABLE mirror_jobs; \
+             DROP TABLE account_health; DROP TABLE mirror_jobs; \
              CREATE TEMP TABLE kept_shards AS SELECT version_id, host_id, stripe, \
              shard_index, account_id, object_name, object_len, state, mac FROM shard_objects; \
              DROP TABLE shard_objects; DROP TRIGGER capacity_reservations_require_staged; \

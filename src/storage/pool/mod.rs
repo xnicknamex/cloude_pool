@@ -45,8 +45,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::clock::{SystemWallClock, WallClock};
 use crate::hosts::{
-    AccountBackend, AccountId, Backend, BackendError, HostId, Lifecycle, PluginConfig, Registry,
-    RegistryError,
+    AccountBackend, AccountId, Backend, BackendError, Health, HostId, Lifecycle, PluginConfig,
+    Registry, RegistryError,
 };
 use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
@@ -160,6 +160,7 @@ pub struct BackendSet {
     unavailable: BTreeMap<AccountId, AccountUnavailable>,
     /// Accounts whose plugin needs a confirmed provider account.
     needs_provider_account: HashSet<AccountId>,
+    health: Option<Arc<Health>>,
 }
 
 impl std::fmt::Debug for BackendSet {
@@ -185,6 +186,43 @@ impl BackendSet {
 
     pub fn get(&self, account: AccountId) -> Option<&Arc<dyn Backend>> {
         self.backends.get(&account)
+    }
+
+    /// Observes the health of every opened account from now on: each
+    /// operation gets a deadline, and an account that is out is not asked
+    /// again before its next probe (ADR 0014 section 2).
+    pub async fn monitor(
+        &mut self,
+        registry: &Registry,
+        health: Arc<Health>,
+    ) -> Result<(), RegistryError> {
+        for (&id, backend) in &mut self.backends {
+            let host = registry.account(id).await?.host_id;
+            *backend = health.guard(id, host, Arc::clone(backend));
+        }
+        self.health = Some(health);
+        Ok(())
+    }
+
+    pub fn health(&self) -> Option<&Arc<Health>> {
+        self.health.as_ref()
+    }
+
+    /// Whether objects on `account` can be read now, as far as is known.
+    pub fn readable(&self, account: AccountId) -> bool {
+        self.backends.contains_key(&account)
+            && self.health.as_ref().is_none_or(|h| h.readable(account))
+    }
+
+    /// Whether `account` can take new objects now, as far as is known.
+    pub fn writable(&self, account: AccountId) -> bool {
+        self.backends.contains_key(&account)
+            && self.health.as_ref().is_none_or(|h| h.writable(account))
+    }
+
+    /// Whether `account` is opened but known to be out for now.
+    pub(crate) fn is_out(&self, account: AccountId) -> bool {
+        self.backends.contains_key(&account) && !self.readable(account)
     }
 
     /// Records why an account has no backend.
@@ -350,7 +388,7 @@ pub struct AccountShards {
     pub stored_bytes: u64,
     /// Bit `i` set: index `i` is stored on this account in some stripe.
     pub indexes: u8,
-    /// Whether the account has an opened backend in this run.
+    /// Whether the account is opened in this run and not known to be out.
     pub available: bool,
 }
 
@@ -400,6 +438,10 @@ pub enum PoolError {
     Format(#[from] FormatError),
     #[error("no requested host can hold this version")]
     NoHostPlaced { plans: Vec<HostPlan> },
+    /// Like [`Self::NoHostPlaced`], but accounts that are only out for now
+    /// would be enough.
+    #[error("no requested host can be used now: too many of its accounts are out")]
+    HostsOut { plans: Vec<HostPlan> },
     #[error("no host holds every shard of version {version:?}")]
     NoCompleteHost {
         version: FileVersionId,
@@ -705,7 +747,7 @@ impl Pool {
     // make this constant if large files make detail pages slow.
     pub async fn placement(&self, version: FileVersionId) -> Result<Option<Placement>, PoolError> {
         let pool_id = self.pool_id;
-        let available = |account: AccountId| self.backends.get(account).is_some();
+        let available = |account: AccountId| self.backends.readable(account);
         in_transaction(
             &self.reader,
             BEGIN_READ,

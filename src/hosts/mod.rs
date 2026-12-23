@@ -4,6 +4,7 @@
 //! are external plugins, and none is used before M8.
 
 mod faulty;
+mod health;
 mod localdisk;
 mod registry;
 
@@ -13,6 +14,7 @@ pub use cloude_pool_backend::{
     Usage, check_list_limit, check_range,
 };
 pub use faulty::{Condition, Faults, FaultyBackend};
+pub use health::{AccountHealth, AuthState, Health, HealthOptions, ProbeReport, Reachability};
 pub use localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 pub use registry::{
     Account, AccountBackend, AccountId, Host, HostId, Lifecycle, MAX_LABEL_CHARS, PluginConfig,

@@ -1,5 +1,39 @@
 # Verification record
 
+## M6-1: account health, deadlines, and backoff (issue #33, 2026-12-23)
+
+**Scope.** ADR 0014 section 2: every opened backend is wrapped once
+(`src/hosts/health.rs`), migration 0013, `BackendError::TimedOut` in the SDK.
+No new dependency; `Cargo.lock` unchanged.
+
+**Environment:** the WSL2 machine (Ubuntu 24.04, rustc 1.100.1). Linux only.
+
+**Gate (issue #33), `tests/health.rs` (11):**
+- *A hanging backend times out; a timed-out put is reconciled, never assumed
+  absent:* `a_hanging_operation_times_out_and_its_account_goes_out`,
+  `a_timed_out_put_that_was_stored_is_reconciled`,
+  `a_timed_out_put_is_never_taken_for_absent`.
+- *No retry storm:* `a_whole_host_outage_causes_few_requests_and_no_repair`
+  (an hour's outage of a five-account host: 5 to 25 requests, no job),
+  `retry_after_is_respected_and_backoff_grows`,
+  `failures_of_one_burst_count_once`,
+  `the_first_answer_brings_the_whole_host_back`.
+- *Full and logged out are kept apart:*
+  `full_and_logged_out_are_independent_and_survive_a_restart`.
+- *A missing plugin is no observation:*
+  `an_account_that_is_not_opened_is_not_observed`.
+
+**Found on the way:** with placement leaving out accounts that are out, a write
+during an outage was answered 507 instead of 503. Fixed (`PoolError::HostsOut`)
+and tested.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 487 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants (each alone in a copy): 17 applied, 17
+killed; two survived at first and got tests.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts.
+
 ## M5-4: policy editor, previews, job pages (issue #25, 2026-12-22)
 
 **Scope.** The pages over M5-1 to M5-3 (ADR 0013 section 5): own choice per

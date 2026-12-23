@@ -536,6 +536,14 @@ async fn serve_store(
     let mirror = content
         .as_ref()
         .map(|(_, mirrors)| mirror_daemon(Arc::clone(mirrors), clock.clone()));
+    let health = content.as_ref().and_then(|(dav, mirrors)| {
+        let health = Arc::clone(dav.pool().backends().health()?);
+        Some(health_daemon(
+            health,
+            dav.shared_pool(),
+            Arc::clone(mirrors),
+        ))
+    });
     let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
     let app = crate::http::router(auth, clock, limiter, accounts, content, backups);
     let server = crate::http::server::serve(
@@ -566,6 +574,12 @@ async fn serve_store(
             async {
                 match mirror {
                     Some(mirror) => mirror.await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                match health {
+                    Some(health) => health.await,
                     None => std::future::pending().await,
                 }
             },
@@ -607,6 +621,28 @@ async fn backup_daemon(backups: crate::backup::BackupHandle, clock: Arc<SystemWa
             Ok(None) => {}
             Err(e) => say!(stdout, "backup: {e}"),
         }
+    }
+}
+
+/// Probes accounts that are out when their delay has passed. When some are
+/// back, resumes the cleanup and the mirror jobs that waited for them.
+/// Never ends.
+async fn health_daemon(
+    health: Arc<crate::hosts::Health>,
+    pool: Arc<crate::storage::pool::Pool>,
+    mirrors: Arc<crate::mirrors::Mirrors>,
+) {
+    loop {
+        let report = health.probe_due().await;
+        if !report.recovered.is_empty() {
+            let ids: Vec<i64> = report.recovered.iter().map(|id| id.get()).collect();
+            say!(stdout, "accounts available again: {ids:?}");
+            if let Err(e) = pool.cleanup_abandoned().await {
+                say!(stdout, "cleanup: {e}");
+            }
+            mirrors.nudge();
+        }
+        health.wait().await;
     }
 }
 
@@ -653,6 +689,7 @@ async fn open_dav(
     )>,
     Box<dyn std::error::Error>,
 > {
+    use crate::hosts::{Health, HealthOptions};
     use crate::storage::pool::{BackendSet, Pool, PoolOptions};
     let keys = match Keyring::new(store).load().await {
         Ok(keys) => keys,
@@ -666,7 +703,15 @@ async fn open_dav(
         Err(e) => return Err(e.into()),
     };
     let registry = crate::hosts::Registry::new(store);
-    let backends = BackendSet::open(&registry, plugins).await?;
+    let mut backends = BackendSet::open(&registry, plugins).await?;
+    let health = Health::load(
+        store,
+        Arc::new(crate::clock::SystemClock::new()),
+        clock.clone(),
+        HealthOptions::default(),
+    )
+    .await?;
+    backends.monitor(&registry, health).await?;
     for (&id, reason) in backends.unavailable() {
         let account = registry.account(id).await?;
         let host = registry.host(account.host_id).await?;

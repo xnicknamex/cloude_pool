@@ -246,6 +246,10 @@ pub async fn restore(
         store.writer(),
         BEGIN_WRITE,
         async |conn: &mut SqliteConnection| {
+            // Observations of another time, perhaps from another machine.
+            sqlx::query("DELETE FROM account_health")
+                .execute(&mut *conn)
+                .await?;
             sqlx::query(
                 "INSERT INTO restores (restored_at_ms, checkpoint_seq, highest_seen_seq) \
                  VALUES (?, ?, ?)",

@@ -153,7 +153,7 @@ impl Mirrors {
             .await?;
         let away: Vec<String> = accounts
             .into_iter()
-            .filter(|&id| self.pool.backends().get(AccountId::new(id)).is_none())
+            .filter(|&id| !self.pool.backends().readable(AccountId::new(id)))
             .map(|id| id.to_string())
             .collect();
         let row: Totals = sqlx::query_as(
