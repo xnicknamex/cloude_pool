@@ -570,6 +570,53 @@ async fn a_copy_failing_partway_through_a_stripe_is_replaced_there() {
 }
 
 #[tokio::test]
+async fn a_late_account_is_waited_for_once_per_read() {
+    let mut w = World::new().await;
+    let host = w.host("h", 5).await;
+    w.open(PoolOptions {
+        frames_per_stripe: Some(32),
+        read_window_frames: 4,
+        ..PoolOptions::default()
+    })
+    .await;
+    let len = 6 * MIB + 5;
+    let bytes = data(len, 62);
+    let version = w.put_file("/late", &[host], &bytes).await;
+    let slow = w.accounts(host)[0];
+    w.faults[&slow].set_latency(Duration::from_millis(400));
+    w.record_gets();
+    // The latency runs on the fake clock: let it pass with real time.
+    let clock = Arc::clone(&w.clock);
+    let ticking = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            clock.advance(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(w.read(version, 0..len).await, bytes);
+    // Its header and one window, in one of three stripes and more.
+    assert_eq!(w.faults[&slow].recorded_gets().len(), 2);
+
+    // Two late sources and one good spare: one late copy is used again, and
+    // then kept instead of being exchanged for the other.
+    w.faults[&slow].set_latency(Duration::ZERO);
+    let rows = w.shard_rows(version).await;
+    let holder = |index: u8| rows.iter().find(|r| r.0 == 0 && r.1 == index).unwrap().3;
+    for index in [0, 1] {
+        w.faults[&holder(index)].set_latency(Duration::from_millis(400));
+    }
+    w.faults[&holder(4)].set_corrupt_reads(true);
+    w.record_gets();
+    assert_eq!(w.read(version, 0..MIB).await, bytes[..MIB as usize]);
+    let opened = |index: u8| {
+        let gets = w.faults[&holder(index)].recorded_gets();
+        gets.iter().filter(|(_, range)| range.start == 0).count()
+    };
+    assert_eq!(opened(0) + opened(1), 3);
+    ticking.abort();
+}
+
+#[tokio::test]
 async fn a_damaged_header_costs_only_its_own_get() {
     let mut w = World::new().await;
     let host = w.host("h", 5).await;

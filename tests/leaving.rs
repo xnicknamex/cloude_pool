@@ -654,3 +654,33 @@ impl WriteFence for Revoked {
         Box::pin(async { Err(FenceRejected::CredentialInvalid) })
     }
 }
+
+#[tokio::test]
+async fn the_same_shard_on_two_hosts_counts_once_for_a_loss() {
+    let mut w = World::new().await;
+    let hosts = [w.host("a", 5).await, w.host("b", 5).await];
+    for host in hosts {
+        w.choose("/", host, Some(MirrorChoice::Include)).await;
+    }
+    w.open().await;
+    let version = w.put("/big", &data(1_200_000, 1)).await;
+    // Of stripe 0, `a` keeps shards 0, 1, and 2, and `b` keeps 0.
+    w.sql_i64(&format!(
+        "UPDATE shard_objects SET damage = 'missing' WHERE stripe = 0 \
+         AND shard_index > CASE host_id WHEN {} THEN 2 ELSE 0 END RETURNING 1",
+        hosts[0].get()
+    ))
+    .await;
+    let holder = w
+        .sql_i64(&format!(
+            "SELECT account_id FROM shard_objects WHERE stripe = 0 AND shard_index = 2 \
+             AND host_id = {}",
+            hosts[0].get()
+        ))
+        .await;
+    let seen = w
+        .mirrors()
+        .loss_preview(cloude_pool::hosts::AccountId::new(holder))
+        .await;
+    assert_eq!(seen.unwrap().impact.unreadable, [version]);
+}

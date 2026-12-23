@@ -201,7 +201,9 @@ exists before M8.
 
 - **What.** The objects of deleted files, after a grace period (7 days, 1 to
   365) counted from the deletion; objects whose delete was begun but never
-  confirmed (a drain that ended early, an account that returned); and orphans.
+  confirmed (a drain that ended early, an account that returned); uploads that
+  were stopped and that no open job goes on with, for example because the host
+  is no target any more (added in M7-1); and orphans.
   Older versions of a file that still exists are history and stay.
 - **Queue.** The shard rows are the queue. One transaction checks the tombstone
   and its age again and marks the rows `retiring`; the database allows that
@@ -223,8 +225,7 @@ exists before M8.
   everything again. Files deleted after the backup appear again in the
   restored tree; they are readable only while their objects still exist.
 - **Limits.** The figures of one step: 200 copies, 1000 orphans, one account
-  listed. An upload of unknown outcome on a host that its file no longer
-  targets goes only with the file.
+  listed.
 
 ## 8. Incidents, audit log, and pages (M6-7, `src/mirrors/incidents.rs`, `src/audit.rs`, `src/http/upkeep.rs`, migration 0018)
 

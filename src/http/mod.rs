@@ -4,6 +4,7 @@
 //! | Path | Who | Now |
 //! |---|---|---|
 //! | `/login` | public, rate-limited ([`limit`]) | login form; no pool metadata |
+//! | `/healthz` | public | `ok`: the server answers; nothing about the pool |
 //! | `/admin/...`, `/logout` | owner session (+ CSRF/Origin for POST) | devices and sessions |
 //! | `/api/...` | owner session | nothing yet (404 after authentication) |
 //! | `/dav`, `/dav/...` | device Basic or owner session | WebDAV ([`dav`]); 501 without a data key |
@@ -27,7 +28,8 @@ pub mod tls;
 mod upkeep;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
@@ -67,6 +69,14 @@ pub(crate) struct AppState {
     mirrors: Option<Arc<Mirrors>>,
     accounts: AccountAdmin,
     backups: Option<BackupHandle>,
+    traffic: Arc<Traffic>,
+}
+
+/// What the metrics page says about this run of the server.
+struct Traffic {
+    started: Instant,
+    requests: AtomicU64,
+    server_errors: AtomicU64,
 }
 
 /// The complete application: every route, guard, and response header.
@@ -90,9 +100,16 @@ pub fn router(
         mirrors,
         accounts,
         backups,
+        traffic: Arc::new(Traffic {
+            started: Instant::now(),
+            requests: AtomicU64::new(0),
+            server_errors: AtomicU64::new(0),
+        }),
     };
+    let traffic = Arc::clone(&state.traffic);
     let public = Router::new()
         .route("/", get(|| async { see_other("/admin/") }))
+        .route("/healthz", get(|| async { plain(StatusCode::OK, "ok") }))
         .route("/login", get(admin::login_page).post(admin::login))
         .route("/static/admin.css", get(html::stylesheet));
     let owner = Router::new()
@@ -161,6 +178,7 @@ pub fn router(
         )
         .route("/admin/accounts/{id}/returned", post(upkeep::returned))
         .route("/admin/status", get(upkeep::status))
+        .route("/admin/metrics", get(upkeep::metrics))
         .route("/admin/audit", get(upkeep::audit))
         .route(
             "/admin/settings",
@@ -194,6 +212,13 @@ pub fn router(
         .fallback(not_found)
         .with_state(state)
         .layer(middleware::map_response(security_headers))
+        .layer(middleware::map_response(move |response: Response| {
+            traffic.requests.fetch_add(1, Ordering::Relaxed);
+            if response.status().is_server_error() {
+                traffic.server_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            std::future::ready(response)
+        }))
 }
 
 /// Applied to every response, including errors and fallbacks.
@@ -204,7 +229,9 @@ async fn security_headers(mut response: Response) -> Response {
         ("content-security-policy", CONTENT_SECURITY_POLICY),
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
-        ("referrer-policy", "no-referrer"),
+        // Not `no-referrer`: browsers then send `Origin: null` with our own
+        // forms, which the origin check refuses.
+        ("referrer-policy", "same-origin"),
         ("cache-control", "no-store"),
         ("cross-origin-opener-policy", "same-origin"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -267,11 +294,13 @@ pub(crate) fn internal_error(context: &str, error: &dyn std::fmt::Display) -> Re
     plain(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-/// The service's log line. `eprintln!` would panic when standard error is a
-/// closed pipe; a log nobody reads must not stop the server.
+/// Logs an error of the HTTP service; `context` says what was being done.
 fn log_error(context: &str, error: &dyn std::fmt::Display) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "error: {context}: {error}");
+    crate::log::write(
+        crate::log::Level::Error,
+        "http",
+        &format_args!("{context}: {error}"),
+    );
 }
 
 fn session_cookie_header(token: &str, max_age_secs: i64) -> Option<HeaderValue> {

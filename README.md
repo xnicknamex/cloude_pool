@@ -56,13 +56,12 @@ has run, `/dav` answers 501. rclone v1.76.0 mounts were tested on Linux,
 and on Windows 11 with WinFsp against the server in WSL2, with local test
 accounts over loopback (M3-4; the setup and the Windows limits are in
 [access and mounting](docs/access-and-mounting.md) section 6). The server's
-test suite also passes on Windows; no mount has been made against a server
-running on Windows yet. `add-local-account` adds a
+test suite also passes on Windows, and so do mounts against a server running
+there ([supported systems](docs/operating.md)). `add-local-account` adds a
 local folder as a simulated account of a host (5 per host for files, 3 for
 small ones). Names are case-insensitive, and a change that names an
 existing entry in another case is refused. A new host stores nothing until its
-mirroring offer is confirmed on its admin page. Mirror policies, previews, and
-jobs exist on the branch `m5-mirrors`. Cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
+mirroring offer is confirmed on its admin page. Cloud adapters are not implemented. Planned filenames and API routes are not existing code. See
 [ADR 0003](docs/decisions/0003-namespace-foundation.md) for M1a decisions and
 [ADR 0004](docs/decisions/0004-storage-format.md) for the storage format.
 
@@ -108,6 +107,7 @@ existing 3+2 / small-file 1+2 intent remains a proposed fixed-layout default.
 - [Rust dependencies, integration checks, and tooling](docs/rust-implementation.md)
 - [Offline-first roadmap](docs/roadmap.md)
 - [Authentication and mounting](docs/access-and-mounting.md)
+- [Running the server](docs/operating.md)
 - [Directories, admin display, and mirror controls](docs/namespace-and-mirrors.md)
 - [Account and host failure handling](docs/failure-handling.md)
 - [Proposed storage contract](docs/decisions/0001-storage-contract.md)
@@ -136,7 +136,7 @@ Open this repository root in Claude Code and use:
 Read docs/handoff.md, then: /pool-change plan the next step.
 ```
 
-`docs/handoff.md` names the current state and the next slice (M4).
+`docs/handoff.md` names the current state and the next slice.
 
 The root `CLAUDE.md` is standalone. Scoped rules and the complete project skill
 are under `.claude/`. Detailed designs are read on demand, not imported into

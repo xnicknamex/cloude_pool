@@ -44,8 +44,8 @@ ignored unless `CLOUDE_POOL_RCLONE` / `CLOUDE_POOL_RCLONE_WINDOWS` are set;
 changes refused when they name an entry in another case, a guard against
 rclone's cleanup DELETE (`src/http/dav/failed.rs`), a lingering close for
 refused uploads (`src/http/linger.rs`), and `add-local-account` (ADR 0011
-section 4). The server's tests pass on Windows (owner run, 2026-12-09); no
-mount against a server running on Windows yet. M3-5 exists (server tests pass on Linux and Windows; the Linux and
+section 4). The server's tests pass on Windows (owner run, 2026-12-09); mounts
+against a server running on Windows came with M7-6. M3-5 exists (server tests pass on Linux and Windows; the Linux and
 Windows mount clients pass):
 `If-Match`/`If` ETag conditions pinned into DELETE, MOVE, COPY (`NodePin`),
 and limits for stalled bodies, stalled downloads (`src/http/stall.rs`), and
@@ -111,8 +111,8 @@ ADR 0013):
   (`src/http/mirrors.rs`, `src/mirrors/status.rs`). A new host is no mirror
   target, and stores nothing, until the owner confirms the offer on its page.
 
-M6 is implemented on branch `m6-outages`, not merged (ADR 0014; owner decisions
-in issue #32; gate #27 is open, and the owner's to accept):
+M6 is complete and merged (PR #40, 2026-12-23; gate #27 accepted by the owner;
+ADR 0014; owner decisions in issue #32):
 - M6-1 (issue #33): account health with deadlines, backoff, and a whole-host
   breaker around every opened backend (`src/hosts/health.rs`, migration 0013).
 - M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
@@ -134,6 +134,28 @@ in issue #32; gate #27 is open, and the owner's to accept):
   hours that change nothing, the audit log, and the pages for health, audit,
   settings, draining, and loss (`src/mirrors/incidents.rs`, `src/audit.rs`,
   `src/http/upkeep.rs`, migration 0018).
+
+M7 is in progress on branch `m7-acceptance`, not merged (owner decisions in issue
+#41; gate #28 is open, and the owner's to accept):
+- M7-1 (issue #42): the scenario matrix names its tests
+  (`docs/failure-handling.md` section 7), and a seeded mixed run
+  (`tests/soak.rs`).
+- M7-2 (issue #43): kills at every provider call of every job
+  (`tests/job_crash.rs`).
+- M7-3 (issue #44): whole-pool work asks per batch, not per file (migration
+  0019); reads replace a late account; the measurements `tests/scale.rs`
+  (100,000 files) and `tests/load.rs`, ignored, release builds only.
+- M7-4 (issue #45): one log line per event (`src/log.rs`), `/healthz`, the
+  owner-only metrics page (`/admin/metrics`), `packaging/` with the systemd unit
+  and the archives, and `docs/operating.md`.
+- M7-5 (issue #46): `tests/composition.rs` builds a deployment with two plugins
+  from outside the workspace (templates in `tests/composition/`); ignored, a
+  step of its own in CI.
+- M7-6 (issue #47): `tests/mount_upkeep.rs`, outages, a drain, and a loss through
+  a mount, with the server on Linux or Windows; every admin page and form in Chrome.
+- M7-7 (issue #48): every route with every kind of credential, a search of all
+  files for secrets, and in `docs/operating.md` the supported systems and an
+  action for each failure.
 
 The Python prototype has been removed. Removing an emptied account from the pool, notifications
 outside the server, and real providers (M8) do not exist until listed above. Do not report them as working.
@@ -200,6 +222,7 @@ repair, and reclamation"`).
 - `docs/architecture.md`: Cargo/module map and dependency direction.
 - `docs/rust-implementation.md`: candidate crates, async ownership, DAV gates, checks.
 - `docs/access-and-mounting.md`: auth, mounts, cache/durability boundaries.
+- `docs/operating.md`: install, run as a service, watch, update, restore.
 - `docs/namespace-and-mirrors.md`: directory/admin behavior and safe retirement.
 - `docs/failure-handling.md`: outage states, repair, reconciliation, and tests.
 - `docs/decisions/`: accepted language and proposed detailed storage decisions.

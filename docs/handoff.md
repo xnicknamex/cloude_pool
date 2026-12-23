@@ -1,11 +1,9 @@
 # Handoff: state, working agreements, and the next step
 
-Updated 2026-12-23: M5 is merged (PR #31, `ff5d525`; gate #26 accepted by the
-owner; CI green on Linux and Windows). All of M6 is implemented on branch
-`m6-outages`, pushed, not merged: one commit per issue (#33 to #39), decisions in
-issue #32 and ADR 0014. Draft PR #40; the suite also passes on Windows, and so
-do the mount tests and audit (`docs/verification.md`). What each slice did and what was not run is in
-`docs/verification.md`.
+Updated 2026-12-23: M6 is merged (PR #40, `00f27a0`; gate #27 accepted by the
+owner; CI green on Linux and Windows). M7 is in progress on branch
+`m7-acceptance`, local, one commit per issue (#42 to #48), decisions in issue #41.
+What each slice did and what was not run is in `docs/verification.md`.
 Before that, 2026-12-22: M5-4 (mirror pages, issue #25) is committed on
 `m5-mirrors` (`be2a3f2`); M5-3 (owner actions on mirrors, issue #24) is
 committed there (`35d7e98`). All M5 slices exist and a pull
@@ -60,7 +58,8 @@ is written down here for the first time.
 | M4-0b-2 account opening with reasons | Implemented 2026-12-17, Linux only so far | ADR 0012 section 14 | `docs/verification.md` |
 | M4-0b-3 plugin allowlist, listing, provider accounts | Implemented 2026-12-17, Linux only so far | ADR 0012 sections 8, 10 | `docs/verification.md` |
 | M4 UI (templates #4, M4-1 to M4-4 #5-#8) | Merged 2026-12-21 (PR #20, `cf67234`); CI green on Linux and Windows; rclone mounts rerun (16 Linux, 13 Windows); **M4 gate #9 accepted by the owner** | ADR 0012 section 15, ADR 0008 section 3a | `docs/verification.md` |
-| M6 outages, repair, reclamation | Implemented 2026-12-23 on `m6-outages`, one commit per issue #33-#39; draft PR #40; gate #27 open | ADR 0014 | `docs/verification.md` |
+| M6 outages, repair, reclamation | Complete and merged 2026-12-23 (PR #40, one commit per issue #33-#39; gate #27 accepted) | ADR 0014 | `docs/verification.md` |
+| M7 offline acceptance | In progress on `m7-acceptance`, issues #42-#48; gate #28 open | issue #41 | `docs/verification.md` |
 | M5-1 mirror policy model | Committed 2026-12-21 (`9f4de91`) on `m5-mirrors`, Linux only, not merged | ADR 0013 sections 1-2 | `docs/verification.md` |
 | M5-2 mirror jobs | Committed 2026-12-21 on `m5-mirrors`, Linux only, not merged | ADR 0013 section 3 (amends ADR 0007) | `docs/verification.md` |
 | M5-3 owner actions on mirrors | Committed 2026-12-22 (`35d7e98`) on `m5-mirrors`, Linux only, not merged | ADR 0013 section 4 | `docs/verification.md` |
@@ -70,9 +69,8 @@ This table records finished work. What is planned or in progress (M4
 onward) is tracked on GitHub, not here (section 6); scope and gates stay
 in `docs/roadmap.md` and the ADRs.
 
-State after M6-7 (2026-12-23, Linux): 547 passed, 0 failed, 33 ignored,
-plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass; audit was not
-run. Schema version 18.
+The newest section of `docs/verification.md` has the current test counts.
+Schema version 19.
 
 State after M5-4 (2026-12-22, Linux): 476 passed, 0 failed, 33 ignored,
 plus the 9 `plugin_startup` cases; fmt, clippy, and deny pass. Schema
@@ -110,8 +108,8 @@ built for Windows.
 The full checks ran on Linux x86_64 (WSL2 through M3-1 and again for
 M3-4, Arch Linux for M3-2 and M3-3). The test suite also passed natively
 on Windows 11 x86_64 (owner run, 325 passed). Real clients: rclone v1.76.0
-on Linux, and on Windows 11 with WinFsp against the server in WSL2. A mount
-against a server running on Windows, aarch64, real browsers, other WebDAV
+on Linux, and on Windows 11 with WinFsp against the server in WSL2. Since M7-6
+also against a server running on Windows, and the pages in Chrome. aarch64, other WebDAV
 clients, and real providers have never been run; each milestone's "Not run" list in
 `docs/verification.md` is authoritative.
 
@@ -408,17 +406,16 @@ data. What a new machine needs:
 9. **Record the new machine** (OS, architecture, rustc) in the next
    verification section, as was done when moving from WSL2 to Arch Linux.
 
-## 6. Next step: GitHub milestone M6
+## 6. Next step: GitHub milestone M7
 
-Planned work is on GitHub, one milestone per roadmap phase:
-[M6 - Outages, repair, and reclamation](https://github.com/xnicknamex/cloude_pool/milestone/3),
-then M7-M9. M5 is closed (gate #26 accepted 2026-12-22).
-- Work is on branch `m6-outages`, one commit per issue, #33 to #39 in that
-  order. The issues close when the branch is merged.
-- After the slices: the owner asks for a push and a pull request, CI must be
-  green on Linux and Windows, and the owner merges and closes the gate #27.
-- #28-#30 are the gates of M7-M9, whose slice issues are written when each
-  milestone starts.
+Planned work is on GitHub, one milestone per roadmap phase; M7 is
+`gh issue list --milestone "M7 - Full offline acceptance and performance"`,
+then M8 and M9. M6 is closed (gate #27).
+- All slices #42 to #48 exist on branch `m7-acceptance`, one commit per issue. The
+  issues close when the branch is merged.
+- What remains is the owner's: the pull request's CI, the merge, and the gate #28.
+- #29 and #30 are the gates of M8 and M9, whose slice issues are written when
+  each milestone starts.
 
 Things to know before running `serve` on a pool from before M5:
 migrations 0010 and later cannot be undone by an older binary;
@@ -427,8 +424,8 @@ copying versions that are not complete on every host at once.
 
 M4-0a is done (ADR 0012 section 18, "M4-0a as implemented"; `1619d9f`
 and `397780a`, CI green on Linux and Windows). The M3 gate was accepted
-by the owner on 2026-12-10. Not covered there: a mount against a server
-running on Windows, other WebDAV clients, aarch64.
+by the owner on 2026-12-10. Not covered there: other WebDAV clients, aarch64.
+Mounts against a server running on Windows came with M7-6.
 
 The limits accepted with the M3 gate (ADR 0011 sections 3-5) are issues
 #10-#16, labeled `known-limit`, with no milestone.

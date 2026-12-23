@@ -166,32 +166,33 @@ service. Do not promise a keepalive read prevents provider inactivity deletion.
 
 ## 7. Deterministic acceptance scenarios
 
-| Scenario | Required outcome |
-|---|---|
-| Hosts A=5, B=8, C=13; fixed 3+2 | Independent five-account placement per host; no global width |
-| One/two selected accounts lost on complete host | Reads restore exact bytes; reduced protection reported |
-| Three selected accounts unavailable; other host complete | Reads use other host; affected host not called complete |
-| Fewer than k distinct indexes pool-wide | Visible unavailable state, no corruption/empty substitution |
-| Same index on three hosts | Count once for reconstruction |
-| A full account also has expired auth | Both states retained; login does not pretend space exists |
-| One account auth expires amid parallel I/O | Coordinated refresh; bounded fallback; no mass rebuild |
-| Whole host outage / 429 burst | Host-level backoff; no retry or repair storm |
-| Corrupt shard and healthy mirror | Reject corrupted bytes; repair from verified source |
-| Upload succeeds but reply disappears | Reconcile intent; no duplicate commit or blind endless puts |
-| Ambiguous put on a backend without settled absence (ADR 0012 G4) | Stays unknown; `head` NotFound is not taken as proof; reconciled later |
-| Backend operation hangs | Outer deadline expires; a put becomes an unknown outcome; health records unavailability |
-| Credential rotated, then crash before it is stored | Account reports expired auth after restart; owner reauthenticates; no repair or loss |
-| Reauthentication as a different provider account | Credential refused; account keeps its identity |
-| Insufficient spare accounts during drain | Block/pause safely; do not co-locate indexes |
-| Two removal jobs race | Retirement reservations prevent deletion of all safe mirrors |
-| Host removed from one directory then returns | Exclusion persists; cleanup resumes; no new backfill |
-| Rename/delete during repair | Generation/tombstone checks fence stale effects |
-| Process killed at each copy/commit/delete boundary | Resumable job; old source remains until safe retirement |
-| Restore while old token was revoked | Old auth does not return; data and mirror policy recover |
-| Plugin removed from the build, then restored | Rows unchanged; reason shown; reads from other hosts; no placement or repair; same accounts reopen later |
-| Restore into a binary lacking a referenced plugin | Restore succeeds; affected accounts unavailable with reason, not lost |
-| Staging disk full or stalled read | Admission/backpressure; bounded resources; previous version safe |
+| Scenario | Required outcome | Shown by |
+|---|---|---|
+| Hosts A=5, B=8, C=13; fixed 3+2 | Independent five-account placement per host; no global width | `placement`: hosts_are_planned_independently_and_undersized_hosts_reserve_nothing; `soak` (6, 8, 13) |
+| One/two selected accounts lost on complete host | Reads restore exact bytes; reduced protection reported | `scrub`: two_lost_accounts_are_rebuilt_and_three_fail_visibly; `pool`: placement_protection_counts_only_available_accounts |
+| Three selected accounts unavailable; other host complete | Reads use other host; affected host not called complete | `scenarios`: three_accounts_out_leave_the_other_host_serving |
+| Fewer than k distinct indexes pool-wide | Visible unavailable state, no corruption/empty substitution | `scenarios`: three_accounts_out_leave_the_other_host_serving; `dav`: dav2_unreadable_content_is_refused_before_headers |
+| Same index on three hosts | Count once for reconstruction | `pool`: distinct_indexes_from_different_hosts_combine |
+| A full account also has expired auth | Both states retained; login does not pretend space exists | `health`: full_and_logged_out_are_independent_and_survive_a_restart |
+| One account auth expires amid parallel I/O | Coordinated refresh; bounded fallback; no mass rebuild | `secrets`: only_the_current_generation_is_replaced; `health`: failures_of_one_burst_count_once |
+| Whole host outage / 429 burst | Host-level backoff; no retry or repair storm | `health`: a_whole_host_outage_causes_few_requests_and_no_repair, retry_after_is_respected_and_backoff_grows |
+| Corrupt shard and healthy mirror | Reject corrupted bytes; repair from verified source | `scrub`: damage_is_found_never_returned_and_repaired_from_the_healthy_mirror |
+| Upload succeeds but reply disappears | Reconcile intent; no duplicate commit or blind endless puts | `pool`: ambiguous_uploads_are_reconciled_not_duplicated |
+| Ambiguous put on a backend without settled absence (ADR 0012 G4) | Stays unknown; `head` NotFound is not taken as proof; reconciled later | `pool`: an_unfound_ambiguous_upload_is_retried_only_under_settled_absence |
+| Backend operation hangs | Outer deadline expires; a put becomes an unknown outcome; health records unavailability | `health`: a_hanging_operation_times_out_and_its_account_goes_out, a_timed_out_put_is_never_taken_for_absent |
+| Credential rotated, then crash before it is stored | Account reports expired auth after restart; owner reauthenticates; no repair or loss | `secrets`: a_token_lost_in_a_crash_needs_a_login_and_repairs_nothing |
+| Reauthentication as a different provider account | Credential refused; account keeps its identity | `secrets`: a_credential_of_another_provider_account_is_refused |
+| Insufficient spare accounts during drain | Block/pause safely; do not co-locate indexes | `leaving`: a_drain_without_a_destination_is_refused_or_waits |
+| Two removal jobs race | Retirement reservations prevent deletion of all safe mirrors | `mirror_actions`: of_two_competing_removals_only_one_is_accepted |
+| Host removed from one directory then returns | Exclusion persists; cleanup resumes; no new backfill | `mirror_actions`: cleanup_on_an_offline_account_stays_pending_until_it_returns, removing_a_host_deletes_its_copies_and_nothing_brings_them_back |
+| Rename/delete during repair | Generation/tombstone checks fence stale effects | `scenarios`: a_rename_or_delete_during_a_repair_leaves_nothing_stale |
+| Process killed at each copy/commit/delete boundary | Resumable job; old source remains until safe retirement | `job_crash` (all: a kill at every provider call of each job); `pool_crash`; `delete_failures` |
+| Restore while old token was revoked | Old auth does not return; data and mirror policy recover | `auth`: a_restored_database_revokes_every_session_and_device; `backup`: a_local_backup_restores_the_tree_keys_and_content |
+| Plugin removed from the build, then restored | Rows unchanged; reason shown; reads from other hosts; no placement or repair; same accounts reopen later | `availability`: every_account_opens_on_its_own_or_has_a_reason, unavailable_accounts_get_no_data_and_their_files_are_not_missing |
+| Restore into a binary lacking a referenced plugin | Restore succeeds; affected accounts unavailable with reason, not lost | `availability`: a_restore_without_a_plugin_loses_nothing |
+| Staging disk full or stalled read | Admission/backpressure; bounded resources; previous version safe | `scenarios`: a_staging_disk_that_takes_nothing_keeps_the_previous_version; `dav`: on_the_wire_an_upload_that_stops_sending_times_out, concurrent_uploads_and_copies_are_bounded |
 
-Execute these first against local accounts with actual core logic. M8-M9 then
-verify that real provider mappings exhibit the intended behavior. This revision
-supplies the cases; it does not claim they have run.
+"Shown by" names a file in `tests/` and tests in it. `tests/soak.rs` mixes most
+of them in an order drawn from a seed. They run on local accounts with the actual
+core logic; M8-M9 then verify that real provider mappings exhibit the intended
+behavior. Results are in `docs/verification.md`.

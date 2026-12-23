@@ -10,14 +10,15 @@
 //! version actually has. Every change raises the policy generation, so
 //! work planned under an older policy can tell that it is stale.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use sqlx::SqliteConnection;
 
 use super::locks::Actor;
 use super::{Namespace, NamespaceError, NamespacePath, NodeId, resolve};
 use crate::hosts::HostId;
-use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
+use crate::metadata::{BEGIN_READ, BEGIN_WRITE, id_list, in_transaction};
 
 /// An explicit per-host choice on one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,79 @@ pub(crate) async fn effective_targets(
         };
     }
     Ok(targets)
+}
+
+/// The effective targets of many nodes. Those of a folder are looked up once
+/// for everything in it, so one value must not outlive the transaction whose
+/// answer has to be exact.
+#[derive(Default)]
+pub(crate) struct Targets {
+    folders: HashMap<i64, Arc<BTreeSet<HostId>>>,
+}
+
+impl Targets {
+    pub(crate) async fn of(
+        &mut self,
+        conn: &mut SqliteConnection,
+        nodes: impl IntoIterator<Item = i64>,
+    ) -> Result<HashMap<i64, Arc<BTreeSet<HostId>>>, NamespaceError> {
+        let asked = parents_of(conn, nodes).await?;
+        // Upwards, a level at a time, until every folder is known.
+        let mut levels = Vec::new();
+        let mut unknown = self.unknown_parents(&asked);
+        while !unknown.is_empty() {
+            let level = parents_of(conn, unknown).await?;
+            unknown = self.unknown_parents(&level);
+            levels.push(level);
+        }
+        for level in levels.into_iter().rev() {
+            for row in level {
+                let targets = self.resolve(conn, row).await?;
+                self.folders.insert(row.0, targets);
+            }
+        }
+        let mut out = HashMap::with_capacity(asked.len());
+        for row in asked {
+            out.insert(row.0, self.resolve(conn, row).await?);
+        }
+        Ok(out)
+    }
+
+    fn unknown_parents(&self, rows: &[(i64, Option<i64>, bool)]) -> BTreeSet<i64> {
+        rows.iter()
+            .filter(|(_, _, own)| !own)
+            .filter_map(|&(_, parent, _)| parent)
+            .filter(|parent| !self.folders.contains_key(parent))
+            .collect()
+    }
+
+    /// A node without a choice of its own has its folder's targets.
+    async fn resolve(
+        &self,
+        conn: &mut SqliteConnection,
+        (node, parent, own): (i64, Option<i64>, bool),
+    ) -> Result<Arc<BTreeSet<HostId>>, NamespaceError> {
+        let known = parent.filter(|_| !own).and_then(|p| self.folders.get(&p));
+        Ok(match known {
+            Some(targets) => Arc::clone(targets),
+            None => Arc::new(effective_targets(conn, node).await?),
+        })
+    }
+}
+
+/// Each node with its parent, and whether it has a choice of its own.
+async fn parents_of(
+    conn: &mut SqliteConnection,
+    nodes: impl IntoIterator<Item = i64>,
+) -> Result<Vec<(i64, Option<i64>, bool)>, NamespaceError> {
+    Ok(sqlx::query_as(
+        "SELECT n.id, n.parent_id, \
+                EXISTS (SELECT 1 FROM mirror_choices c WHERE c.node_id = n.id) \
+         FROM json_each(?) j CROSS JOIN nodes n ON n.id = j.value",
+    )
+    .bind(id_list(nodes))
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// Raises the policy generation and returns the new one.

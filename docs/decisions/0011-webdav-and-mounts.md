@@ -8,7 +8,7 @@ are implemented (2026-12-08). M3-4 is implemented (2026-12-09): rclone
 v1.76.0 mounts over loopback TLS pass 15 gate tests on Linux and 13 on
 Windows 11 with WinFsp, the Windows client reaching the server in WSL2
 (section 4). The server's own test suite passes on Windows (325 tests, run
-by the owner). A mount against a server running on Windows is untested.
+by the owner). Mounts against a server running on Windows were added in M7-6.
 M3-5 (2026-12-10) makes DELETE, MOVE, and COPY preconditions atomic and
 bounds stalled clients on `/dav` (section 5). Its tests passed on Linux,
 the server suite passed natively on Windows (owner run, 2026-12-10), and
@@ -141,8 +141,14 @@ default 3+2 geometry, before its first byte, and did not overlap stripes.
   first window, so downloads overlap sending.
 
 **Open points:**
-- The values are defaults, not tuning: no throughput or latency was
-  measured, and the localdisk backend has no network latency.
+- The values are defaults, not tuning. Measured in M7-3 on local folders
+  (`docs/verification.md`). Windows are fetched one after the other, so with
+  accounts that all need a time T per request a read gets at most 1 MiB per T.
+  To be tuned with real providers in M8.
+- Since M7-3 a source that takes 200 ms or more, and four times as long as the
+  fastest one of its window, is replaced after that window while a copy on
+  another account is left: a read waits for a late account about once, not once
+  per window. A read of a single window gains nothing.
 - The number of reads running at once is not bounded here. The WebDAV
   handler bounds concurrent GET bodies (section 3).
 - Fetching the next window still waits for the current window's decode;
@@ -601,8 +607,8 @@ One more runs a Windows and a Linux client side by side.
 
 **Open points:**
 - **Windows server:** its test suite passes on Windows (owner run,
-  2026-12-09), but no mount has been made against a server running on
-  Windows; the Windows client tests used the server in WSL2.
+  2026-12-09). The Windows client tests used the server in WSL2; M7-6 added
+  mounts against a server running on Windows (`tests/mount_upkeep.rs`).
 - **Windows tells applications less:** without a cache, refused commits
   are not reported, and refused deletes look done. Only the server's state
   and rclone's log show them.
@@ -613,9 +619,8 @@ One more runs a Windows and a Linux client side by side.
   connection: something else still referred to the unmounted file system.
   On this WSL2 machine `/` is a private mount (no propagation), so a mount
   namespace that a service creates while a test mount exists would keep
-  its own copy after the unmount. That fits, but is not confirmed. The
-  harness now lists the processes still referring to the mount if it
-  happens again. Server state was correct in every case.
+  its own copy after the unmount. Confirmed in M7-6 (1 of 13 runs): the
+  harness named Ubuntu's `wsl-pro-service` as the holder. Server state was correct in every case.
 - **Pending uploads die silently:** a refused name (`CON.txt`), or a
   read-only or revoked device, leaves the file pending in the client
   forever. Only rclone's log says so; nothing reaches the application,

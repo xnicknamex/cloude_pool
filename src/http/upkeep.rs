@@ -3,6 +3,8 @@
 //! these routes. The pages inform and offer; draining, declaring an account
 //! lost, and deleting after a restore each need the owner's confirmation.
 
+use std::sync::atomic::Ordering;
+
 use askama::Template;
 use axum::Extension;
 use axum::Form;
@@ -18,7 +20,10 @@ use super::{AppState, internal_error, see_other};
 use crate::audit::AuditEntry;
 use crate::clock::utc_text;
 use crate::hosts::{Account, AccountHealth, AccountId, Lifecycle};
-use crate::mirrors::{ALERT_HOURS, DrainPreview, Incident, Leaving, LossPreview, PreviewToken};
+use crate::mirrors::{
+    ALERT_HOURS, AccountFigures, DrainPreview, Incident, Leaving, LossPreview, PoolFigures,
+    PreviewToken,
+};
 use crate::storage::pool::{GRACE_DAYS, SCRUB_DAYS};
 
 /// Ended incidents shown.
@@ -169,6 +174,73 @@ fn state_text(h: &AccountHealth) -> (String, bool) {
         (None, true) => ("full: no new data".to_owned(), true),
         (None, false) => ("ok".to_owned(), false),
     }
+}
+
+#[derive(Template)]
+#[template(path = "metrics.html")]
+struct MetricsPage {
+    title: &'static str,
+    csrf: String,
+    version: &'static str,
+    uptime: String,
+    requests: u64,
+    server_errors: u64,
+    pool: PoolFigures,
+    jobs: Vec<(&'static str, u64)>,
+    /// Host and account by name.
+    accounts: Vec<(String, String, AccountFigures)>,
+}
+
+/// `GET /admin/metrics`: figures of this run and of the pool.
+pub(super) async fn metrics(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+) -> Response {
+    let (_, mirrors) = match services(&state) {
+        Ok(services) => services,
+        Err(response) => return response,
+    };
+    let (pool, jobs) = match tokio::try_join!(mirrors.figures(), mirrors.job_counts()) {
+        Ok(found) => found,
+        Err(e) => return internal_error("metrics page", &e),
+    };
+    let registry = state.accounts.registry();
+    let mut accounts = Vec::new();
+    let hosts = match registry.hosts().await {
+        Ok(hosts) => hosts,
+        Err(e) => return internal_error("metrics page", &e),
+    };
+    for host in hosts {
+        let all = match registry.accounts(host.id).await {
+            Ok(all) => all,
+            Err(e) => return internal_error("metrics page", &e),
+        };
+        for account in all {
+            if let Some(&f) = pool.accounts.iter().find(|f| f.account == account.id) {
+                accounts.push((host.label.clone(), account.label, f));
+            }
+        }
+    }
+    let minutes = state.traffic.started.elapsed().as_secs() / 60;
+    render(
+        StatusCode::OK,
+        &MetricsPage {
+            title: "Metrics",
+            csrf: session.token.csrf_token().to_string(),
+            version: env!("CARGO_PKG_VERSION"),
+            uptime: format!(
+                "{} days {} hours {} minutes",
+                minutes / 1440,
+                minutes / 60 % 24,
+                minutes % 60
+            ),
+            requests: state.traffic.requests.load(Ordering::Relaxed),
+            server_errors: state.traffic.server_errors.load(Ordering::Relaxed),
+            jobs: jobs.into_iter().map(|(s, n)| (s.as_str(), n)).collect(),
+            pool,
+            accounts,
+        },
+    )
 }
 
 #[derive(serde::Deserialize)]

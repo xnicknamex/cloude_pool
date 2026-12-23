@@ -1,0 +1,47 @@
+name: Package
+
+# Archives with checksums for x86_64 Linux and Windows, kept with the run for
+# 30 days. Started by hand, by a version tag, or by a change to the packaging.
+# Publishes nothing.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/package.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported runner, for the oldest glibc.
+        os: [ubuntu-22.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: packaging/package.sh
+        shell: bash
+      # What was packed is whole and starts.
+      - run: |
+          cd target/package
+          sha256sum -c ./*.sha256
+          if [[ $RUNNER_OS == Windows ]]; then 7z x -bso0 ./*.zip; else tar -xzf ./*.tar.gz; fi
+          ./cloude_pool-*/cloude_pool --version
+          ./cloude_pool-*/cloude_pool plugins
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloude_pool-${{ matrix.os }}
+          path: |
+            target/package/*.tar.gz
+            target/package/*.zip
+            target/package/*.sha256
+          if-no-files-found: error
+          retention-days: 30

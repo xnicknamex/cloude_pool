@@ -29,8 +29,8 @@ use locks::{Scope, drop_locks_in_subtree, require_unlocked};
 pub use path::{Name, NamespacePath, PathError};
 pub use policy::MirrorChoice;
 pub(crate) use policy::{
-    clear_choices_below, effective_targets, inherited_targets, node_id_in, policy_generation,
-    require_host, set_choice,
+    Targets, clear_choices_below, effective_targets, inherited_targets, node_id_in,
+    policy_generation, require_host, set_choice,
 };
 
 /// Largest page [`Namespace::list_dir`] returns.

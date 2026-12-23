@@ -14,19 +14,22 @@
 //! part of the confirmed removal: that copy stays until the owner removes
 //! the host again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
-use super::{JobKind, MirrorError, Mirrors, count, now_ms, set_state};
+use super::{JobKind, MirrorError, Mirrors, count, now_ms};
 use crate::audit;
 use crate::hosts::HostId;
-use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
+use crate::metadata::{BEGIN_READ, BEGIN_WRITE, id_list, in_transaction};
 use crate::namespace::{
     self, Actor, FileVersionId, MirrorChoice, NamespaceError, NamespacePath, NodeId,
 };
 use crate::storage::pool::min_complete_mirrors;
+
+/// Versions looked up by one statement.
+const BATCH: usize = 500;
 
 /// Unsafe versions a preview lists by id; it counts all of them.
 pub const PREVIEW_UNSAFE: usize = 100;
@@ -193,9 +196,8 @@ impl Mirrors {
                 let generation = namespace::set_choice(conn, node, host, change.choice).await?;
                 let mut jobs = 0;
                 if !preview.targeted {
-                    for &version in &affected {
-                        queue_removal(conn, version, host, generation, now).await?;
-                        jobs += 1;
+                    for batch in affected.chunks(BATCH) {
+                        jobs += queue_removals(conn, batch, host, generation, now).await?;
                     }
                 }
                 let choice = change.choice.map_or("inherit", MirrorChoice::as_str);
@@ -231,14 +233,16 @@ impl Mirrors {
             BEGIN_READ,
             async |conn: &mut SqliteConnection| {
                 let mut preview = RepairPreview::default();
-                for version in repairable(conn, path, host).await? {
-                    let (objects, bytes, _) = held_on(conn, version, host).await?;
-                    let (missing, missing_bytes, _) = missing_on(conn, version, host).await?;
-                    preview.versions += 1;
-                    preview.objects += objects;
-                    preview.object_bytes += bytes;
-                    preview.missing_objects += missing;
-                    preview.missing_bytes += missing_bytes;
+                for batch in repairable(conn, path, host).await?.chunks(BATCH) {
+                    preview.versions += batch.len() as u64;
+                    for held in held_on(conn, batch, host).await?.values() {
+                        preview.objects += held.n;
+                        preview.object_bytes += held.bytes;
+                    }
+                    for missing in missing_on(conn, batch, host).await?.values() {
+                        preview.missing_objects += missing.n;
+                        preview.missing_bytes += missing.bytes;
+                    }
                 }
                 Ok(preview)
             },
@@ -265,8 +269,8 @@ impl Mirrors {
                 let versions = repairable(conn, path, host).await?;
                 let generation = namespace::policy_generation(conn).await?;
                 let mut queued = 0;
-                for version in versions {
-                    queued += queue_repair(conn, version, host, generation, now).await?;
+                for batch in versions.chunks(BATCH) {
+                    queued += queue_repairs(conn, batch, host, generation, now).await?;
                 }
                 let host = host_label(conn, host).await?;
                 let subject = format!("{path} on {host}: {queued} versions");
@@ -279,10 +283,10 @@ impl Mirrors {
         Ok(queued)
     }
 
-    // shortcut: walks the whole subtree with a few queries per version, for
-    // a confirmation inside the write transaction. Split it into a durable,
-    // resumable operation if confirming on large trees blocks writes too
-    // long.
+    // shortcut: walks the whole subtree, for a confirmation inside the write
+    // transaction (about three seconds for 100,000 files). Split it into a
+    // durable, resumable operation if confirming on larger trees blocks
+    // writes too long.
     async fn plan(
         &self,
         conn: &mut SqliteConnection,
@@ -334,30 +338,40 @@ impl Mirrors {
             start: targeted,
             keep_choices: !change.replace_below,
         };
-        for (version, file) in versions_below(conn, scope, host, targeted).await? {
-            let (objects, bytes, shards) = if targeted {
-                missing_on(conn, version, host).await?
+        let found = versions_below(conn, scope, host, targeted).await?;
+        let mut cache = namespace::Targets::default();
+        for batch in found.chunks(BATCH) {
+            let ids: Vec<FileVersionId> = batch.iter().map(|&(version, _)| version).collect();
+            let held = if targeted {
+                missing_on(conn, &ids, host).await?
             } else {
-                held_on(conn, version, host).await?
+                held_on(conn, &ids, host).await?
             };
-            if objects == 0 {
-                continue;
-            }
-            files.insert(file);
-            preview.versions += 1;
-            preview.objects += objects;
-            preview.object_bytes += bytes;
-            preview.accounts_needed = preview.accounts_needed.max(shards);
-            if !targeted {
-                let keeps = self.pool.survivors(conn, version, host).await?.len();
-                if keeps < preview.min_complete_mirrors {
-                    preview.unsafe_versions += 1;
-                    if preview.first_unsafe.len() < PREVIEW_UNSAFE {
-                        preview.first_unsafe.push((version, keeps));
+            let survivors = if targeted {
+                HashMap::new()
+            } else {
+                self.pool.survivors_of(conn, &ids, host, &mut cache).await?
+            };
+            for &(version, file) in batch {
+                let Some(&Objects { n, bytes, shards }) = held.get(&version) else {
+                    continue;
+                };
+                files.insert(file);
+                preview.versions += 1;
+                preview.objects += n;
+                preview.object_bytes += bytes;
+                preview.accounts_needed = preview.accounts_needed.max(shards);
+                if !targeted {
+                    let keeps = survivors.get(&version).map_or(0, BTreeSet::len);
+                    if keeps < preview.min_complete_mirrors {
+                        preview.unsafe_versions += 1;
+                        if preview.first_unsafe.len() < PREVIEW_UNSAFE {
+                            preview.first_unsafe.push((version, keeps));
+                        }
                     }
                 }
+                affected.push(version);
             }
-            affected.push(version);
         }
         preview.files = files.len() as u64;
         if targeted {
@@ -430,6 +444,8 @@ async fn versions_below(
     host: HostId,
     targeted: bool,
 ) -> Result<Vec<(FileVersionId, i64)>, MirrorError> {
+    // CROSS JOIN fixes the order: from the subtree outwards, not every
+    // version of the pool against the subtree.
     let ids: Vec<(i64, i64)> = sqlx::query_as(
         "WITH RECURSIVE sub (id, targeted) AS ( \
              SELECT ?1, ?2 \
@@ -440,8 +456,8 @@ async fn versions_below(
              LEFT JOIN mirror_choices c ON c.node_id = n.id AND c.host_id = ?3 AND ?5 \
              WHERE n.deleted_at_ms IS NULL \
          ) \
-         SELECT v.id, v.node_id FROM sub JOIN file_versions v ON v.node_id = sub.id \
-         JOIN version_content c ON c.version_id = v.id \
+         SELECT v.id, v.node_id FROM sub CROSS JOIN file_versions v ON v.node_id = sub.id \
+         CROSS JOIN version_content c ON c.version_id = v.id \
          WHERE sub.targeted = ?4 AND v.state = 'committed' ORDER BY v.id",
     )
     .bind(scope.node.get())
@@ -485,136 +501,170 @@ async fn exceptions_below(
     count(n)
 }
 
-/// Objects and bytes `host` lacks of `version`, and the profile's k+m.
-async fn missing_on(
-    conn: &mut SqliteConnection,
-    version: FileVersionId,
-    host: HostId,
-) -> Result<(u64, u64, u8), MirrorError> {
-    // Every host's object of a slot is identical, so any row has its size.
-    let (objects, bytes, shards): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(len), 0), \
-           (SELECT data_shards + parity_shards FROM version_content WHERE version_id = ?1) \
-         FROM (SELECT MAX(object_len) AS len FROM shard_objects WHERE version_id = ?1 \
-               GROUP BY stripe, shard_index \
-               HAVING SUM(host_id = ?2 AND state = 'stored' AND retiring = 0) = 0)",
-    )
-    .bind(version.get())
-    .bind(host.get())
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((count(objects)?, count(bytes)?, small(shards)?))
+/// Objects of a version, their bytes, and the profile's k+m.
+struct Objects {
+    n: u64,
+    bytes: u64,
+    shards: u8,
 }
 
-/// Objects and bytes of `version` that may exist on `host`.
+fn by_version(
+    rows: Vec<(i64, i64, i64, i64)>,
+) -> Result<HashMap<FileVersionId, Objects>, MirrorError> {
+    rows.into_iter()
+        .map(|(version, n, bytes, shards)| {
+            let objects = Objects {
+                n: count(n)?,
+                bytes: count(bytes)?,
+                shards: small(shards)?,
+            };
+            Ok((FileVersionId::new(version), objects))
+        })
+        .collect()
+}
+
+/// What `host` lacks of `versions`; those it has completely are left out.
+async fn missing_on(
+    conn: &mut SqliteConnection,
+    versions: &[FileVersionId],
+    host: HostId,
+) -> Result<HashMap<FileVersionId, Objects>, MirrorError> {
+    // Every host's object of a slot is identical, so any row has its size.
+    let rows = sqlx::query_as(
+        "SELECT slot.version, COUNT(*), SUM(slot.len), c.data_shards + c.parity_shards \
+         FROM (SELECT s.version_id AS version, MAX(s.object_len) AS len \
+               FROM json_each(?1) j CROSS JOIN shard_objects s ON s.version_id = j.value \
+               GROUP BY s.version_id, s.stripe, s.shard_index \
+               HAVING SUM(s.host_id = ?2 AND s.state = 'stored' AND s.retiring = 0) = 0) slot \
+         CROSS JOIN version_content c ON c.version_id = slot.version \
+         GROUP BY slot.version",
+    )
+    .bind(id_list(versions.iter().map(|v| v.get())))
+    .bind(host.get())
+    .fetch_all(&mut *conn)
+    .await?;
+    by_version(rows)
+}
+
+/// What may exist on `host` of `versions`; those with nothing are left out.
 async fn held_on(
     conn: &mut SqliteConnection,
-    version: FileVersionId,
+    versions: &[FileVersionId],
     host: HostId,
-) -> Result<(u64, u64, u8), MirrorError> {
-    let (objects, bytes): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(object_len), 0) FROM shard_objects \
-         WHERE version_id = ? AND host_id = ? AND state <> 'absent'",
+) -> Result<HashMap<FileVersionId, Objects>, MirrorError> {
+    let rows = sqlx::query_as(
+        "SELECT s.version_id, COUNT(*), SUM(s.object_len), 0 \
+         FROM json_each(?1) j CROSS JOIN shard_objects s ON s.version_id = j.value \
+         WHERE s.host_id = ?2 AND s.state <> 'absent' GROUP BY s.version_id",
     )
-    .bind(version.get())
+    .bind(id_list(versions.iter().map(|v| v.get())))
     .bind(host.get())
-    .fetch_one(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok((count(objects)?, count(bytes)?, 0))
+    by_version(rows)
 }
 
 fn small(n: i64) -> Result<u8, MirrorError> {
     u8::try_from(n).map_err(|_| MirrorError::Corrupt(format!("shard count {n}")))
 }
 
-/// The open job of `version` and `host`, if any.
-async fn open_job(
+/// Cancels the open jobs of `versions` (a JSON array) on `host`, or only the
+/// removals among them that are not running.
+async fn cancel_open(
     conn: &mut SqliteConnection,
-    version: FileVersionId,
+    versions: &str,
     host: HostId,
-) -> Result<Option<(i64, JobKind, bool)>, MirrorError> {
-    let row: Option<(i64, String, bool)> = sqlx::query_as(
-        "SELECT id, kind, state = 'running' FROM mirror_jobs WHERE version_id = ? \
-         AND host_id = ? AND state IN ('queued', 'running', 'blocked')",
-    )
-    .bind(version.get())
-    .bind(host.get())
-    .fetch_optional(&mut *conn)
-    .await?;
-    row.map(|(id, kind, running)| Ok((id, JobKind::parse(&kind)?, running)))
-        .transpose()
-}
-
-/// Replaces the pair's open job by a removal. A copy that is running loses
-/// its claim and deletes its upload; the removal runs in a later step, when
-/// that run has ended.
-async fn queue_removal(
-    conn: &mut SqliteConnection,
-    version: FileVersionId,
-    host: HostId,
-    generation: u64,
+    only_removals: bool,
+    reason: &str,
     now_ms: i64,
 ) -> Result<(), MirrorError> {
-    if let Some((id, _, _)) = open_job(conn, version, host).await? {
-        let reason = "replaced by the removal of the host";
-        set_state(conn, id, super::JobState::Cancelled, reason, None, now_ms).await?;
-    }
-    insert_job(conn, version, host, JobKind::Remove, generation, now_ms).await
+    sqlx::query(
+        "UPDATE mirror_jobs SET state = 'cancelled', detail = ?3, retry_at_ms = NULL, \
+         updated_at_ms = ?4 \
+         WHERE version_id IN (SELECT value FROM json_each(?1)) AND host_id = ?2 \
+           AND (state IN ('queued', 'blocked') OR (state = 'running' AND NOT ?5)) \
+           AND (kind = 'remove' OR NOT ?5)",
+    )
+    .bind(versions)
+    .bind(host.get())
+    .bind(reason)
+    .bind(now_ms)
+    .bind(only_removals)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
-/// Queues a repair unless a job of the pair is running; returns 1 if it did.
-async fn queue_repair(
+/// Replaces the open jobs of `versions` on `host` by removals. A copy that
+/// is running loses its claim and deletes its upload; the removal runs in a
+/// later step, when that run has ended.
+async fn queue_removals(
     conn: &mut SqliteConnection,
-    version: FileVersionId,
+    versions: &[FileVersionId],
     host: HostId,
     generation: u64,
     now_ms: i64,
 ) -> Result<u64, MirrorError> {
-    if let Some((id, kind, running)) = open_job(conn, version, host).await? {
-        if running {
-            return Ok(0);
-        }
-        if kind == JobKind::Remove {
-            let reason = "the host is a target of the file again";
-            set_state(conn, id, super::JobState::Cancelled, reason, None, now_ms).await?;
-        } else {
-            sqlx::query(
-                "UPDATE mirror_jobs SET kind = 'repair', state = 'queued', \
-                 detail = 'repair requested by the owner', retry_at_ms = NULL, \
-                 generation = ?, updated_at_ms = ? WHERE id = ?",
-            )
-            .bind(generation_sql(generation)?)
-            .bind(now_ms)
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-            return Ok(1);
-        }
-    }
-    insert_job(conn, version, host, JobKind::Repair, generation, now_ms).await?;
-    Ok(1)
+    let versions = id_list(versions.iter().map(|v| v.get()));
+    let reason = "replaced by the removal of the host";
+    cancel_open(conn, &versions, host, false, reason, now_ms).await?;
+    insert_jobs(conn, &versions, host, JobKind::Remove, generation, now_ms).await
 }
 
-async fn insert_job(
+/// Queues repairs, except where a job is running; returns how many.
+async fn queue_repairs(
     conn: &mut SqliteConnection,
-    version: FileVersionId,
+    versions: &[FileVersionId],
+    host: HostId,
+    generation: u64,
+    now_ms: i64,
+) -> Result<u64, MirrorError> {
+    let versions = id_list(versions.iter().map(|v| v.get()));
+    let reason = "the host is a target of the file again";
+    cancel_open(conn, &versions, host, true, reason, now_ms).await?;
+    let turned = sqlx::query(
+        "UPDATE mirror_jobs SET kind = 'repair', state = 'queued', \
+         detail = 'repair requested by the owner', retry_at_ms = NULL, \
+         generation = ?3, updated_at_ms = ?4 \
+         WHERE version_id IN (SELECT value FROM json_each(?1)) AND host_id = ?2 \
+           AND state IN ('queued', 'blocked')",
+    )
+    .bind(&versions)
+    .bind(host.get())
+    .bind(generation_sql(generation)?)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let new = insert_jobs(conn, &versions, host, JobKind::Repair, generation, now_ms).await?;
+    Ok(turned + new)
+}
+
+/// Queues a job for each of `versions` without an open one on `host`.
+async fn insert_jobs(
+    conn: &mut SqliteConnection,
+    versions: &str,
     host: HostId,
     kind: JobKind,
     generation: u64,
     now_ms: i64,
-) -> Result<(), MirrorError> {
-    sqlx::query(
+) -> Result<u64, MirrorError> {
+    Ok(sqlx::query(
         "INSERT INTO mirror_jobs (version_id, host_id, kind, state, generation, \
-         created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?5)",
+         created_at_ms, updated_at_ms) \
+         SELECT j.value, ?2, ?3, 'queued', ?4, ?5, ?5 FROM json_each(?1) j \
+         WHERE NOT EXISTS (SELECT 1 FROM mirror_jobs m WHERE m.version_id = j.value \
+             AND m.host_id = ?2 AND m.state IN ('queued', 'running', 'blocked')) \
+         ORDER BY j.key",
     )
-    .bind(version.get())
+    .bind(versions)
     .bind(host.get())
     .bind(kind.as_str())
     .bind(generation_sql(generation)?)
     .bind(now_ms)
     .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected())
 }
 
 fn generation_sql(generation: u64) -> Result<i64, MirrorError> {

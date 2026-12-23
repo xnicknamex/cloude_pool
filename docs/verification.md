@@ -1,5 +1,238 @@
 # Verification record
 
+## M7-7: access, secrets, dependencies, and the operating guide (2026-12-23)
+
+Issue #48.
+
+- **Every route, method, and credential** (`only_an_owner_session_opens_an_administration_route`,
+  `tests/http.rs`). The routes are read from the router's source, so a new one is checked
+  without being listed. With no credential, an ended session, a read-only, read-write, or
+  revoked device, or the owner's password as a device password, no administration route
+  opens with any of 7 methods, nor with a device next to a valid session. A session
+  without its token changes nothing. `/dav` had its own tests already (M2-2, M3-3).
+- **Secrets** (`the_log_the_state_and_the_backups_contain_no_secrets`, `tests/http_tls.rs`). After
+  sign-ins, devices, refusals, a backup, and a password reset with the real program, 12
+  secrets are searched in the log and in every file of the state directory (metadata
+  with the audit log) and the backup: passwords, session and form tokens, app passwords
+  and their Basic form, the recovery key. None is found. Provider credentials: M6-3.
+- **Planted faults:** 5 of 5 caught: a route outside the owner's guard, a device let through it,
+  form tokens not checked, an app password in the audit log, and the old referrer policy.
+- **Dependencies:** `cargo deny` (advisories, licenses, sources) and `cargo audit` (258 crates in
+  the lockfile, 1,689 advisories) report nothing. All crates come from crates.io. Native code: SQLite 3.54.1
+  (bundled by libsqlite3-sys 0.40.0) and AWS-LC (aws-lc-sys 0.47.0). `ring` is in the
+  lockfile only and is not built. The project's own code forbids `unsafe`.
+- **Operating guide** (`docs/operating.md`): supported systems, and an action for each failure.
+- **Gate (Linux):** 565 passed, 0 failed, 43 ignored; fmt, clippy, SDK clippy, and deny
+  pass. A run before it, with a Windows build and mounts on the same machine, failed one
+  test: `live_locks_are_bounded_and_expired_ones_do_not_count` has a time limit and needed
+  68 s. It then passed 5 of 5 on its own, and in the gate.
+- **Gate (Windows 11, natively, full suite):** 563 passed, 0 failed, 14 ignored.
+
+## M7-6: mounts through failures, and the pages in a browser (2026-12-23, Linux and Windows)
+
+Issue #47.
+
+**Sign-in did not work in a browser; found and fixed.** The server sent
+`Referrer-Policy: no-referrer`. Chrome 158 and Firefox 162 then send `Origin: null` with a
+form, and the origin check refuses that, so every form of the administration answered
+403. It has been so since M2-2. The HTTP tests set `Origin` themselves and passed, and the
+pages had only been looked at as rendered files. Now `same-origin`; the origin check is unchanged.
+
+**Mounts** (`tests/mount_upkeep.rs`, rclone 1.76.0, needs `CLOUDE_POOL_RCLONE`). Server and
+rclone run on the system the test is built for, so on Windows this is the first mount
+against a server running on Windows:
+- folders, a 20 MB file, saving through a rename, deleting, a server restart, and a read in
+  the middle of a file that no cache holds;
+- a whole host out: reading and writing go on. Both hosts out: a read fails with an error,
+  the files stay listed, and nothing wrong is read;
+- an account drained while files are read and written, and another one whose folder is
+  gone declared lost: every file is still read, also from the repaired host alone.
+
+Both tests pass on Linux (51 s) and natively on Windows 11 with WinFsp (63 s).
+
+**Pages in Chrome 158** (headless, driven by hand-written steps; a server binary with two hosts of six
+folders). Every page was opened at 1200 px, and at 390 px with the dark scheme, and every form
+used except those listed below:
+- sign in and out, wrong password, devices, sessions, folders, rename, move, delete, a
+  delete from an outdated page (409), a download, hosts, accounts, account settings, mirror
+  offers, previews, removal, repair, drain with pause and stop, loss and return, backup, settings, workers;
+- each page has a title, a language, one main heading, labels on its fields, and is not wider
+  than the window; the browser reports no blocked style or script.
+- Fixed: the overview had no main heading; tables broke words and buttons in two ("Revok-e").
+- Not used in the browser: provider login (needs a plugin that has one), resuming a drain, job
+  retry and cancel, and allowing deletions after a restore. The router tests use them.
+  Firefox: only the `Origin` it sends.
+
+**#16, rclone hanging after an unmount:** tested again with 13 parallel full runs on Linux (208
+tests): one run hung, with two mounts at the same moment. The cause is now confirmed: Ubuntu's
+`wsl-pro-service` started meanwhile in its own mount namespace and kept a copy of both
+mounts, so the kernel did not end them. It is neither the server nor rclone, and what the
+server stored was not affected. It stays a known limit of this WSL machine.
+
+## M7-5: plugins from outside the repository (2026-12-23, Linux and Windows)
+
+Issue #46, ADR 0012 sections 9 and 19. `tests/composition.rs` builds real deployments
+with Cargo from the templates in `tests/composition/`:
+
+- **Two sources, one server:** a plugin used by path and one from a `file://` git
+  repository, both written against the SDK alone. The lockfile names the exact commit
+  and holds one SDK. The plugin's own project passes the SDK's contract suite.
+- **Reproducible:** another checkout with the same lockfile builds with `--locked`, and
+  the lockfile stays the same.
+- **Leaving and returning:** with a file on five accounts of each plugin, a server built
+  without one plugin reports its accounts as not in this build. After a round of mirror
+  jobs, verification, and reclaiming, every account, object count, and job is as before,
+  and the file is read from the other host. With the plugin back, its accounts alone
+  serve the file.
+- **Refused:** two plugins with one id (the server does not start and leaves the state
+  directory empty), a plugin for SDK 9.0 (Cargo names the versions), and a plugin with the
+  SDK from another repository (does not compile).
+- **Sources:** `cargo deny` accepts the plugin's repository only while the deployment's
+  list names it.
+- **The core is unchanged:** every file of it is the same before and after.
+- **Runs:** Linux passes (17 to 56 s), Windows 11 natively too (189 s). CI runs it on both systems, and the
+  `cargo deny` part on Linux.
+
+## M7-4: logs, health, metrics, and packages (2026-12-23, Linux and Windows)
+
+Issue #45.
+
+- **Log:** every event of `serve` is one line, `time= level= area= msg=`, on standard
+  output (errors too, which went to standard error before). The message is quoted and
+  escaped, so a file name with a line break cannot fake an event (unit test).
+  `tests/log_sites.rs` still allows only one place that writes, and
+  `tests/http_tls.rs` still searches the whole output for every secret it used. The
+  start lines (certificate, address) and `stopped` stay plain text.
+- **`/healthz`:** `ok` without a login, nothing else. **`/admin/metrics`:** only for the
+  owner's session; a device credential gets 403 (`tests/http.rs`). Its figures are
+  compared with the database (`tests/mirror_pages.rs`).
+- **Package (Linux):** `packaging/package.sh` makes the archive and its checksum, which
+  verifies. It holds the license texts of the dependencies (`THIRD-PARTY-NOTICES.txt`);
+  five of 256 crates ship none and are named with their license. The packed program ran under the sandbox settings of
+  `packaging/cloude_pool.service` in a user's systemd instance (with `ProtectHome=read-only`
+  instead of `true`, since it lay in a home folder): it started, answered `/healthz`, and
+  stopped in order. `systemd-analyze security` rates the unit 3.5 (OK).
+- **Not run:** the unit as a system service with its own user, the Windows archive and
+  the "Package" workflow (first run with the pull request), and the Task Scheduler setup in
+  `docs/operating.md`, which says so.
+- **Gate (Linux):** 565 passed, 0 failed, 39 ignored; fmt, clippy, SDK clippy, and deny
+  pass. **Windows, natively:** the library tests, `http`,
+  `http_tls`, `plugin_startup`, `mirror_pages`, and `log_sites` pass; the rest was not run
+  again there.
+
+## M7-3: load and scale (2026-12-23, Linux and Windows)
+
+Issue #44. Migration 0019 (an index), schema version 19.
+Machine: Intel Core Ultra 7 155H, 11 threads and 15 GB for WSL2, local SSD,
+release build, localdisk accounts. **Local folders have no network latency; the
+throughput figures say nothing about a real provider.**
+
+**Scale** (`cargo test --locked --release --test scale -- --ignored --nocapture`):
+100,000 files, 1 TB, 974,895 shards, simulated by metadata (255 MB) on hosts of 5, 8,
+and 13 accounts. "Others" is the longest another small change waited.
+
+| Operation | Before: time / others | Now: time / others |
+|---|---|---|
+| Worker pass with nothing to do | 10.0 s / 60 ms | 1.1 s / 6 ms |
+| Preview: remove a host from 10,000 files | 30 s | 0.2 s |
+| Confirm it | made other changes fail | 0.3 s / 0.3 s |
+| Preview: remove a host from every file | 23.8 s | 1.7 s |
+| Confirm it | 28.6 s / 28.6 s | 3.4 s / 3.4 s |
+| Take it back | 7.3 s / 7.3 s | 0.7 s / 0.7 s |
+| Pass that cancels those jobs | 22 s / 12.2 s | 3.4 s / 50 ms |
+| Preview of a drain, starting it | 5.9 s, 5.8 s / 5.8 s | 0.3 s, 0.3 s / 0.3 s |
+| Pass that queues its moves | made other changes fail | 3.9 s / 72 ms |
+| Preview of a loss, declaring it | not reached | 0.4 s, 0.7 s / 0.7 s |
+
+Also: restart 0.2 s, folder page of 100 files 36 ms, placement of a 100 GB file
+38 ms, deleting a folder of 10,000 files 61 ms.
+- **Targets set for this slice:** the write lock held for at most about 2 s, an idle
+  pass under 1 s, previews far below the browser's 30 s. **Two are missed
+  slightly:** confirming a removal for every file at once (3.4 s) and the idle pass
+  (1.1 s, only reads). Both stay as `shortcut:` comments.
+
+**Load** (`cargo test --locked --release --test load -- --ignored --nocapture
+--test-threads 1`), peak memory of the process and of the staging folder:
+
+| Work | Speed | Memory | Staging |
+|---|---|---|---|
+| Write 3 GB, one host | 225 MB/s | 41 MB | 167 MB |
+| Read it | 742 MB/s | 198 MB | 0 |
+| Write 1 GB, three hosts | 113 MB/s | 194 MB | 167 MB |
+| Write 8 files of 100 MB at once, three hosts | 71 MB/s | 203 MB | 1,333 MB |
+| 16 readers at once | 908 MB/s | 255 MB | 0 |
+| 2,000 small files, 8 at once, three hosts | 45 files/s | 213 MB | under 1 MB |
+| 200 MB with one account 500 ms late: write, read | 59, 153 MB/s | 227 MB | 167 MB |
+
+- 64 KiB from a random place: median 1.4 ms, 99 of 100 within 2.8 ms.
+- Staging is about 167 MB per running upload, whatever its size.
+- `serve` on a new pool listens after 17 to 51 ms and stops 5 ms after SIGTERM when
+  idle. With open connections it waits at most 10 s (`drain_timeout`).
+- **Full disk** (Linux, a 200 MB tmpfs as state directory): an upload that cannot
+  be staged is refused and leaves nothing, a change without room for the metadata
+  is refused, committed files stay readable, and with room again writes work.
+
+**Found and fixed:**
+- A read waited for a late account in every 1 MiB window, although spare shards
+  were elsewhere. Reading 200 MB did not end within the 40 s left to it; now 1.3 s.
+- A disk that ran full while staging was answered 500 instead of 507.
+
+**Checks:** Linux 562 tests pass (one, new in this slice, was wrong in the gate run
+and passes since it was corrected; the whole gate ran before that), fmt, clippy, SDK
+clippy, deny. Mixed run: 36 new seeds (200 to 235, 300 steps) pass, the last 12 with
+the final code. **Windows, natively:** the library
+tests and the 11 affected files (`pool`, `dav`, `mirror_*`, `leaving`, `scrub`, `soak`,
+`job_crash`, `migration_0008`, `persistence`) pass; the rest was not run again there.
+**Planted faults:** 15. 12 are caught, four of them only after new tests, one after
+its test was sharpened. Three change nothing that can be seen, because a second
+check decides.
+**Not covered:** a full disk on Windows, provider latency (M8).
+
+## M7-2: process kills and recovery (2026-12-23, Linux and Windows)
+
+Issue #43. Tests only; no server code changed.
+
+- **Kills (`tests/job_crash.rs`):** a child process aborts right before and right
+  after its Nth provider call, for every N until the work ends by itself: a write
+  with its commit (12 calls), backfill (10), repair (18), move (8), removal (24),
+  reclaim (13). Right after each kill the file reads back exactly, the copies
+  that must survive are whole, and every shard that counts exists. Then the work
+  finishes with no stray object, planned shard, or reserved space.
+- **Restore without a plugin (`tests/availability.rs`):** into an empty state
+  directory, by a build that lacks the plugin of five accounts. They are
+  unavailable with a reason; three rounds of jobs, verification, and reclaiming
+  delete, repair, and mark nothing. With the plugin back everything reads.
+- **Mutants:** 4 of 4 killed, one only after the check that counted shards exist
+  was added.
+- **Windows, natively:** both files pass.
+- **Limit:** the processes are killed, not the machine. What a power cut does to
+  data the system had not yet written is up to SQLite's and localdisk's syncs.
+
+## M7-1: scenario matrix and a mixed run (2026-12-23, Linux and Windows)
+
+Issue #42. `docs/failure-handling.md` section 7 now names the test for each row.
+
+- **Gate (Linux):** 552 passed, 0 failed, 34 ignored; fmt, clippy (workspace and
+  SDK alone, `-D warnings`), and `cargo deny` pass. **Windows, natively:** the new
+  and changed files (`soak`, `scenarios`, `reclaim`, `backup`) pass; the rest was
+  not run again there.
+- **Mixed run (`tests/soak.rs`):** hosts of 6, 8, and 13 accounts; many kinds and
+  outcomes of steps drawn from a seed, jobs stopped midway, changes beside running
+  jobs. At the end each mirror alone serves every file and nothing is left over.
+  Seeds 1 to 24 (two failed: the defect below, and a wrong check in the test) and,
+  with both corrected, 15, 21, and 25 to 70 with 300 steps, and seeds 101 to
+  105 with 2,500 steps. All pass now. The normal suite runs seed 1 with 250 steps.
+- **Found by it, fixed:** a copy that was killed midway and whose host was then
+  excluded left its planned shards, their objects, and their reserved space
+  behind for as long as the file existed. ADR 0014 listed this as a limit; the
+  space on the account was never given back. Reclaiming now deletes them
+  (`tests/reclaim.rs`; the test fails without the change).
+- **New tests for rows without one:** staging that takes nothing, three accounts
+  of one host out, a rename or delete during a repair, the mirror policy after
+  a restore.
+- **Not covered here:** a really full disk (M7-3; here the staging folder is
+  missing), and real providers.
+
 ## M6: Windows, rclone mounts, and audit (2026-12-23)
 
 - **Native Windows 11, from the WSL checkout** (`cargo test --locked

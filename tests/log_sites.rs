@@ -11,16 +11,18 @@ use std::path::{Path, PathBuf};
 
 /// (file under `src/`, the trimmed line that writes). Each was reviewed:
 const REVIEWED: [(&str, &str); 1] = [
-    // `log_error`. The context is a fixed string. The error is fixed text,
-    // an OS error from accept(), an `AuthError` (static text, ids, and
+    // Every event of `serve`. Those of `src/cli.rs` hold counts, ids, times,
+    // the owner's labels, and service errors. Those of the HTTP service
+    // (`log_error`): a fixed string and an error, which is fixed text, an OS
+    // error from accept(), an `AuthError` (static text, ids, and
     // SQLite/Argon2 error texts that never quote inputs; ADR 0010 section
     // 7), or since M3 a namespace or pool error. Those can name a path in
     // the pool: logged on purpose, as the owner's own names. They hold no
     // credential or key; a backend error's text comes from its plugin,
     // which must keep secrets out of it (ADR 0012, `BackendError`).
     (
-        "http/mod.rs",
-        r#"let _ = writeln!(std::io::stderr(), "error: {context}: {error}");"#,
+        "log.rs",
+        r#"let _ = writeln!(std::io::stdout(), "{line}");"#,
     ),
 ];
 

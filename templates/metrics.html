@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block nav %}<a href="/admin/">Administration</a>{% call m::button("/logout", "Sign out", csrf, "") %}{% endcall %}{% endblock %}
+{% block content %}
+<section class="card">
+<h1>{{ title }}</h1>
+<h2>Server</h2>
+<table>
+<tbody>
+<tr><td>Version</td><td class="num">{{ version }}</td></tr>
+<tr><td>Running for</td><td class="num">{{ uptime }}</td></tr>
+<tr><td>Requests answered since the start</td><td class="num">{{ requests }}</td></tr>
+<tr><td>Of these, failed in the server (status 500 to 599)</td><td class="num">{{ server_errors }}</td></tr>
+</tbody>
+</table>
+</section>
+
+<section class="card">
+<h2>Pool</h2>
+<table>
+<tbody>
+<tr><td>Files</td><td class="num">{{ pool.files }}</td></tr>
+<tr><td>Folders</td><td class="num">{{ pool.folders }}</td></tr>
+<tr><td>Bytes in files</td><td class="num">{{ pool.bytes }}</td></tr>
+<tr><td>Bytes of the metadata database</td><td class="num">{{ pool.metadata_bytes }}</td></tr>
+{% for (state, n) in jobs %}<tr><td>Mirror jobs {{ state }}</td><td class="num">{{ n }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</section>
+
+<section class="card">
+<h2>Stored on each account</h2>
+{% if accounts.is_empty() %}<p class="note">No accounts yet.</p>{% else %}
+<table>
+<thead><tr><th>Host</th><th>Account</th><th class="num">Objects</th><th class="num">Bytes</th><th class="num">Damaged</th></tr></thead>
+<tbody>
+{% for (host, account, f) in accounts %}
+<tr><td>{{ host }}</td><td>{{ account }}</td><td class="num">{{ f.objects }}</td><td class="num">{{ f.bytes }}</td><td class="num{% if f.damaged > 0 %} warn{% endif %}">{{ f.damaged }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+<p class="note">As recorded by this pool, with older versions of files. What an account holds besides is not counted.</p>
+</section>
+{% endblock %}

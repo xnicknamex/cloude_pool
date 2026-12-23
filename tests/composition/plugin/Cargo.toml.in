@@ -1,0 +1,19 @@
+[package]
+name = "example_@X@"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cloude_pool_backend = "0.1"
+tokio = { version = "1", default-features = false, features = ["fs", "io-util"] }
+
+[dev-dependencies]
+cloude_pool_backend = { version = "0.1", features = ["contract"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[patch.crates-io]
+cloude_pool_backend = { path = "@CORE@/backend" }
+
+[workspace]

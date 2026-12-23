@@ -415,6 +415,9 @@ async fn a_partial_or_retiring_or_untrusted_copy_is_no_surviving_mirror() {
         b.get()
     );
     assert!(run(insert.clone()).await.is_err());
+    // What is being retired is not there to repair the copy from.
+    let seen = w.mirrors().repair_preview(&p("/f"), b).await.unwrap();
+    assert_eq!(seen.missing_objects, 1);
     run(job("copy")).await.unwrap();
     run(insert).await.unwrap();
     raw.close().await;
@@ -744,4 +747,35 @@ async fn a_revoked_session_changes_no_mirror() {
     assert!(w.mirrors().repair(&p("/f"), ids[0], &actor).await.is_err());
     assert!(w.mirrors().jobs(10).await.unwrap().is_empty());
     assert_eq!(w.t().ns.mirror_generation().await.unwrap(), seen.generation);
+}
+
+#[tokio::test]
+async fn a_removal_ends_a_running_copy_but_a_repair_leaves_a_running_removal() {
+    let (w, ids) = hosts(&["A", "B", "C"]).await;
+    let a = ids[0];
+    w.put("/f", &data(1000, 1)).await;
+    let running = "UPDATE mirror_jobs SET state = 'running', attempt = attempt + 1 \
+                   WHERE state = 'queued' RETURNING 1";
+    let of = async |kind: &str, state: &str| {
+        w.sql_i64(&format!(
+            "SELECT COUNT(*) FROM mirror_jobs WHERE kind = '{kind}' AND state = '{state}'"
+        ))
+        .await
+    };
+    let repair = async || {
+        w.mirrors()
+            .repair(&p("/f"), a, &Actor::system())
+            .await
+            .unwrap()
+    };
+    assert_eq!(repair().await, 1);
+    w.sql_i64(running).await;
+    remove(&w, "/f", a).await.unwrap();
+    assert_eq!(of("repair", "cancelled").await, 1);
+    assert_eq!(of("remove", "queued").await, 1);
+
+    w.sql_i64(running).await;
+    w.choose("/f", a, Some(MirrorChoice::Include)).await;
+    assert_eq!(repair().await, 0);
+    assert_eq!(of("remove", "running").await, 1);
 }

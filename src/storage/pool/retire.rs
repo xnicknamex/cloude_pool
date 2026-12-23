@@ -20,7 +20,7 @@
 //! Reads that chose their sources before the survivors were known to be
 //! complete are waited for first (`pins`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
@@ -29,8 +29,8 @@ use sqlx::SqliteConnection;
 use super::mirror::{Wants, check_claim, mark_retiring};
 use super::rows::{self, LiveShard};
 use super::{MirrorClaim, MirrorOutcome, Pool, PoolError};
-use crate::hosts::HostId;
-use crate::metadata::{BEGIN_READ, BEGIN_WRITE, in_transaction};
+use crate::hosts::{AccountId, HostId};
+use crate::metadata::{BEGIN_READ, BEGIN_WRITE, id_list, in_transaction};
 use crate::namespace::{self, FileVersionId};
 
 /// How long one run waits for older reads of the version to end.
@@ -145,40 +145,58 @@ impl Pool {
         version: FileVersionId,
         host: HostId,
     ) -> Result<BTreeSet<HostId>, PoolError> {
-        let v = namespace::file_version_in(conn, version).await?;
-        let (Some(node), Some(identity)) = (
-            v.node_id,
-            rows::identity(conn, self.pool_id, version, v.size_bytes).await?,
-        ) else {
-            return Ok(BTreeSet::new());
-        };
-        let expected = identity.stripe_count() * u64::from(identity.profile().total_shards());
-        let mut survivors = namespace::effective_targets(conn, node.get()).await?;
-        survivors.remove(&host);
-        let accounts: Vec<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT s.host_id, s.account_id, COUNT(*) FROM shard_objects s \
-             JOIN accounts a ON a.id = s.account_id \
-             WHERE s.version_id = ?1 AND s.state = 'stored' AND s.retiring = 0 \
-               AND s.damage IS NULL AND a.lifecycle = 'active' \
+        let mut targets = namespace::Targets::default();
+        let mut survivors = self
+            .survivors_of(conn, &[version], host, &mut targets)
+            .await?;
+        Ok(survivors.remove(&version).unwrap_or_default())
+    }
+
+    /// [`Self::survivors`] of many versions. One without any may be left out.
+    pub(crate) async fn survivors_of(
+        &self,
+        conn: &mut SqliteConnection,
+        versions: &[FileVersionId],
+        host: HostId,
+        targets: &mut namespace::Targets,
+    ) -> Result<HashMap<FileVersionId, BTreeSet<HostId>>, PoolError> {
+        let active: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE lifecycle = 'active'")
+                .fetch_all(&mut *conn)
+                .await?;
+        let usable = active
+            .into_iter()
+            .filter(|&id| self.backends.readable(AccountId::new(id)));
+        let complete: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT s.version_id, s.host_id, v.node_id FROM json_each(?1) j \
+             CROSS JOIN file_versions v ON v.id = j.value \
+             CROSS JOIN version_content c ON c.version_id = v.id \
+             CROSS JOIN shard_objects s ON s.version_id = v.id \
+             WHERE v.node_id IS NOT NULL AND s.host_id <> ?3 \
+               AND s.state = 'stored' AND s.retiring = 0 AND s.damage IS NULL \
+               AND s.account_id IN (SELECT value FROM json_each(?2)) \
+             GROUP BY s.version_id, s.host_id \
+             HAVING COUNT(*) = c.stripe_count * (c.data_shards + c.parity_shards) \
                AND NOT EXISTS (SELECT 1 FROM mirror_jobs j \
-                   WHERE j.version_id = ?1 AND j.host_id = s.host_id AND j.kind = 'repair' \
-                     AND j.state IN ('queued', 'running', 'blocked')) \
-             GROUP BY s.host_id, s.account_id",
+                   WHERE j.version_id = s.version_id AND j.host_id = s.host_id \
+                     AND j.kind = 'repair' AND j.state IN ('queued', 'running', 'blocked'))",
         )
-        .bind(version.get())
+        .bind(id_list(versions.iter().map(|v| v.get())))
+        .bind(id_list(usable))
+        .bind(host.get())
         .fetch_all(&mut *conn)
         .await?;
-        let mut stored: BTreeMap<HostId, u64> = BTreeMap::new();
-        for (h, account, n) in accounts {
-            if self
-                .backends
-                .readable(crate::hosts::AccountId::new(account))
-            {
-                *stored.entry(HostId::new(h)).or_default() += rows::to_u64(n, "count")?;
+        let targets = targets.of(conn, complete.iter().map(|c| c.2)).await?;
+        let mut out: HashMap<FileVersionId, BTreeSet<HostId>> = HashMap::new();
+        for (version, host, node) in complete {
+            let host = HostId::new(host);
+            if targets.get(&node).is_some_and(|t| t.contains(&host)) {
+                out.entry(FileVersionId::new(version))
+                    .or_default()
+                    .insert(host);
             }
         }
-        survivors.retain(|h| stored.get(h) == Some(&expected));
-        Ok(survivors)
+        Ok(out)
     }
 
     async fn stripe_count(&self, version: FileVersionId) -> Result<Option<u64>, PoolError> {

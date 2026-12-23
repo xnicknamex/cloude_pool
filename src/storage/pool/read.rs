@@ -15,6 +15,9 @@
 //! downloads overlap sending. Both halves run in the caller's task; nothing
 //! is spawned except the blocking decode, which finishes its one window.
 //!
+//! A source much slower than the others is replaced after its window, once
+//! per account and read, while a copy on another account is left.
+//!
 //! Memory per read is about `read_ahead + 2` windows of plaintext plus, per
 //! source, the window's rows and one more (a frame can straddle two rows):
 //! `(read_ahead + 2) * W * 64 KiB + k * (rows(W) + 1) * 64 KiB` for a
@@ -23,11 +26,12 @@
 //! [`PoolOptions::read_window_frames`]: super::PoolOptions::read_window_frames
 //! [`PoolOptions::read_ahead`]: super::PoolOptions::read_ahead
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use sqlx::SqliteConnection;
@@ -37,7 +41,7 @@ use tokio::sync::mpsc;
 use super::rows::{self, ShardRow};
 use super::write::fetch;
 use super::{Pool, PoolError, remove_staging};
-use crate::hosts::Sink;
+use crate::hosts::{AccountId, Sink};
 use crate::metadata::{BEGIN_READ, in_transaction};
 use crate::namespace::{
     self, FileVersionId, NamespaceError, NamespacePath, NodeKind, VersionState,
@@ -77,11 +81,45 @@ impl Source {
     }
 }
 
+/// The copies of a stripe that are not in use as sources.
+struct Candidates {
+    /// Per index, data indexes first, hosts in id order.
+    pending: BTreeMap<u8, VecDeque<ShardRow>>,
+    /// Copies on accounts that were late: used when nothing else is left.
+    late: Vec<ShardRow>,
+    /// The late ones are in use: no copy is better than another.
+    exhausted: bool,
+}
+
+/// A fetch is late if it takes this long and [`LATE_FACTOR`] times as long
+/// as the fastest one of the same window.
+const LATE: Duration = Duration::from_millis(200);
+const LATE_FACTOR: u32 = 4;
+
 /// What a window's fetch did to one source.
 enum Fetched {
-    Ok,
+    /// How long it took; `None` if it held the rows already.
+    Ok(Option<Duration>),
     /// The copy failed (backend error, wrong length, or no backend): drop it.
     Failed,
+}
+
+impl Candidates {
+    fn add(&mut self, row: ShardRow) {
+        self.pending
+            .entry(row.index.get())
+            .or_default()
+            .push_back(row);
+    }
+
+    /// Whether a copy that was not late can take the place of `index`.
+    fn replaces(&self, sources: &[Source], index: ShardIndex) -> bool {
+        !self.exhausted
+            && self.pending.iter().any(|(other, copies)| {
+                let used = |s: &Source| s.index != index && s.index.get() == *other;
+                !copies.is_empty() && !sources.iter().any(used)
+            })
+    }
 }
 
 /// The header and fetched rows of one source as the decoder sees them: a
@@ -159,11 +197,12 @@ impl Pool {
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(self.options.read_ahead);
         let produce = async move {
+            let mut late = HashSet::new();
             for stripe in first..=last {
                 let plain = identity.stripe_plaintext_range(stripe)?;
                 let part = range.start.max(plain.start)..range.end.min(plain.end);
                 let candidates = by_stripe.remove(&stripe).unwrap_or_default();
-                self.read_stripe(&keys, stripe, part, candidates, &tx)
+                self.read_stripe(&keys, stripe, part, candidates, &mut late, &tx)
                     .await?;
             }
             Ok::<(), PoolError>(())
@@ -241,23 +280,32 @@ impl Pool {
     }
 
     /// Decodes `part` of one stripe window by window and sends each window's
-    /// verified plaintext to `tx`.
+    /// verified plaintext to `tx`. Accounts found to be late are added to
+    /// `late` and replaced while other copies are left.
     async fn read_stripe(
         &self,
         keys: &Arc<VersionKeys>,
         stripe: u64,
         part: Range<u64>,
         candidates: Vec<ShardRow>,
+        late: &mut HashSet<AccountId>,
         tx: &mpsc::Sender<Vec<u8>>,
     ) -> Result<(), PoolError> {
         let identity = *keys.identity();
         let geometry = identity.stripe_geometry(stripe)?;
         let stripe_start = identity.stripe_plaintext_range(stripe)?.start;
         let window = u64::from(self.options.read_window_frames) * FRAME_PLAINTEXT_LEN as u64;
-        // Candidates per index, data indexes first, hosts in id order.
-        let mut pending: BTreeMap<u8, VecDeque<ShardRow>> = BTreeMap::new();
+        let mut left = Candidates {
+            pending: BTreeMap::new(),
+            late: Vec::new(),
+            exhausted: false,
+        };
         for row in candidates {
-            pending.entry(row.index.get()).or_default().push_back(row);
+            if late.contains(&row.account) {
+                left.late.push(row);
+            } else {
+                left.add(row);
+            }
         }
         let mut sources: Vec<Source> = Vec::new();
         let mut pos = part.start;
@@ -268,9 +316,9 @@ impl Pool {
             let end = (frame_start + window).min(part.end);
             let (first_row, last_row) = identity.rows_for_range(stripe, &(pos..end))?;
             let plain = loop {
-                self.fill_sources(keys, stripe, &mut sources, &mut pending, first_row)
+                self.fill_sources(keys, stripe, &mut sources, &mut left, first_row)
                     .await?;
-                let failed = self
+                let (failed, slow) = self
                     .fetch_rows(&geometry, &mut sources, first_row, last_row)
                     .await;
                 if !failed.is_empty() {
@@ -280,7 +328,19 @@ impl Pool {
                 let (back, decoded) = decode_window(keys, stripe, sources, pos..end).await?;
                 sources = back;
                 match decoded {
-                    Ok(plain) => break plain,
+                    Ok(plain) => {
+                        // Not kept waiting for by every further window.
+                        for index in slow {
+                            if left.replaces(&sources, index)
+                                && let Some(at) = sources.iter().position(|s| s.index == index)
+                            {
+                                let source = sources.swap_remove(at);
+                                late.insert(source.row.account);
+                                left.late.push(source.row);
+                            }
+                        }
+                        break plain;
+                    }
                     Err(FormatError::Io(e)) => {
                         return Err(PoolError::Corrupt(format!("window decode: {e}")));
                     }
@@ -310,18 +370,26 @@ impl Pool {
         keys: &VersionKeys,
         stripe: u64,
         sources: &mut Vec<Source>,
-        pending: &mut BTreeMap<u8, VecDeque<ShardRow>>,
+        left: &mut Candidates,
         first_row: u64,
     ) -> Result<(), PoolError> {
         let k = usize::from(keys.identity().profile().data_shards());
         while sources.len() < k {
             let have: Vec<u8> = sources.iter().map(|s| s.index.get()).collect();
-            let batch: Vec<ShardRow> = pending
+            let batch: Vec<ShardRow> = left
+                .pending
                 .iter_mut()
                 .filter(|(index, _)| !have.contains(index))
                 .filter_map(|(_, copies)| copies.pop_front())
                 .take(k - sources.len())
                 .collect();
+            if batch.is_empty() && !left.late.is_empty() {
+                left.exhausted = true;
+                for row in std::mem::take(&mut left.late) {
+                    left.add(row);
+                }
+                continue;
+            }
             if batch.is_empty() {
                 return Err(PoolError::NotEnoughShards {
                     stripe,
@@ -383,14 +451,15 @@ impl Pool {
     }
 
     /// Makes every source hold rows `first..=last`, fetching only those it
-    /// lacks. Returns the indexes whose fetch failed.
+    /// lacks. Returns the indexes whose fetch failed, and those that were
+    /// late.
     async fn fetch_rows(
         &self,
         geometry: &StripeGeometry,
         sources: &mut [Source],
         first: u64,
         last: u64,
-    ) -> Vec<ShardIndex> {
+    ) -> (Vec<ShardIndex>, Vec<ShardIndex>) {
         let fetches: Vec<_> = sources
             .iter_mut()
             .map(|source| self.fetch_source_rows(source, geometry, first, last))
@@ -399,13 +468,19 @@ impl Pool {
             .buffer_unordered(self.options.parallel_transfers)
             .collect()
             .await;
-        results
-            .into_iter()
-            .filter_map(|(index, fetched)| match fetched {
-                Fetched::Ok => None,
-                Fetched::Failed => Some(index),
-            })
-            .collect()
+        let mut failed = Vec::new();
+        let mut took = Vec::new();
+        for (index, fetched) in results {
+            match fetched {
+                Fetched::Ok(Some(time)) => took.push((index, time)),
+                Fetched::Ok(None) => {}
+                Fetched::Failed => failed.push(index),
+            }
+        }
+        let fastest = took.iter().map(|t| t.1).min().unwrap_or_default();
+        let limit = LATE.max(fastest * LATE_FACTOR);
+        let late = took.into_iter().filter(|t| t.1 >= limit).map(|t| t.0);
+        (failed, late.collect())
     }
 
     /// Makes `source` hold rows up to `last`, fetching only those it lacks.
@@ -422,7 +497,7 @@ impl Pool {
     ) -> (ShardIndex, Fetched) {
         source.keep_from(first, geometry);
         if source.rows_end > last {
-            return (source.index, Fetched::Ok);
+            return (source.index, Fetched::Ok(None));
         }
         let wanted = geometry.rows_object_range(source.rows_end, last);
         let Some(backend) = self.backends.get(source.row.account) else {
@@ -431,13 +506,14 @@ impl Pool {
         let before = source.cells.len();
         let expected = usize::try_from(wanted.end - wanted.start).unwrap_or(usize::MAX);
         source.cells.reserve(expected);
+        let start = Instant::now();
         let ok = backend
             .get(&source.row.name, wanted, &mut source.cells)
             .await
             .is_ok();
         if ok && source.cells.len() - before == expected {
             source.rows_end = last + 1;
-            (source.index, Fetched::Ok)
+            (source.index, Fetched::Ok(Some(start.elapsed())))
         } else {
             (source.index, Fetched::Failed)
         }

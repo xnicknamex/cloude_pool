@@ -180,7 +180,8 @@ fn listing_and_allowlist(state: &std::path::Path) {
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = Vec::new();
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-            let line = line.unwrap();
+            // Messages are quoted: `\"` for a quote inside.
+            let line = line.unwrap().replace("\\\"", "\"");
             let listening = line.starts_with("listening on ");
             lines.push(line);
             if listening {

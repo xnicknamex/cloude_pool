@@ -30,6 +30,9 @@ jobs:
       # The SDK alone, without the contract feature, as a plugin builds it.
       - run: cargo clippy --locked -p cloude_pool_backend --all-targets -- -D warnings
       - run: cargo test --locked --workspace --all-targets
+      # A deployment with plugins from outside this repository (ADR 0012
+      # section 19). It builds the core again.
+      - run: cargo test --locked --test composition -- --ignored --nocapture --skip cargo_deny
 
   dependencies:
     runs-on: ubuntu-latest
@@ -41,3 +44,5 @@ jobs:
       # Advisories (RustSec), licenses, duplicate crates, and sources; see deny.toml.
       - run: cargo install --locked cargo-deny --version 0.22.3
       - run: cargo deny --locked --workspace check
+      # The source allowlist of a deployment with an external plugin.
+      - run: cargo test --locked --test composition cargo_deny -- --ignored

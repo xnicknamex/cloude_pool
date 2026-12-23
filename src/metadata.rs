@@ -262,6 +262,12 @@ pub(crate) const BEGIN_READ: &str = "BEGIN";
 /// this API (for example the `sqlite3` tool) at no cost.
 pub(crate) const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 
+/// Ids as a JSON array, for `json_each(?)`: one statement for many rows.
+pub(crate) fn id_list(ids: impl IntoIterator<Item = i64>) -> String {
+    let ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+    format!("[{}]", ids.join(","))
+}
+
 /// Error types of services that run transactions through [`in_transaction`].
 pub(crate) trait TransactionError: From<sqlx::Error> {
     /// The operation failed and the explicit rollback also failed. SQLite
@@ -367,7 +373,7 @@ mod tests {
             parts.as_slice() >= [3, 51, 3].as_slice(),
             "linked SQLite {version} predates 3.51.3"
         );
-        assert_eq!(store.schema_version().await.unwrap(), 18);
+        assert_eq!(store.schema_version().await.unwrap(), 19);
         // Migration 0008 switches foreign keys off on the writer connection.
         let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(store.writer())

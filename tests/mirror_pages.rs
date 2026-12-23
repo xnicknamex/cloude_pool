@@ -977,3 +977,40 @@ async fn the_audit_log_is_read_page_by_page() {
     assert!(second.contains("50.</td>") && second.contains("host added"));
     assert!(!second.contains("Older entries"));
 }
+
+#[tokio::test]
+async fn the_metrics_page_counts_the_pool_and_the_requests() {
+    let (site, ids) = Site::build(&[("A", 5), ("B", 5)], 2, true).await;
+    let w = &site.w;
+    w.t().ns.create_dir(&p("/d")).await.unwrap();
+    w.put("/d/f", &[1; 1000]).await;
+    w.put("/d/f", &[1; 700]).await;
+    w.put("/g", &[1; 50]).await;
+    w.sql_i64("UPDATE shard_objects SET damage = 'missing' WHERE rowid = 1 RETURNING 1")
+        .await;
+    let figures = w.mirrors().figures().await.unwrap();
+    assert_eq!((figures.files, figures.bytes), (2, 750));
+    assert_eq!(figures.accounts.len(), 10);
+    assert_eq!(figures.accounts[0].account, w.accounts(ids[0])[0]);
+    // Three versions of one stripe with three shards on two hosts each.
+    assert_eq!(figures.accounts.iter().map(|a| a.objects).sum::<u64>(), 18);
+    assert_eq!(figures.accounts.iter().map(|a| a.damaged).sum::<u64>(), 1);
+    let stored = w.sql_i64("SELECT SUM(object_len) FROM shard_objects").await;
+    let counted: u64 = figures.accounts.iter().map(|a| a.bytes).sum();
+    assert_eq!(counted, u64::try_from(stored).unwrap());
+
+    let count = |page: &str| {
+        let (_, rest) = page
+            .split_once("Requests answered since the start</td><td class=\"num\">")
+            .unwrap();
+        rest.split_once('<').unwrap().0.parse::<u64>().unwrap()
+    };
+    let before = count(&site.page("/admin/metrics").await);
+    let page = site.page("/admin/metrics").await;
+    assert_eq!(count(&page), before + 1);
+    assert!(
+        page.contains("<td>Bytes in files</td><td class=\"num\">750</td>"),
+        "{page}"
+    );
+    assert!(page.contains("class=\"num warn\">1</td>"), "{page}");
+}

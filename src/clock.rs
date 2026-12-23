@@ -49,6 +49,18 @@ pub fn utc_date(unix_ms: i64) -> (i64, u8, u8) {
     (year, month, day)
 }
 
+/// RFC 3339 UTC, e.g. `2026-12-08T10:15:30Z`.
+pub(crate) fn iso_date(unix_ms: i64) -> String {
+    let (year, month, day) = utc_date(unix_ms);
+    let secs = unix_ms.div_euclid(1000).rem_euclid(86_400);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 /// `YYYY-MM-DD HH:MM UTC` for display.
 pub fn utc_text(unix_ms: i64) -> String {
     let (year, month, day) = utc_date(unix_ms);

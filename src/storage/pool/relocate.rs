@@ -23,15 +23,17 @@ use super::rows::{self, LiveShard, ShardRow, to_u64};
 use super::write::{Outcome, Upload};
 use super::{MirrorClaim, MirrorOutcome, Pool, PoolError, now_ms, remove_staging};
 use crate::hosts::{AccountId, HostId};
-use crate::metadata::{BEGIN_WRITE, in_transaction};
+use crate::metadata::{BEGIN_WRITE, id_list, in_transaction};
 use crate::namespace::{self, FileVersionId};
 use crate::storage::format::{VersionIdentity, VersionKeys};
-use crate::storage::placement::{StripeNeed, plan_missing_in, reserve_mirror_in};
+use crate::storage::placement::{StripeNeed, host_candidates, plan_missing, reserve_mirror_in};
 
 /// How long one run waits for older reads of the version to end.
 const PIN_WAIT: Duration = Duration::from_secs(60);
 /// Shards of one version moved at once; rebuilding one stages a stripe.
 const PARALLEL: usize = 2;
+/// Versions looked up by one statement.
+const BATCH: usize = 500;
 /// Versions a preview names.
 pub const LEAVING_NAMED: usize = 10;
 
@@ -375,7 +377,8 @@ impl Pool {
     /// What a drain of `account` would move now, and whether every shard
     /// has a place: first each version on its own, then all together.
     // shortcut: plans every shard of the account in memory, inside the
-    // caller's transaction. Plan in batches if accounts hold millions.
+    // caller's transaction (0.3 s for 25,000). Plan in batches if accounts
+    // hold millions.
     pub(crate) async fn drain_room(
         &self,
         conn: &mut SqliteConnection,
@@ -406,11 +409,11 @@ impl Pool {
         room.versions = versions.len() as u64;
         // Each need names the account itself as taken.
         let unavailable = self.unavailable_on(conn, host).await?;
+        let candidates = host_candidates(conn, host, &unavailable).await?;
         let mut widest = 0;
         let mut all = Vec::new();
         for (version, (total, needs)) in versions {
-            let planned = plan_missing_in(conn, host, &unavailable, total, needs.clone()).await?;
-            if let Err(blocked) = planned {
+            if let Err(blocked) = plan_missing(&candidates, total, needs.clone()) {
                 room.blocked_versions += 1;
                 if room.first_blocked.len() < LEAVING_NAMED {
                     room.first_blocked.push(FileVersionId::new(version));
@@ -422,9 +425,7 @@ impl Pool {
         }
         if room.reason.is_none()
             && !all.is_empty()
-            && plan_missing_in(conn, host, &unavailable, widest, all)
-                .await?
-                .is_err()
+            && plan_missing(&candidates, widest, all).is_err()
         {
             room.reason = Some("the other accounts of the host lack room for all of it".into());
         }
@@ -449,19 +450,27 @@ impl Pool {
         impact.versions = versions.len() as u64;
         let mut gone = rows::lost_accounts(conn).await?;
         gone.insert(account);
-        for version in versions.into_iter().map(FileVersionId::new) {
-            let v = namespace::file_version_in(conn, version).await?;
-            let Some(identity) = rows::identity(conn, self.pool_id, version, v.size_bytes).await?
-            else {
-                continue;
-            };
-            let indexes = rows::min_indexes(conn, version, identity.stripe_count(), |id| {
-                !gone.contains(&id)
-            })
+        let gone = id_list(gone.into_iter().map(AccountId::get));
+        let versions: Vec<i64> = versions.into_iter().collect();
+        for batch in versions.chunks(BATCH) {
+            // Every stripe needs k distinct indexes elsewhere.
+            let unreadable: Vec<i64> = sqlx::query_scalar(
+                "SELECT c.version_id FROM json_each(?1) j \
+                 CROSS JOIN version_content c ON c.version_id = j.value \
+                 WHERE c.stripe_count > (SELECT COUNT(*) FROM ( \
+                     SELECT 1 FROM shard_objects s WHERE s.version_id = c.version_id \
+                       AND s.state = 'stored' AND s.retiring = 0 AND s.damage IS NULL \
+                       AND s.account_id NOT IN (SELECT value FROM json_each(?2)) \
+                     GROUP BY s.stripe HAVING COUNT(DISTINCT s.shard_index) >= c.data_shards)) \
+                 ORDER BY c.version_id",
+            )
+            .bind(id_list(batch.iter().copied()))
+            .bind(&gone)
+            .fetch_all(&mut *conn)
             .await?;
-            if indexes < identity.profile().data_shards() {
-                impact.unreadable.push(version);
-            }
+            impact
+                .unreadable
+                .extend(unreadable.into_iter().map(FileVersionId::new));
         }
         Ok(impact)
     }
@@ -541,22 +550,20 @@ async fn held_shards(
     .bind(account.get())
     .fetch_all(&mut *conn)
     .await?;
-    let mut targets: BTreeMap<i64, bool> = BTreeMap::new();
+    let nodes: BTreeSet<i64> = found
+        .iter()
+        .filter(|row| row.counted && row.live)
+        .filter_map(|row| row.node_id)
+        .collect();
+    let targets = namespace::Targets::default().of(conn, nodes).await?;
     let mut held = Vec::with_capacity(found.len());
     for row in found {
-        let mut wanted = row.counted && row.live;
-        if let (true, Some(node)) = (wanted, row.node_id) {
-            wanted = match targets.get(&node) {
-                Some(&known) => known,
-                None => {
-                    let target = namespace::effective_targets(conn, node)
-                        .await?
-                        .contains(&host);
-                    targets.insert(node, target);
-                    target
-                }
-            };
-        }
+        let wanted = row.counted
+            && row.live
+            && row
+                .node_id
+                .and_then(|node| targets.get(&node))
+                .is_some_and(|t| t.contains(&host));
         held.push(Held {
             version: row.version_id,
             stripe: to_u64(row.stripe, "stripe")?,

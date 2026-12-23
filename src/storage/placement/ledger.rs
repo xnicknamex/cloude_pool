@@ -177,7 +177,8 @@ impl CandidateRow {
     }
 }
 
-async fn host_candidates(
+/// The accounts of `host` with their capacity, as the planner takes them.
+pub(crate) async fn host_candidates(
     conn: &mut SqliteConnection,
     host: HostId,
     unavailable: &HashSet<AccountId>,
@@ -332,18 +333,6 @@ pub(crate) async fn reserve_mirror_in(
         insert_reservations(conn, version, placement, now_ms).await?;
     }
     Ok(outcome)
-}
-
-/// Where `needs` would go on `host` now; reserves nothing.
-pub(crate) async fn plan_missing_in(
-    conn: &mut SqliteConnection,
-    host: HostId,
-    unavailable: &HashSet<AccountId>,
-    total_shards: u8,
-    needs: Vec<StripeNeed>,
-) -> Result<Result<Placement, Blocked>, PlacementError> {
-    let candidates = host_candidates(conn, host, unavailable).await?;
-    Ok(plan_missing(&candidates, total_shards, needs))
 }
 
 /// What a host could take now, for a preview.
