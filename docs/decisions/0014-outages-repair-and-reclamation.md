@@ -92,3 +92,43 @@ Opening an account must not disturb its earlier instance. Localdisk cleared
 every staging file when it opened; now it leaves those of running puts. Its
 usage counters are per instance, so puts that end on the old one are missing
 from the new one's estimate until the next open; reservations are not affected.
+
+## 4. Provider credentials (M6-3, `src/secrets.rs`, `backend/src/credential.rs`)
+
+Implements ADR 0012 section 13 with a synthetic provider. No real login flow
+exists before M8.
+
+- **Descriptor.** A plugin declares at most one `FieldKind::Secret` field
+  (`Field::secret`). Entered secrets travel apart from the other values: they
+  are no settings, never come back in a form, and print as `Secret(..)`.
+- **Storage.** `account_secrets` (migration 0014) holds AES-256-GCM
+  ciphertext under an HKDF key of the data key (label "cloude_pool provider
+  secret v1", salt pool id, key id). The account id and the generation are
+  bound as AAD, and a trigger lets generations only rise. Nonces are random;
+  a pool writes far too few credentials for a collision to matter. Without
+  a data key no credential can be stored.
+- **Handle.** `OpenRequest::credentials` gives a plugin `current()` and
+  `replace(new, expected_generation)` of its own account; a stale generation
+  is refused. An absent, damaged, or refused credential is an outcome of the
+  operation. The account still opens, and logging in again repairs it.
+- **Rotation.** A crash between the provider's rotation and `replace`, or an
+  operation dropped there by its deadline, leaves a token the provider no
+  longer takes: `AuthExpired`, then a login. If storing fails, the plugin may
+  go on with the new token in memory; the host page says that a login is
+  needed before a restart.
+- **Logging in again** (`/admin/accounts/{id}/login`,
+  `BackendSet::reauthenticate`). The credential is tried by a second instance
+  that holds it in memory only. Where the plugin declares provider accounts,
+  the one it reaches must be the confirmed one, or, if none is confirmed, no
+  other account's. Then the credential, as rotated during the trial, and the
+  identity are stored in one transaction, and the account gets a new backend.
+  Any failure stores nothing and leaves the account as it was. The owner's
+  write wins over a refresh that is under way.
+- **`BackendError::IdentityMismatch`** is what a plugin returns when its
+  credential reaches another provider account than
+  `OpenRequest::provider_account`. It blocks the account until the owner acts.
+- **Limit.** A plugin whose credential decides which provider account is
+  reached must set `PluginInfo::provider_account`; without it the core has
+  nothing to compare and only checks that the credential works.
+- **Restore.** Checkpoints carry the encrypted rows. Tokens rotated since may
+  be invalid, and then need a login.

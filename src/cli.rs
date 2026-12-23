@@ -508,8 +508,12 @@ async fn serve_store(
     if auth.owner().await?.is_none() {
         return Err("no owner exists yet; run `cloude_pool init-owner` first".into());
     }
+    let mut accounts = crate::http::AccountAdmin::new(store, plugins.clone());
     let (content, backups) = match open_dav(store, clock.clone(), plugins).await? {
-        Some((dav, backups, mirrors)) => (Some((dav, Arc::new(mirrors))), Some(backups)),
+        Some((dav, backups, mirrors, vault)) => {
+            accounts = accounts.with_secrets(vault);
+            (Some((dav, Arc::new(mirrors))), Some(backups))
+        }
         None => (None, None),
     };
     let now = clock.unix_ms().ok_or("the system clock is unavailable")?;
@@ -542,11 +546,10 @@ async fn serve_store(
             health,
             dav.shared_pool(),
             Arc::clone(mirrors),
-            crate::hosts::Registry::new(store),
+            accounts.registry().clone(),
             plugins.clone(),
         ))
     });
-    let accounts = crate::http::AccountAdmin::new(store, plugins.clone());
     let app = crate::http::router(auth, clock, limiter, accounts, content, backups);
     let server = crate::http::server::serve(
         listener,
@@ -702,6 +705,7 @@ async fn open_dav(
         crate::http::dav::Dav,
         crate::backup::BackupHandle,
         crate::mirrors::Mirrors,
+        Arc<crate::secrets::SecretVault>,
     )>,
     Box<dyn std::error::Error>,
 > {
@@ -718,7 +722,8 @@ async fn open_dav(
         }
         Err(e) => return Err(e.into()),
     };
-    let registry = crate::hosts::Registry::new(store);
+    let vault = Arc::new(crate::secrets::SecretVault::open(store, &keys).await?);
+    let registry = crate::hosts::Registry::new(store).with_secrets(Arc::clone(&vault));
     let mut backends = BackendSet::open(&registry, plugins).await?;
     let health = Health::load(
         store,
@@ -770,6 +775,7 @@ async fn open_dav(
         dav,
         crate::backup::BackupHandle::new(backups),
         mirrors,
+        vault,
     )))
 }
 

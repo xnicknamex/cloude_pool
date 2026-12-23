@@ -786,6 +786,8 @@ is needed earlier.
 
 ## 13. Provider credential lifecycle
 
+**Implemented in M6-3: ADR 0014 section 4.**
+
 Designed now, implemented in M6 with synthetic plugins, and given real
 flows only in M8. Secrets live encrypted in the metadata database
 (decision D3, option (a)).

@@ -10,15 +10,20 @@
 //! and removal need the safety checks of later milestones (M5/M6).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sqlx::{SqliteConnection, SqlitePool};
 use unicode_normalization::UnicodeNormalization;
 
-use cloude_pool_backend::{AccountConfig, BackendPlugin, FieldError, Settings};
+use cloude_pool_backend::{
+    AccountConfig, BackendPlugin, FieldError, Secret, Settings, secret_field,
+};
 
 use super::localdisk::{LOCALDISK, LocalDisk, LocalDiskConfig, LocalDiskPlugin};
 use super::{Backend, BackendError};
+use crate::keys::KeyError;
 use crate::metadata::{BEGIN_READ, BEGIN_WRITE, MetadataStore, TransactionError, in_transaction};
+use crate::secrets::SecretVault;
 
 /// Maximum label length in characters.
 pub const MAX_LABEL_CHARS: usize = 64;
@@ -210,6 +215,10 @@ pub enum RegistryError {
     ProviderAccountChanged(AccountId),
     #[error("account {other:?} already uses this provider account")]
     ProviderAccountInUse { other: AccountId },
+    #[error("a credential can be stored only once the data key exists")]
+    NoDataKey,
+    #[error("credential: {0}")]
+    Secret(#[from] KeyError),
     #[error("metadata database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("metadata is inconsistent: {0}")]
@@ -415,12 +424,53 @@ async fn check_new_account(
     }
 }
 
+/// Records the provider account of `id`, or checks it against the one
+/// already confirmed.
+async fn record_identity(
+    conn: &mut SqliteConnection,
+    id: AccountId,
+    identity: &str,
+) -> Result<(), RegistryError> {
+    let (plugin, confirmed): (String, Option<String>) = sqlx::query_as(
+        "SELECT plugin_id, provider_account FROM account_storage WHERE account_id = ?",
+    )
+    .bind(id.0)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(RegistryError::AccountNotFound(id))?;
+    match confirmed {
+        Some(confirmed) if confirmed == identity => return Ok(()),
+        Some(_) => return Err(RegistryError::ProviderAccountChanged(id)),
+        None => {}
+    }
+    let other: Option<i64> = sqlx::query_scalar(
+        "SELECT account_id FROM account_storage WHERE plugin_id = ? AND provider_account = ?",
+    )
+    .bind(&plugin)
+    .bind(identity)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(other) = other {
+        return Err(RegistryError::ProviderAccountInUse {
+            other: AccountId(other),
+        });
+    }
+    sqlx::query("UPDATE account_storage SET provider_account = ? WHERE account_id = ?")
+        .bind(identity)
+        .bind(id.0)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Host and account registry over a [`MetadataStore`].
 #[derive(Debug, Clone)]
 pub struct Registry {
     writer: SqlitePool,
     reader: SqlitePool,
     state_dir: PathBuf,
+    /// Set once the data key is loaded; credentials need it.
+    secrets: Option<Arc<SecretVault>>,
 }
 
 impl Registry {
@@ -429,7 +479,18 @@ impl Registry {
             writer: store.writer().clone(),
             reader: store.reader().clone(),
             state_dir: store.state_dir().to_path_buf(),
+            secrets: None,
         }
+    }
+
+    /// This registry with access to the stored credentials.
+    pub fn with_secrets(mut self, vault: Arc<SecretVault>) -> Self {
+        self.secrets = Some(vault);
+        self
+    }
+
+    pub fn secrets(&self) -> Option<&Arc<SecretVault>> {
+        self.secrets.as_ref()
     }
 
     pub async fn create_host(
@@ -636,6 +697,10 @@ impl Registry {
             .validate(config)
             .map_err(RegistryError::InvalidConfiguration)?;
         let settings = settings_to_text(&valid.settings)?;
+        let secret = match secret_field(info.fields).and_then(|f| config.secret(f.key)) {
+            Some(secret) => Some((secret, self.vault()?)),
+            None => None,
+        };
         let now = now_ms()?;
         in_transaction(
             &self.writer,
@@ -685,6 +750,9 @@ impl Registry {
                 .bind(now)
                 .execute(&mut *conn)
                 .await?;
+                if let Some((secret, vault)) = secret {
+                    vault.store(conn, AccountId(id), secret, None).await?;
+                }
                 account_by_id(conn, AccountId(id)).await
             },
         )
@@ -768,43 +836,41 @@ impl Registry {
         in_transaction(
             &self.writer,
             BEGIN_WRITE,
-            async |conn: &mut SqliteConnection| {
-                let (plugin, confirmed): (String, Option<String>) = sqlx::query_as(
-                    "SELECT plugin_id, provider_account FROM account_storage \
-                     WHERE account_id = ?",
-                )
-                .bind(id.0)
-                .fetch_optional(&mut *conn)
-                .await?
-                .ok_or(RegistryError::AccountNotFound(id))?;
-                match confirmed {
-                    Some(confirmed) if confirmed == identity => return Ok(()),
-                    Some(_) => return Err(RegistryError::ProviderAccountChanged(id)),
-                    None => {}
-                }
-                let other: Option<i64> = sqlx::query_scalar(
-                    "SELECT account_id FROM account_storage \
-                     WHERE plugin_id = ? AND provider_account = ?",
-                )
-                .bind(&plugin)
-                .bind(&identity)
-                .fetch_optional(&mut *conn)
-                .await?;
-                if let Some(other) = other {
-                    return Err(RegistryError::ProviderAccountInUse {
-                        other: AccountId(other),
-                    });
-                }
-                sqlx::query("UPDATE account_storage SET provider_account = ? WHERE account_id = ?")
-                    .bind(&identity)
-                    .bind(id.0)
-                    .execute(&mut *conn)
-                    .await?;
-                Ok(())
-            },
+            async |conn: &mut SqliteConnection| record_identity(conn, id, &identity).await,
         )
         .await?;
         Ok(identity)
+    }
+
+    fn vault(&self) -> Result<&Arc<SecretVault>, RegistryError> {
+        self.secrets.as_ref().ok_or(RegistryError::NoDataKey)
+    }
+
+    /// Stores the credential the owner logged in with, over any other. With
+    /// `identity`, the provider account it reaches, only if that is the
+    /// confirmed one, or none is confirmed yet and it is no other account's;
+    /// it is then confirmed too.
+    pub(crate) async fn replace_credential(
+        &self,
+        id: AccountId,
+        secret: &Secret,
+        identity: Option<&str>,
+    ) -> Result<(), RegistryError> {
+        let vault = self.vault()?;
+        in_transaction(
+            &self.writer,
+            BEGIN_WRITE,
+            async |conn: &mut SqliteConnection| {
+                if let Some(identity) = identity {
+                    record_identity(conn, id, identity).await?;
+                }
+                vault.store(conn, id, secret, None).await?;
+                Ok::<_, RegistryError>(())
+            },
+        )
+        .await?;
+        vault.mark_durable(id);
+        Ok(())
     }
 
     /// Accounts of one host in creation order.

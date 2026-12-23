@@ -45,8 +45,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::clock::{SystemWallClock, WallClock};
 use crate::hosts::{
-    Account, AccountBackend, AccountId, Backend, BackendError, Health, HostId, Lifecycle,
-    PluginConfig, Registry, RegistryError,
+    Account, AccountId, Backend, BackendError, Health, HostId, Lifecycle, PluginConfig, Registry,
+    RegistryError,
 };
 use crate::metadata::{
     BEGIN_READ, BEGIN_WRITE, FenceRejected, MetadataStore, TransactionError, WriteFence,
@@ -56,7 +56,10 @@ use crate::namespace::{
     self, Actor, CommitPrecondition, FileVersionId, NamespaceError, NamespacePath, Node,
     VersionState,
 };
-use crate::plugins::{OpenError, OpenRequest, PluginSet, Settings};
+use crate::plugins::{
+    CredentialStore, OpenError, OpenRequest, PluginSet, Secret, Settings, secret_field,
+};
+use crate::secrets::TrialCredential;
 use crate::storage::format::{DataKey, FormatError, KeyId, PoolId};
 use crate::storage::placement::{
     Blocked, HostPlan, HostRoom, PlacementError, PlacementPolicy, host_room,
@@ -125,22 +128,25 @@ pub enum AccountUnavailable {
 /// Longest a plugin may take to open one account.
 const OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Opens one account, with `settings` instead of its stored ones if given.
+/// Opens one account, with `settings` and `credentials` instead of its stored
+/// ones if given.
 /// The outer error is a metadata problem, the inner one the reason this
 /// account is unavailable.
 async fn open_account(
-    account: &AccountBackend,
+    registry: &Registry,
+    account: &Account,
     plugins: &PluginSet,
     settings: Option<&Settings>,
+    credentials: Option<Arc<dyn CredentialStore>>,
 ) -> Result<Result<Arc<dyn Backend>, AccountUnavailable>, RegistryError> {
-    let id = account.plugin_id();
+    let id = account.backend.plugin_id();
     let Some(plugin) = plugins.get(id) else {
         return Ok(Err(AccountUnavailable::PluginMissing(id.to_owned())));
     };
     if !plugins.is_enabled(id) {
         return Ok(Err(AccountUnavailable::PluginDisabled(id.to_owned())));
     }
-    let config = match account.config()? {
+    let config = match account.backend.config()? {
         PluginConfig::Stored(config) => config,
         PluginConfig::Missing => return Ok(Err(AccountUnavailable::ConfigurationMissing)),
         PluginConfig::Invalid(reason) => {
@@ -149,11 +155,16 @@ async fn open_account(
             ))));
         }
     };
+    let credentials = secret_field(plugin.info().fields).and_then(|_| {
+        credentials.or_else(|| registry.secrets().map(|vault| vault.handle(account.id)))
+    });
     let request = OpenRequest::new(
         &config.storage_identity,
         config.layout,
         settings.unwrap_or(&config.settings),
-    );
+    )
+    .with_provider_account(config.provider_account.as_deref())
+    .with_credentials(credentials.as_ref());
     let opened = match tokio::time::timeout(OPEN_DEADLINE, plugin.open(request)).await {
         Ok(opened) => opened,
         Err(_) => {
@@ -168,11 +179,11 @@ async fn open_account(
     }))
 }
 
-/// Why an account's settings were not changed.
+/// Why an account's settings or credential were not changed.
 #[derive(Debug, thiserror::Error)]
 pub enum ReconfigureError {
     /// The account does not open with them; the old ones stay in use.
-    #[error("the account does not open with these settings: {0}")]
+    #[error("the account does not open this way: {0}")]
     Refused(AccountUnavailable),
     #[error(transparent)]
     Registry(#[from] RegistryError),
@@ -342,7 +353,7 @@ impl BackendSet {
         for host in registry.hosts().await? {
             for account in registry.accounts(host.id).await? {
                 if account.lifecycle != Lifecycle::Removed {
-                    let opened = open_account(&account.backend, plugins, None).await?;
+                    let opened = open_account(registry, &account, plugins, None, None).await?;
                     set.install(&account, plugins, opened);
                 }
             }
@@ -395,7 +406,7 @@ impl BackendSet {
                 from: account.lifecycle,
             });
         }
-        let opened = open_account(&account.backend, plugins, None).await?;
+        let opened = open_account(registry, &account, plugins, None, None).await?;
         let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
         self.install(&account, plugins, opened);
         Ok(result)
@@ -412,12 +423,68 @@ impl BackendSet {
     ) -> Result<(), ReconfigureError> {
         let _changing = self.changing.lock().await;
         let account = registry.account(id).await?;
-        let opened = open_account(&account.backend, plugins, Some(settings))
+        let opened = open_account(registry, &account, plugins, Some(settings), None)
             .await?
             .map_err(ReconfigureError::Refused)?;
         registry.update_settings(id, settings).await?;
         self.install(&account, plugins, Ok(opened));
         Ok(())
+    }
+
+    /// Logs account `id` in with a new credential (ADR 0014 section 4). The
+    /// credential is tried first, held in memory only: if it does not work,
+    /// or reaches another provider account than the confirmed one, nothing
+    /// is stored and the account stays as it is. This is provider traffic
+    /// at the owner's request.
+    pub async fn reauthenticate(
+        &self,
+        registry: &Registry,
+        plugins: &PluginSet,
+        id: AccountId,
+        secret: Secret,
+    ) -> Result<(), ReconfigureError> {
+        let _changing = self.changing.lock().await;
+        let account = registry.account(id).await?;
+        if account.lifecycle == Lifecycle::Removed {
+            return Err(ReconfigureError::Registry(
+                RegistryError::InvalidTransition {
+                    id,
+                    from: account.lifecycle,
+                },
+            ));
+        }
+        let trial = Arc::new(TrialCredential::new(secret));
+        let handle = Arc::clone(&trial) as Arc<dyn CredentialStore>;
+        let backend = open_account(registry, &account, plugins, None, Some(handle))
+            .await?
+            .map_err(ReconfigureError::Refused)?;
+        let needs_identity = plugins
+            .get(account.backend.plugin_id())
+            .is_some_and(|p| p.info().provider_account);
+        let asked = tokio::time::timeout(OPEN_DEADLINE, async {
+            if needs_identity {
+                backend.provider_account().await
+            } else {
+                backend.check().await.map(|()| None)
+            }
+        });
+        let identity = match asked.await {
+            Ok(answer) => answer.map_err(RegistryError::Backend)?,
+            Err(_) => return Err(RegistryError::Backend(BackendError::TimedOut).into()),
+        }
+        .filter(|identity| !identity.is_empty());
+        if needs_identity && identity.is_none() {
+            return Err(RegistryError::NoProviderAccount(id).into());
+        }
+        drop(backend);
+        registry
+            .replace_credential(id, &trial.get().secret, identity.as_deref())
+            .await?;
+        let account = registry.account(id).await?;
+        let opened = open_account(registry, &account, plugins, None, None).await?;
+        let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.install(&account, plugins, opened);
+        result.map_err(ReconfigureError::Refused)
     }
 
     /// Tries again to open the accounts that failed to open, for example

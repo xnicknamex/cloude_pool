@@ -26,7 +26,8 @@
 <tr><td>{{ a.label }}</td><td{% if a.plugin_problem %} class="warn"{% endif %}>{{ a.plugin }}</td><td>{{ a.storage }}</td><td>{{ a.provider_account }}</td><td class="num">{{ a.layout }}</td><td>{{ a.lifecycle }}</td><td{% if !a.available %} class="warn"{% endif %}>{{ a.availability }}</td><td>{{ a.capacity }}</td>
 <td>{% if let Some(enabled) = a.enabled %}{% if enabled %}{% call m::button(format!("/admin/accounts/{}/disable", a.id), "Disable", csrf, "secondary") %}{% endcall %}{% else %}{% call m::button(format!("/admin/accounts/{}/enable", a.id), "Enable", csrf, "secondary") %}{% endcall %}{% endif %}{% endif %}
 {% if a.can_check %}{% call m::button(format!("/admin/accounts/{}/check", a.id), "Check account", csrf, "secondary") %}{% endcall %}{% endif %}
-{% if let Some(href) = a.settings_href %}<a href="{{ href }}">Settings</a>{% endif %}</td></tr>
+{% if let Some(href) = a.settings_href %}<a href="{{ href }}">Settings</a>{% endif %}
+{% if let Some(href) = a.login_href %}<a href="{{ href }}">Log in again</a>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>

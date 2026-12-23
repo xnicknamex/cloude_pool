@@ -7,10 +7,12 @@
 //! owner entered, `open` builds a backend from what the core stored.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::backend::{Backend, BackendError, BoxFuture};
+use crate::credential::{CredentialStore, Secret};
 
 /// What a plugin declares about itself. Every value is fixed at build time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +100,13 @@ pub enum FieldKind {
     Choice(&'static [&'static str]),
     /// An absolute path on the server.
     LocalPath,
+    /// The account's credential, at most one per plugin
+    /// ([`Field::secret`]). The core stores it encrypted, never shows it,
+    /// and gives it to `open` as [`OpenRequest::credentials`]. It is no
+    /// setting; the owner replaces it by logging in again. A plugin whose
+    /// credential decides which provider account is reached sets
+    /// [`PluginInfo::provider_account`].
+    Secret,
 }
 
 /// Whether a field identifies the storage or tunes it.
@@ -141,6 +150,11 @@ impl Field {
         }
     }
 
+    /// The optional credential field.
+    pub const fn secret(key: &'static str, label: &'static str) -> Self {
+        Self::new(key, label, FieldKind::Secret, FieldRole::Setting)
+    }
+
     pub const fn required(mut self) -> Self {
         self.required = true;
         self
@@ -156,6 +170,7 @@ impl Field {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountConfig {
     values: BTreeMap<String, String>,
+    secrets: BTreeMap<String, Secret>,
 }
 
 impl AccountConfig {
@@ -169,13 +184,30 @@ impl AccountConfig {
         self
     }
 
+    /// Sets the value of a [`FieldKind::Secret`] field.
+    pub fn with_secret(mut self, key: impl Into<String>, value: Secret) -> Self {
+        self.secrets.insert(key.into(), value);
+        self
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }
 
+    /// A secret that was entered; an empty one counts as absent.
+    pub fn secret(&self, key: &str) -> Option<&Secret> {
+        self.secrets.get(key).filter(|s| !s.expose().is_empty())
+    }
+
+    /// The values that are no secrets.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
+}
+
+/// The credential field of a descriptor, if it has one.
+pub fn secret_field(fields: &'static [Field]) -> Option<&'static Field> {
+    fields.iter().find(|f| f.kind == FieldKind::Secret)
 }
 
 /// Why one entered value was refused, for display next to its field.
@@ -279,7 +311,10 @@ pub fn check_settings(
     fields: &'static [Field],
     config: &AccountConfig,
 ) -> Result<Settings, Vec<FieldError>> {
-    check_some(fields, config, |f| f.role == FieldRole::Setting).map(CheckedFields::into_settings)
+    check_some(fields, config, |f| {
+        f.role == FieldRole::Setting && f.kind != FieldKind::Secret
+    })
+    .map(CheckedFields::into_settings)
 }
 
 fn check_some(
@@ -293,8 +328,24 @@ fn check_some(
             errors.push(FieldError::new(key, "unknown field"));
         }
     }
+    for key in config.secrets.keys() {
+        if !fields
+            .iter()
+            .any(|f| f.key == key && f.kind == FieldKind::Secret && wanted(f))
+        {
+            errors.push(FieldError::new(key, "unknown secret"));
+        }
+    }
     let mut checked = CheckedFields::default();
     for field in fields.iter().filter(|f| wanted(f)) {
+        if field.kind == FieldKind::Secret {
+            if config.get(field.key).is_some() {
+                errors.push(FieldError::new(field.key, "must be entered as a secret"));
+            } else if field.required && config.secret(field.key).is_none() {
+                errors.push(FieldError::new(field.key, "required"));
+            }
+            continue;
+        }
         let value = config.get(field.key).filter(|v| !v.is_empty());
         let Some(value) = value else {
             if field.required {
@@ -303,7 +354,8 @@ fn check_some(
             continue;
         };
         let canonical = match field.kind {
-            FieldKind::Text => Ok(value.to_owned()),
+            // Secrets were handled above.
+            FieldKind::Text | FieldKind::Secret => Ok(value.to_owned()),
             FieldKind::Integer { min, max } => match parse_decimal(value) {
                 Some(n) if (min..=max).contains(&n) => Ok(n.to_string()),
                 Some(_) => Err(format!("must be from {min} to {max}")),
@@ -369,13 +421,29 @@ impl ValidConfig {
 }
 
 /// What the core gives `open` for one account: its stored identity,
-/// layout, and settings. Never the metadata database or keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// layout, settings, and credential. Never the metadata database or keys.
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct OpenRequest<'a> {
     pub storage_identity: &'a str,
     pub layout: u32,
     pub settings: &'a Settings,
+    /// The provider account confirmed for this account. A plugin refuses
+    /// with [`BackendError::IdentityMismatch`] what would reach another.
+    pub provider_account: Option<&'a str>,
+    /// Present if the plugin has a [`FieldKind::Secret`] field.
+    pub credentials: Option<&'a Arc<dyn CredentialStore>>,
+}
+
+impl fmt::Debug for OpenRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenRequest")
+            .field("storage_identity", &self.storage_identity)
+            .field("layout", &self.layout)
+            .field("settings", &self.settings)
+            .field("provider_account", &self.provider_account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> OpenRequest<'a> {
@@ -384,7 +452,19 @@ impl<'a> OpenRequest<'a> {
             storage_identity,
             layout,
             settings,
+            provider_account: None,
+            credentials: None,
         }
+    }
+
+    pub fn with_provider_account(mut self, confirmed: Option<&'a str>) -> Self {
+        self.provider_account = confirmed;
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: Option<&'a Arc<dyn CredentialStore>>) -> Self {
+        self.credentials = credentials;
+        self
     }
 }
 
@@ -487,6 +567,33 @@ mod tests {
         let mut keys: Vec<_> = errors.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["path", "size"]);
+    }
+
+    #[test]
+    fn secrets_stay_out_of_settings_errors_and_debug_output() {
+        static WITH_SECRET: [Field; 2] = [
+            Field::secret("token", "Token").required(),
+            Field::new("note", "Note", FieldKind::Text, FieldRole::Setting),
+        ];
+        let config = AccountConfig::new()
+            .with("note", "n")
+            .with_secret("token", Secret::new("s3cret"));
+        let checked = check_fields(&WITH_SECRET, &config).unwrap();
+        assert_eq!(checked.get("token"), None);
+        assert!(!format!("{config:?} {checked:?}").contains("s3cret"));
+        let errors = |config: &AccountConfig| {
+            let errors = check_fields(&WITH_SECRET, config).unwrap_err();
+            errors.into_iter().map(|e| e.message).collect::<Vec<_>>()
+        };
+        assert_eq!(errors(&AccountConfig::new()), ["required"]);
+        let empty = AccountConfig::new().with_secret("token", Secret::new(""));
+        assert_eq!(errors(&empty), ["required"]);
+        let plain = AccountConfig::new().with("token", "s3cret");
+        assert_eq!(errors(&plain), ["must be entered as a secret"]);
+        let other = config.clone().with_secret("note", Secret::new("x"));
+        assert_eq!(errors(&other), ["unknown secret"]);
+        // The credential is replaced by logging in again, not as a setting.
+        assert!(check_settings(&WITH_SECRET, &config).is_err());
     }
 
     #[test]

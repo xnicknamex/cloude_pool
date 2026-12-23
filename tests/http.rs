@@ -918,6 +918,8 @@ async fn device_credentials_never_administer() {
         ("POST", "/admin/accounts/1/enable"),
         ("POST", "/admin/accounts/1/disable"),
         ("POST", "/admin/accounts/1/check"),
+        ("POST", "/admin/accounts/1/settings"),
+        ("POST", "/admin/accounts/1/login"),
         ("GET", "/admin/backups"),
         ("POST", "/admin/backups/settings"),
         ("POST", "/admin/backups/run"),

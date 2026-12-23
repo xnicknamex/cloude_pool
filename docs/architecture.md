@@ -91,6 +91,7 @@ cloude_pool/
       placement/                 # EXISTS (M1b-3): pure per-host planner, capacity ledger
       pool/                      # EXISTS (M1b-4): write/commit/abandon/recovery; row-granular streaming reads (M3-1); copy (M3-2); mirror.rs (M5-2, M5-3): fills and repairs a host's copy under a job claim; retire.rs, pins.rs (M5-3): gated removal of a copy (ADR 0013 sections 3-4); BackendSet stays static per run until M6, then a shared account-backend registry (ADR 0012 section 12)
     hosts/health.rs              # EXISTS (M6-1): deadlines, backoff, and health of every opened account (ADR 0014)
+    secrets.rs                   # EXISTS (M6-3): encrypted provider credentials and their per-account handles (ADR 0014)
     mirrors.rs                   # EXISTS (M5-2): mirror jobs, reconciler, bounded worker (ADR 0013); mirrors/actions.rs (M5-3): previewed policy changes, repair; mirrors/status.rs (M5-4): jobs of a file, bounded folder totals
     health/                      # separate account conditions and retry decisions
     http/                        # EXISTS (M2-2, M2-3); mirrors.rs (M5-4): policy, preview, repair, and job pages

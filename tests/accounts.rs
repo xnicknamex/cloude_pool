@@ -20,10 +20,11 @@ use cloude_pool::http::dav::{Dav, DavOptions};
 use cloude_pool::http::{AccountAdmin, LoginLimiter, LoginLimits, SESSION_COOKIE, router};
 use cloude_pool::mirrors::Mirrors;
 use cloude_pool::plugins::PluginSet;
+use cloude_pool::secrets::SecretVault;
 use cloude_pool::storage::format::{DataKey, KeyId};
 use cloude_pool::storage::pool::{BackendSet, Pool, PoolKeys, PoolOptions};
 use common::TestPool;
-use common::plugin::{FORM, IDENTIFIED, QUIET, QUIET_CALLS};
+use common::plugin::{FORM, IDENTIFIED, QUIET, QUIET_CALLS, TOKEN};
 use tower::ServiceExt;
 
 const START_MS: u64 = 1_800_000_000_000;
@@ -63,11 +64,13 @@ impl Server {
         if auth.owner().await.unwrap().is_none() {
             auth.create_owner(USER, &password).await.unwrap();
         }
+        let mut accounts = AccountAdmin::new(&t.store, plugins.clone());
         let dav = if key {
-            let set = BackendSet::open(&Registry::new(&t.store), &plugins)
-                .await
-                .unwrap();
             let keys = PoolKeys::new(KeyId::new(1), DataKey::from_bytes([7; 32]));
+            let vault = Arc::new(SecretVault::open(&t.store, &keys).await.unwrap());
+            accounts = accounts.with_secrets(Arc::clone(&vault));
+            let registry = Registry::new(&t.store).with_secrets(vault);
+            let set = BackendSet::open(&registry, &plugins).await.unwrap();
             let (pool, _) = Pool::open_with_clock(
                 &t.store,
                 keys,
@@ -84,7 +87,6 @@ impl Server {
             None
         };
         let limiter = LoginLimiter::new(LoginLimits::default(), clock as Arc<dyn Clock>);
-        let accounts = AccountAdmin::new(&t.store, plugins);
         let router = router(auth.clone(), wall, limiter, accounts, dav, None);
         let session = auth.login(USER, &password).await.unwrap();
         Self {
@@ -520,4 +522,82 @@ async fn settings_change_without_a_restart() {
     assert!(page.contains("0 of 5000 bytes"), "{page}");
     let none = server.get("/admin/accounts/9/settings").await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
+}
+
+/// Gate of M6-3: a credential goes in through its own page, is tried before
+/// it is stored, and never comes back out.
+#[tokio::test]
+async fn logging_in_again_stores_only_a_working_credential_of_the_same_account() {
+    let t = TestPool::new().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_str().unwrap().to_owned();
+    let valid = |tokens: &str| std::fs::write(folder.path().join("valid"), tokens).unwrap();
+    valid("alice:one\nbob:one");
+    let server = Server::start(&t, plugins(&[&TOKEN]), true).await;
+    let host = server.host("h").await;
+    let add = format!("{host}/add/test.token");
+    let form = server.get(&add).await.text;
+    let input = r#"<input type="password" autocomplete="off" name="f.token" required>"#;
+    assert!(form.contains(input), "{form}");
+    // A refused form does not give the secret back.
+    let bad = server
+        .post(
+            &add,
+            &[
+                ("account_label", ""),
+                ("f.root", &root),
+                ("f.token", "alice:one"),
+            ],
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert!(!bad.text.contains("alice:one"), "{}", bad.text);
+    let added = server
+        .post(
+            &add,
+            &[
+                ("account_label", "a"),
+                ("f.root", &root),
+                ("f.token", "alice:one"),
+            ],
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::SEE_OTHER, "{}", added.text);
+    let checked = server.post("/admin/accounts/1/check", &[]).await;
+    assert_eq!(checked.status, StatusCode::SEE_OTHER, "{}", checked.text);
+
+    let login = "/admin/accounts/1/login";
+    let page = server.get(&host).await.text;
+    assert!(
+        page.contains(login) && page.contains("<td>alice</td>"),
+        "{page}"
+    );
+    valid("alice:two\nbob:one");
+    for (token, why) in [
+        ("bob:one", "another provider account"),
+        ("alice:old", "authentication expired"),
+        ("", "Token: required"),
+    ] {
+        let refused = server.post(login, &[("f.token", token)]).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{token}");
+        assert!(refused.text.contains(why), "{token}: {}", refused.text);
+        assert!(token.is_empty() || !refused.text.contains(token));
+    }
+    // Still the old one, which the provider no longer takes.
+    let checked = server.post("/admin/accounts/1/check", &[]).await;
+    assert_eq!(checked.status, StatusCode::BAD_GATEWAY);
+    let saved = server.post(login, &[("f.token", "alice:two")]).await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.text);
+    let checked = server.post("/admin/accounts/1/check", &[]).await;
+    assert_eq!(checked.status, StatusCode::SEE_OTHER, "{}", checked.text);
+    for path in [host.as_str(), login, "/admin/accounts/1/settings"] {
+        let page = server.get(path).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(!page.text.contains("alice:"), "{path}: {}", page.text);
+    }
+    // The settings page neither shows nor takes it.
+    let sneaked = server
+        .post("/admin/accounts/1/settings", &[("f.token", "bob:one")])
+        .await;
+    assert_eq!(sneaked.status, StatusCode::BAD_REQUEST);
 }

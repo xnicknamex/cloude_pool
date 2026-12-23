@@ -118,9 +118,12 @@ M6 is in progress on branch `m6-outages` (ADR 0014; owner decisions in issue
 - M6-2 (issue #34): `BackendSet` is a shared live registry. New accounts and
   changed settings apply without a restart; running operations keep their
   backend.
+- M6-3 (issue #35): provider credentials, encrypted in the metadata database,
+  with a per-account handle for plugins and a login page (`src/secrets.rs`,
+  migration 0014). Synthetic plugins only.
 
-The Python prototype has been removed. Provider secrets, scrubbing, drain, garbage collection, and incidents (M6-3 to
-M6-7, issues #35 to #39) and real providers (M8) do not exist until listed
+The Python prototype has been removed. Scrubbing, drain, garbage collection, and incidents (M6-4 to
+M6-7, issues #36 to #39) and real providers (M8) do not exist until listed
 above. Do not report them as working.
 
 ## Checks

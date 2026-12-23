@@ -16,8 +16,9 @@
 use std::fmt;
 
 pub use cloude_pool_backend::{
-    AccountConfig, BackendPlugin, CheckedFields, Field, FieldError, FieldKind, FieldRole,
-    OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields, check_settings,
+    AccountConfig, BackendPlugin, CheckedFields, Credential, CredentialError, CredentialStore,
+    Field, FieldError, FieldKind, FieldRole, OpenError, OpenRequest, PluginInfo, Secret, Settings,
+    ValidConfig, check_fields, check_settings, secret_field,
 };
 
 use crate::hosts::LOCALDISK;
@@ -32,6 +33,8 @@ pub enum PluginSetError {
     InvalidId { id: String, reason: &'static str },
     #[error("plugin id {0:?} is registered more than once")]
     Duplicate(String),
+    #[error("plugin {0:?} has more than one secret field")]
+    SeveralSecrets(String),
     #[error("plugin {id:?} is not in this build, which contains {}", .compiled.join(", "))]
     NotCompiled {
         id: String,
@@ -119,6 +122,16 @@ impl PluginSet {
             });
         } else if self.get(id).is_some() {
             self.errors.push(PluginSetError::Duplicate(id.to_owned()));
+        } else if plugin
+            .info()
+            .fields
+            .iter()
+            .filter(|f| f.kind == FieldKind::Secret)
+            .count()
+            > 1
+        {
+            self.errors
+                .push(PluginSetError::SeveralSecrets(id.to_owned()));
         } else {
             self.plugins.push(plugin);
         }

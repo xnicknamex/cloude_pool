@@ -16,7 +16,9 @@ use axum::Form;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cloude_pool_backend::{AccountConfig, BackendPlugin, Field, FieldKind, FieldRole, Limit};
+use cloude_pool_backend::{
+    AccountConfig, BackendError, BackendPlugin, Field, FieldKind, FieldRole, Limit,
+};
 
 use super::guard::OwnerSession;
 use super::html::render;
@@ -28,7 +30,8 @@ use crate::hosts::{
 };
 use crate::metadata::MetadataStore;
 use crate::namespace::NamespacePath;
-use crate::plugins::{PluginSet, check_settings};
+use crate::plugins::{PluginSet, Secret, check_settings, secret_field};
+use crate::secrets::SecretVault;
 use crate::storage::placement::{CapacityLedger, CapacityObservation};
 use crate::storage::pool::{BackendSet, ReconfigureError};
 
@@ -50,7 +53,13 @@ impl AccountAdmin {
         }
     }
 
-    pub(super) fn registry(&self) -> &Registry {
+    /// Lets the pages store credentials; needs the data key.
+    pub fn with_secrets(mut self, vault: Arc<SecretVault>) -> Self {
+        self.registry = self.registry.with_secrets(vault);
+        self
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
         &self.registry
     }
 
@@ -94,6 +103,7 @@ fn refused(error: &RegistryError) -> Response {
         | RegistryError::InvalidTransition { .. }
         | RegistryError::NoProviderAccount(_)
         | RegistryError::ProviderAccountChanged(_)
+        | RegistryError::NoDataKey
         | RegistryError::ProviderAccountInUse { .. } => StatusCode::CONFLICT,
         _ => return internal_error("account pages", error),
     };
@@ -217,6 +227,7 @@ struct AccountRow {
     available: bool,
     capacity: String,
     settings_href: Option<String>,
+    login_href: Option<String>,
     /// `Some(true)` offers "Disable", `Some(false)` "Enable".
     enabled: Option<bool>,
     can_check: bool,
@@ -304,6 +315,8 @@ fn health_text(h: &AccountHealth) -> String {
     match h.auth {
         AuthState::Valid => {}
         AuthState::Expired => parts.push("login required".to_owned()),
+        AuthState::Blocked if h.last_error == BackendError::IdentityMismatch.to_string() => parts
+            .push("its credential belongs to another provider account; log in again".to_owned()),
         AuthState::Blocked => parts.push("blocked by the provider; check it there".to_owned()),
     }
     match h.reach {
@@ -369,7 +382,13 @@ fn account_row(
         ),
         Err(e) => (e.to_string(), String::new(), String::new(), false),
     };
-    let (availability, available) = availability(&account, run, unconfirmed);
+    let (mut availability, mut available) = availability(&account, run, unconfirmed);
+    let undurable = |vault: &Arc<SecretVault>| vault.is_undurable(account.id);
+    if admin.registry.secrets().is_some_and(undurable) {
+        available = false;
+        availability
+            .push_str("; its new credential could not be stored: log in again before a restart");
+    }
     let enabled = match account.lifecycle {
         Lifecycle::Active => Some(true),
         Lifecycle::Disabled => Some(false),
@@ -390,6 +409,12 @@ fn account_row(
         enabled,
         settings_href: (admin.enabled(&plugin_id).is_some() && enabled.is_some())
             .then(|| format!("/admin/accounts/{}/settings", account.id.get())),
+        login_href: (run.is_some()
+            && enabled.is_some()
+            && admin
+                .enabled(&plugin_id)
+                .is_some_and(|p| secret_field(p.info().fields).is_some()))
+        .then(|| format!("/admin/accounts/{}/login", account.id.get())),
         can_check: run.is_some() && admin.enabled(&plugin_id).is_some() && enabled.is_some(),
     }
 }
@@ -467,6 +492,8 @@ struct FieldView {
     required: bool,
     location: bool,
     numeric: bool,
+    /// A password input that never shows a value.
+    secret: bool,
     /// A choice among these; a text input when empty.
     options: Vec<&'static str>,
     value: String,
@@ -486,8 +513,10 @@ struct AccountForm {
     fields: Vec<FieldView>,
     /// Errors not tied to one field.
     errors: Vec<String>,
-    /// The settings of an existing account, whose label stays.
+    /// An existing account, whose label stays.
     editing: bool,
+    button: &'static str,
+    note: &'static str,
 }
 
 const FIELD_PREFIX: &str = "f.";
@@ -507,6 +536,7 @@ fn field_view(field: &Field, values: &AccountConfig, errors: &[(String, String)]
         required: field.required,
         location: field.role == FieldRole::Location,
         numeric,
+        secret: field.kind == FieldKind::Secret,
         options,
         value: values.get(field.key).unwrap_or_default().to_owned(),
         error: errors
@@ -552,19 +582,30 @@ fn account_form(status: StatusCode, csrf: String, form: FormState<'_>) -> Respon
             fields,
             errors,
             editing: false,
+            button: "Add account",
+            note: "Checked without contacting the account, then stored and opened. Check \
+                   the account afterwards: it gets no data before.",
         },
     )
 }
 
 /// Splits a submitted form into the label and the plugin's fields.
-fn entered(form: Vec<(String, String)>) -> (String, AccountConfig) {
+fn entered(
+    plugin: &'static dyn BackendPlugin,
+    form: Vec<(String, String)>,
+) -> (String, AccountConfig) {
+    let secret = secret_field(plugin.info().fields).map(|f| f.key);
     let mut label = String::new();
     let mut values = AccountConfig::new();
     for (key, value) in form {
         if key == LABEL {
             label = value;
         } else if let Some(key) = key.strip_prefix(FIELD_PREFIX) {
-            values = values.with(key, value);
+            values = if secret == Some(key) {
+                values.with_secret(key, Secret::new(value))
+            } else {
+                values.with(key, value)
+            };
         }
     }
     (label, values)
@@ -579,7 +620,11 @@ fn settings_form(
     errors: &[(String, String)],
 ) -> Response {
     let info = plugin.info();
-    let settings = || info.fields.iter().filter(|f| f.role == FieldRole::Setting);
+    let settings = || {
+        info.fields
+            .iter()
+            .filter(|f| f.role == FieldRole::Setting && f.kind != FieldKind::Secret)
+    };
     render(
         status,
         &AccountForm {
@@ -597,6 +642,9 @@ fn settings_form(
                 .map(|(_, m)| m.clone())
                 .collect(),
             editing: true,
+            button: "Save settings",
+            note: "Used at once, if the account opens with them; transfers that are running \
+                   finish with the old ones. Check the account afterwards to record new limits.",
         },
     )
 }
@@ -654,7 +702,7 @@ pub(super) async fn save_settings(
         Ok(found) => found,
         Err(response) => return response,
     };
-    let (_, values) = entered(form);
+    let (_, values) = entered(plugin, form);
     let errors = match check_settings(plugin.info().fields, &values) {
         Ok(settings) => {
             let result = match &state.dav {
@@ -684,6 +732,110 @@ pub(super) async fn save_settings(
     let csrf = session.token.csrf_token().to_string();
     let status = StatusCode::BAD_REQUEST;
     settings_form(status, csrf, &account, plugin, &values, &errors)
+}
+
+fn login_form(
+    status: StatusCode,
+    csrf: String,
+    account: &Account,
+    field: &Field,
+    error: Option<String>,
+) -> Response {
+    render(
+        status,
+        &AccountForm {
+            title: format!("Log in to {}", account.label),
+            csrf,
+            action: format!("/admin/accounts/{}/login", account.id.get()),
+            host_href: format!("/admin/hosts/{}", account.host_id.get()),
+            description: "",
+            label: account.label.clone(),
+            label_error: None,
+            fields: vec![field_view(field, &AccountConfig::new(), &[])],
+            errors: error.into_iter().collect(),
+            editing: true,
+            button: "Log in",
+            note: "The credential is tried first. It is stored, encrypted, only if it works \
+                   and belongs to the same provider account as before.",
+        },
+    )
+}
+
+/// `GET /admin/accounts/{id}/login`.
+pub(super) async fn login(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    let (account, plugin) = match editable(&state.accounts, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Some(field) = secret_field(plugin.info().fields) else {
+        return no_login();
+    };
+    let csrf = session.token.csrf_token().to_string();
+    login_form(StatusCode::OK, csrf, &account, field, None)
+}
+
+/// `POST /admin/accounts/{id}/login`: tries the credential against the
+/// provider, and stores and uses it only if it reaches the same account.
+pub(super) async fn save_login(
+    State(state): State<AppState>,
+    Extension(session): Extension<OwnerSession>,
+    Path(id): Path<i64>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let admin = &state.accounts;
+    let (account, plugin) = match editable(admin, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Some(field) = secret_field(plugin.info().fields) else {
+        return no_login();
+    };
+    let Some(dav) = &state.dav else {
+        return refused(&RegistryError::NoDataKey);
+    };
+    let (_, values) = entered(plugin, form);
+    let error = match values.secret(field.key) {
+        None => format!("{}: required", field.label),
+        Some(secret) => {
+            let set = dav.pool().backends();
+            let result = set
+                .reauthenticate(&admin.registry, &admin.plugins, account.id, secret.clone())
+                .await;
+            match result {
+                Ok(()) => {
+                    // Its answer shows on the host's page.
+                    if let Some(health) = set.health() {
+                        let _ = health.check(account.id).await;
+                    }
+                    nudge(&state);
+                    return see_host(account.host_id);
+                }
+                Err(ReconfigureError::Registry(
+                    e @ (RegistryError::Backend(_)
+                    | RegistryError::NoProviderAccount(_)
+                    | RegistryError::ProviderAccountChanged(_)
+                    | RegistryError::ProviderAccountInUse { .. }),
+                )) => format!("Not stored: {e}."),
+                Err(ReconfigureError::Registry(e)) => return refused(&e),
+                Err(e) => format!("{e}."),
+            }
+        }
+    };
+    let csrf = session.token.csrf_token().to_string();
+    let status = StatusCode::BAD_REQUEST;
+    login_form(status, csrf, &account, field, Some(error))
+}
+
+fn no_login() -> Response {
+    message(
+        StatusCode::NOT_FOUND,
+        "No login",
+        "Accounts of this plugin have no credential.",
+    )
 }
 
 /// An account may take data now that jobs waited for.
@@ -740,7 +892,7 @@ pub(super) async fn add_account(
     let Some(plugin) = admin.enabled(&plugin) else {
         return no_plugin();
     };
-    let (label, values) = entered(form);
+    let (label, values) = entered(plugin, form);
     let result = admin
         .registry
         .add_account(host, &label, plugin, &values)

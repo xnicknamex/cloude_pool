@@ -30,5 +30,6 @@ pub mod metadata;
 pub mod mirrors;
 pub mod namespace;
 pub mod plugins;
+pub mod secrets;
 pub mod state;
 pub mod storage;

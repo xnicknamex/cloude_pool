@@ -1,5 +1,38 @@
 # Verification record
 
+## M6-3: encrypted provider credentials (issue #35, 2026-12-23)
+
+**Scope.** ADR 0014 section 4; migration 0014. The SDK gains `Secret`,
+`CredentialStore`, `FieldKind::Secret`, `IdentityMismatch`, and a direct
+dependency on `zeroize`, which was already locked.
+
+**Environment:** as for M6-1 below.
+
+**Gate (issue #35), in `tests/secrets.rs` (6 tests) unless noted:**
+- *Stale generation refused:* `only_the_current_generation_is_replaced`.
+- *A crash before `replace` costs a login, never data:*
+  `a_token_lost_in_a_crash_needs_a_login_and_repairs_nothing`. The crash is
+  simulated: the plugin stops after the provider rotated, and the store is
+  opened again.
+- *Identity mismatch refused, nothing stored:*
+  `a_credential_of_another_provider_account_is_refused`; through the page in
+  `tests/accounts.rs`.
+- *No secret in errors, pages, `Debug`, or plaintext in the state directory
+  or a checkpoint:* `credentials_are_encrypted_and_bound_to_account_and_generation`,
+  `credentials_survive_backup_and_restore`, and the page test. Server output
+  gained no print site (`tests/log_sites.rs`).
+- *Backup and restore:* `credentials_survive_backup_and_restore`.
+
+**Results:** fmt, clippy (workspace and the SDK alone), deny: ok. All test
+binaries, four at a time: 503 passed, 0 failed, 33 ignored, plus the
+`plugin_startup` cases. Mutants: 15 applied, 14
+killed. Two of them survived at first and got stronger assertions, and one had
+to be rewritten; after that change only `tests/secrets.rs` and
+`tests/accounts.rs` ran again, not the whole gate. The last one is equivalent:
+a page that receives a secret's value still does not print it.
+
+**Not run:** Windows, CI, `cargo audit`, rclone mounts, the pages in a browser.
+
 ## M6-2: accounts opened and changed while running (issue #34, 2026-12-23)
 
 **Scope.** ADR 0014 section 3. No migration, no new dependency. The SDK gains

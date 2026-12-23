@@ -44,6 +44,7 @@
 mod backend;
 #[cfg(feature = "contract")]
 pub mod contract;
+mod credential;
 mod plugin;
 
 pub use backend::{
@@ -51,7 +52,9 @@ pub use backend::{
     MAX_LIST_LIMIT, MAX_OBJECT_NAME_LEN, ObjectName, Quota, STREAM_BUFFER, Sink, StoredObject,
     Usage, check_list_limit, check_range,
 };
+pub use credential::{Credential, CredentialError, CredentialStore, Secret};
 pub use plugin::{
     AccountConfig, BackendPlugin, CheckedFields, Field, FieldError, FieldKind, FieldRole,
     OpenError, OpenRequest, PluginInfo, Settings, ValidConfig, check_fields, check_settings,
+    secret_field,
 };

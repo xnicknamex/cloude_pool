@@ -13,16 +13,15 @@
 {% if let Some(e) = label_error %}<p class="warn" role="alert">Account label: {{ e }}</p>{% endif %}
 {% for f in fields %}
 <p><label>{{ f.label }}{% if f.required %} (required){% endif %}
-{% if f.options.is_empty() %}<input name="{{ f.name }}" value="{{ f.value }}"{% if f.numeric %} inputmode="numeric"{% endif %}{% if f.required %} required{% endif %}>
+{% if f.secret %}<input type="password" autocomplete="off" name="{{ f.name }}"{% if f.required %} required{% endif %}>
+{% else if f.options.is_empty() %}<input name="{{ f.name }}" value="{{ f.value }}"{% if f.numeric %} inputmode="numeric"{% endif %}{% if f.required %} required{% endif %}>
 {% else %}<select name="{{ f.name }}"{% if f.required %} required{% endif %}><option value=""></option>{% for o in f.options %}<option{% if *o == f.value.as_str() %} selected{% endif %}>{{ o }}</option>{% endfor %}</select>{% endif %}
 </label></p>
 {% if !f.help.is_empty() || f.location %}<p class="note">{{ f.help }}{% if f.location %} Fixed once the account exists.{% endif %}</p>{% endif %}
 {% if let Some(e) = f.error %}<p class="warn" role="alert">{{ f.label }}: {{ e }}</p>{% endif %}
 {% endfor %}
-{% if editing %}<p><button type="submit">Save settings</button></p>
-<p class="note">Used at once, if the account opens with them; transfers that are running finish with the old ones. Check the account afterwards to record new limits.</p>
-{% else %}<p><button type="submit">Add account</button></p>
-<p class="note">Checked without contacting the account, then stored and opened. Check the account afterwards: it gets no data before.</p>{% endif %}
+<p><button type="submit">{{ button }}</button></p>
+<p class="note">{{ note }}</p>
 </form>
 </section>
 {% endblock %}

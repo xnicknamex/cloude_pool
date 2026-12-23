@@ -196,6 +196,11 @@ pub enum BackendError {
     AuthExpired,
     #[error("account blocked; manual action required")]
     Blocked,
+    /// The credential reaches another provider account than the confirmed
+    /// one ([`OpenRequest::provider_account`](crate::OpenRequest)). Nothing
+    /// was read or written there.
+    #[error("the credential belongs to another provider account")]
+    IdentityMismatch,
     #[error("rate limited (retry after {retry_after:?})")]
     RateLimited { retry_after: Option<Duration> },
     #[error("account temporarily unavailable")]
@@ -240,6 +245,7 @@ impl BackendError {
             | Self::InvalidRequest(_)
             | Self::AuthExpired
             | Self::Blocked
+            | Self::IdentityMismatch
             | Self::QuotaExceeded
             | Self::ObjectSlotsExhausted
             | Self::ObjectTooLarge { .. }
@@ -266,6 +272,7 @@ impl BackendError {
             | Self::InvalidRequest(_)
             | Self::AuthExpired
             | Self::Blocked
+            | Self::IdentityMismatch
             | Self::RateLimited { .. }
             | Self::Unavailable
             | Self::QuotaExceeded
@@ -410,6 +417,7 @@ mod tests {
             BackendError::InvalidRequest("x"),
             BackendError::AuthExpired,
             BackendError::Blocked,
+            BackendError::IdentityMismatch,
             BackendError::RateLimited { retry_after: None },
             BackendError::Unavailable,
             BackendError::QuotaExceeded,

@@ -126,6 +126,10 @@ pub fn router(
             "/admin/accounts/{id}/settings",
             get(accounts::settings).post(accounts::save_settings),
         )
+        .route(
+            "/admin/accounts/{id}/login",
+            get(accounts::login).post(accounts::save_login),
+        )
         .route("/admin/mirrors", get(mirrors::jobs))
         .route("/admin/mirrors/preview", get(mirrors::preview))
         .route("/admin/mirrors/confirm", post(mirrors::confirm))

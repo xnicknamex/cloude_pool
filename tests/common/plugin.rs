@@ -5,8 +5,10 @@ use std::sync::Arc;
 use cloude_pool::clock::SystemClock;
 use cloude_pool::hosts::{FaultyBackend, LOCALDISK, LocalDisk, LocalDiskConfig};
 use cloude_pool_backend::{
-    AccountConfig, Backend, BackendPlugin, BoxFuture, Field, FieldError, FieldKind, FieldRole,
-    OpenError, OpenRequest, PluginInfo, ValidConfig, check_fields,
+    AccountConfig, Backend, BackendError, BackendPlugin, Body, BoxFuture, Capabilities,
+    CredentialStore, Field, FieldError, FieldKind, FieldRole, ListCursor, ListPage, ObjectName,
+    OpenError, OpenRequest, PluginInfo, Quota, Secret, Sink, StoredObject, ValidConfig,
+    check_fields,
 };
 
 pub struct FolderPlugin(pub &'static PluginInfo);
@@ -159,5 +161,190 @@ impl BackendPlugin for QuietPlugin {
     ) -> BoxFuture<'a, Result<Arc<dyn Backend>, OpenError>> {
         QUIET_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         FORM.open(request)
+    }
+}
+
+/// A synthetic provider with logins. Its state is in the account's folder:
+/// `valid` lists the tokens it accepts, `<principal>:<rest>` each. While
+/// `rotate` exists, every use of a token invalidates it for a new one; if
+/// `lose` exists too, the client dies before it can store that one.
+pub struct TokenPlugin;
+
+#[allow(dead_code)]
+pub static TOKEN: TokenPlugin = TokenPlugin;
+
+static TOKEN_FIELDS: [Field; 3] = [
+    Field::new("root", "Folder", FieldKind::LocalPath, FieldRole::Location).required(),
+    Field::secret("token", "Token").required(),
+    Field::new("note", "Note", FieldKind::Text, FieldRole::Setting),
+];
+
+static TOKEN_INFO: PluginInfo = PluginInfo::new("test.token", "1", "Test login")
+    .with_fields(&TOKEN_FIELDS)
+    .with_provider_account();
+
+impl BackendPlugin for TokenPlugin {
+    fn info(&self) -> &'static PluginInfo {
+        &TOKEN_INFO
+    }
+
+    fn validate(&self, config: &AccountConfig) -> Result<ValidConfig, Vec<FieldError>> {
+        let checked = check_fields(&TOKEN_FIELDS, config)?;
+        let root = checked.get("root").unwrap_or_default().to_owned();
+        Ok(ValidConfig::new(root, checked.into_settings()))
+    }
+
+    fn open<'a>(
+        &'a self,
+        request: OpenRequest<'a>,
+    ) -> BoxFuture<'a, Result<Arc<dyn Backend>, OpenError>> {
+        Box::pin(async move {
+            let mut config = LocalDiskConfig::new(request.storage_identity);
+            config.quota_bytes = Some(1 << 30);
+            config.max_objects = Some(1000);
+            config.max_object_bytes = Some(64 << 20);
+            let credentials = request.credentials.cloned().ok_or_else(|| {
+                OpenError::InvalidConfiguration("no credential handle".to_owned())
+            })?;
+            Ok(Arc::new(TokenBackend {
+                root: config.root.clone(),
+                disk: LocalDisk::open(config).await?,
+                confirmed: request.provider_account.map(str::to_owned),
+                credentials,
+                unstored: tokio::sync::Mutex::new(None),
+            }) as Arc<dyn Backend>)
+        })
+    }
+}
+
+struct TokenBackend {
+    root: std::path::PathBuf,
+    disk: LocalDisk,
+    confirmed: Option<String>,
+    credentials: Arc<dyn CredentialStore>,
+    /// A newer token that could not be stored. Its lock makes refreshes
+    /// single-flight.
+    unstored: tokio::sync::Mutex<Option<String>>,
+}
+
+impl TokenBackend {
+    /// Uses the token once and returns the principal it belongs to.
+    async fn login(&self) -> Result<String, BackendError> {
+        let mut unstored = self.unstored.lock().await;
+        let stored = self
+            .credentials
+            .current()
+            .await
+            .map_err(|_| BackendError::Unavailable)?
+            .ok_or(BackendError::AuthExpired)?;
+        let token = unstored
+            .clone()
+            .unwrap_or_else(|| stored.secret.expose().to_owned());
+        let valid = self.root.join("valid");
+        let accepted = std::fs::read_to_string(&valid).map_err(BackendError::Io)?;
+        if !accepted.lines().any(|line| line == token) {
+            return Err(BackendError::AuthExpired);
+        }
+        let principal = token.split(':').next().unwrap_or_default().to_owned();
+        if self.confirmed.as_ref().is_some_and(|c| *c != principal) {
+            return Err(BackendError::IdentityMismatch);
+        }
+        if self.root.join("rotate").exists() {
+            let next = format!("{token}+");
+            let lines: Vec<&str> = accepted
+                .lines()
+                .map(|line| if line == token { next.as_str() } else { line })
+                .collect();
+            std::fs::write(&valid, lines.join("\n")).map_err(BackendError::Io)?;
+            if self.root.join("lose").exists() {
+                return Err(BackendError::Unavailable);
+            }
+            *unstored = match self
+                .credentials
+                .replace(Secret::new(next.as_str()), stored.generation)
+                .await
+            {
+                Ok(_) => None,
+                Err(_) => Some(next),
+            };
+        }
+        Ok(principal)
+    }
+}
+
+impl Backend for TokenBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.disk.capabilities()
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async {
+            self.login().await?;
+            self.disk.check().await
+        })
+    }
+
+    fn quota(&self) -> BoxFuture<'_, Result<Quota, BackendError>> {
+        Box::pin(async {
+            self.login().await?;
+            self.disk.quota().await
+        })
+    }
+
+    fn provider_account(&self) -> BoxFuture<'_, Result<Option<String>, BackendError>> {
+        Box::pin(async { self.login().await.map(Some) })
+    }
+
+    fn put<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        len: u64,
+        body: Body<'a>,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        Box::pin(async move {
+            self.login().await?;
+            self.disk.put(name, len, body).await
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a ObjectName,
+        range: std::ops::Range<u64>,
+        sink: Sink<'a>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.login().await?;
+            self.disk.get(name, range, sink).await
+        })
+    }
+
+    fn head<'a>(
+        &'a self,
+        name: &'a ObjectName,
+    ) -> BoxFuture<'a, Result<StoredObject, BackendError>> {
+        Box::pin(async move {
+            self.login().await?;
+            self.disk.head(name).await
+        })
+    }
+
+    fn delete<'a>(&'a self, name: &'a ObjectName) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.login().await?;
+            self.disk.delete(name).await
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+        cursor: Option<&'a ListCursor>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<ListPage, BackendError>> {
+        Box::pin(async move {
+            self.login().await?;
+            self.disk.list(prefix, cursor, limit).await
+        })
     }
 }

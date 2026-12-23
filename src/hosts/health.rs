@@ -210,7 +210,7 @@ fn signal<T>(result: &Result<T, BackendError>) -> Signal {
         | BackendError::Integrity(_) => Signal::Answered,
         BackendError::QuotaExceeded | BackendError::ObjectSlotsExhausted => Signal::Full,
         BackendError::AuthExpired => Signal::AuthExpired,
-        BackendError::Blocked => Signal::Blocked,
+        BackendError::Blocked | BackendError::IdentityMismatch => Signal::Blocked,
         BackendError::RateLimited { retry_after } => Signal::RateLimited(*retry_after),
         BackendError::Unavailable
         | BackendError::UnknownOutcome
